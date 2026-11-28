@@ -52,6 +52,23 @@ def _resolve_within_root(project_root: Path, rel_path: str) -> Path:
     return full_path
 
 
+def _resolve_unique_targets(
+    project_root: Path, files: list[dict[str, Any]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Reject repeated resolved destinations before reading or writing preimages."""
+    seen: set[Path] = set()
+    targets: list[tuple[Path, dict[str, Any]]] = []
+    for file_info in files:
+        target = _resolve_within_root(project_root, file_info["path"])
+        if target in seen:
+            raise PatchValidationError(
+                f"Duplicate resolved patch target: {file_info['path']!r}"
+            )
+        seen.add(target)
+        targets.append((target, file_info))
+    return targets
+
+
 async def apply_project_patch(
     project: str,
     *,
@@ -92,8 +109,7 @@ async def apply_project_patch(
     # Dry run: apply in memory only
     if dry_run:
         preview_parts = []
-        for f in files:
-            full_path = _resolve_within_root(project_root, f["path"])
+        for full_path, f in _resolve_unique_targets(project_root, files):
             if full_path.exists():
                 original = full_path.read_text(encoding="utf-8", errors="replace")
             else:
@@ -171,8 +187,7 @@ def _apply_patch_files(
     # Apply: read, verify hashes, apply in memory
     prepared: list[tuple[Path, str, str, int, bool]] = []
 
-    for f in files:
-        full_path = _resolve_within_root(project_root, f["path"])
+    for full_path, f in _resolve_unique_targets(project_root, files):
 
         # Check file size
         if full_path.exists():

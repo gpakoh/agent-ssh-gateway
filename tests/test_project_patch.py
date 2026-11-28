@@ -338,6 +338,40 @@ async def test_patch_ambiguous_rename_preserves_backup(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["file.txt", "./file.txt", "alias.txt"])
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_duplicate_resolved_patch_target_rejected_before_mutation(
+    tmp_path, monkeypatch, alias, dry_run
+):
+    from app.patch_apply import PatchValidationError
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_bytes(b"old\n")
+    if alias == "alias.txt":
+        (root / alias).symlink_to(target.name)
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    before = target.stat()
+    names = sorted(p.name for p in root.iterdir())
+    patch = (
+        "diff --git a/file.txt b/file.txt\n"
+        + _traversal_patch("file.txt", "old", "first")
+        + f"diff --git a/{alias} b/{alias}\n"
+        + _traversal_patch(alias, "old", "second")
+    )
+    with pytest.raises(PatchValidationError, match="Duplicate resolved patch target"):
+        await apply_project_patch("myproj", patch=patch, strip=0, dry_run=dry_run)
+    after = target.stat()
+    assert (after.st_dev, after.st_ino, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_mtime_ns,
+    )
+    assert target.read_bytes() == b"old\n"
+    assert sorted(p.name for p in root.iterdir()) == names
+
+
+@pytest.mark.asyncio
 async def test_unknown_project_raises(monkeypatch):
     registry = WorkspaceRegistry({}, [], granted_scopes={"project:patch"})
     monkeypatch.setattr("app.workspace.registry.get_registry", lambda *a, **k: registry)
