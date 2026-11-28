@@ -20,6 +20,7 @@ from typing import Any
 
 from tool_results import tool_error, tool_success
 
+from app.workspace.maintenance import CandidateMaintenanceContended
 from examples.mcp_server.agent_sources import (
     ManagedSourceBundleError,
     _resolve_trusted_remote,
@@ -2050,6 +2051,11 @@ def _integrate_impl(
             new_content,
             journal_root,
         )
+    except CandidateMaintenanceContended as exc:
+        return tool_error(
+            tool=tool, code="WORKSPACE_CONTENDED", message=str(exc),
+            retryable=True, source="gateway",
+        )
     except SupervisorIntegrationError as exc:
         return _integration_error(tool, exc)
     except (OSError, UnicodeError) as exc:
@@ -2113,6 +2119,11 @@ def _recover_impl(project: str) -> dict[str, Any]:
 
     try:
         recovered = recover_pending(project_root, journal_root)
+    except CandidateMaintenanceContended as exc:
+        return tool_error(
+            tool=tool, code="WORKSPACE_CONTENDED", message=str(exc),
+            retryable=True, source="gateway",
+        )
     except SupervisorIntegrationError as exc:
         logger.warning("Supervisor recovery sweep failed", exc_info=exc)
         return tool_error(
