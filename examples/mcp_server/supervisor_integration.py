@@ -53,10 +53,12 @@ import logging
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+from app.workspace.maintenance import candidate_directory_admission, managed_candidate_root
 
 logger = logging.getLogger(__name__)
 
@@ -451,8 +453,25 @@ def integrate_file(
     (and fsynced) before mutation, and every precondition is re-checked
     under the per-target lock.
     """
-    project_root = Path(project_root)
-    journal_root = Path(journal_root)
+    resolved_root = Path(project_root).resolve()
+    candidate = managed_candidate_root(resolved_root)
+    admission = (
+        candidate_directory_admission(candidate, exclusive=False)
+        if candidate is not None else nullcontext()
+    )
+    with admission:
+        return _integrate_file_admitted(
+            resolved_root, relative_path, expected_sha256, new_bytes, Path(journal_root),
+        )
+
+
+def _integrate_file_admitted(
+    resolved_root: Path,
+    relative_path: str | Path,
+    expected_sha256: str,
+    new_bytes: bytes | str,
+    journal_root: Path,
+) -> IntegrateResult:
     relative_path = os.fspath(relative_path).strip()
     if not relative_path:
         raise PathEscapeError("relative_path must not be empty")
@@ -464,7 +483,6 @@ def integrate_file(
         raise TypeError("new_bytes must be bytes, bytearray or str")
     new_bytes = bytes(new_bytes)
     expected_hash = _parse_expected_sha256(expected_sha256)
-    resolved_root = project_root.resolve()
 
     # Fail-fast precondition validation before taking the per-target lock.
     target = _resolve_target(resolved_root, relative_path)
@@ -652,7 +670,18 @@ def recover_pending(project_root: Path | str, journal_root: Path | str) -> list[
     are retained for manual intervention and reported with status ``error``.
     """
     resolved_root = Path(project_root).resolve()
-    journal_root = Path(journal_root)
+    candidate = managed_candidate_root(resolved_root)
+    admission = (
+        candidate_directory_admission(candidate, exclusive=False)
+        if candidate is not None else nullcontext()
+    )
+    with admission:
+        return _recover_pending_admitted(resolved_root, Path(journal_root))
+
+
+def _recover_pending_admitted(
+    resolved_root: Path, journal_root: Path,
+) -> list[RecoveryResult]:
     if not journal_root.is_dir():
         return []
     results: list[RecoveryResult] = []

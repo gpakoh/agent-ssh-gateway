@@ -137,6 +137,43 @@ def test_integrate_changes_existing_file_without_leaking_host_path(
     assert str(journal_base) not in repr(result)
 
 
+def test_candidate_supervisor_adapters_return_retryable_contention(
+    tmp_path, monkeypatch, immediate_run_tool
+):
+    from app.workspace.maintenance import candidate_directory_admission
+    from examples.mcp_server import supervisor_integration as si
+
+    root = tmp_path / ".mcp-candidate-clones" / "candidate"
+    root.mkdir(parents=True)
+    target = root / "config.txt"
+    target.write_bytes(b"old")
+    monkeypatch.setattr(supervisor, "_get_workspace_registry", lambda: _Registry({"demo": root}))
+    monkeypatch.setenv("MCP_SUPERVISOR_JOURNAL_ROOT", str(tmp_path / "journals"))
+    journals = supervisor._journal_root_for_project("demo", root)
+    with candidate_directory_admission(root, exclusive=True):
+        result = supervisor.supervisor_integrate_file("demo", "config.txt", _sha(b"old"), "new")
+        assert not result["ok"]
+        assert result["error"]["code"] == "WORKSPACE_CONTENDED"
+        assert result["error"]["retryable"] is True
+        assert target.read_bytes() == b"old"
+        assert not journals.exists()
+
+    journal, backup, *_ = si._prepare_journal(
+        journals, root.resolve(), "config.txt", target, target.stat(), b"old", _sha(b"new")
+    )
+    target.write_bytes(b"partial")
+    with candidate_directory_admission(root, exclusive=True):
+        result = supervisor.supervisor_recover_integrations("demo")
+        assert not result["ok"]
+        assert result["error"]["code"] == "WORKSPACE_CONTENDED"
+        assert result["error"]["retryable"] is True
+        assert target.read_bytes() == b"partial"
+        assert journal.exists() and backup.exists()
+    result = supervisor.supervisor_recover_integrations("demo")
+    assert result["ok"], result
+    assert target.read_bytes() == b"old"
+
+
 def test_hash_mismatch_is_canonical_and_path_safe(project, immediate_run_tool):
     root, journal_base = project
     target = root / "config.txt"

@@ -117,7 +117,11 @@ until maintenance has ended. The transactional registered-project patch
 endpoint also participates: shared admission covers reading and verifying
 preimages, backups, all writes and rollback/cleanup. Dry-run preview remains
 read-only and available during maintenance. A denied mutation returns HTTP
-409 / retryable WORKSPACE_CONTENDED before any file is changed.
+409 / retryable WORKSPACE_CONTENDED before any file is changed. Supervisor
+single-file integration and recovery of pending journals also hold shared
+candidate admission for the full write/recovery lifetime, including journal
+creation, rollback and cleanup. Contention is retryable and leaves both the
+target bytes and pending journal untouched.
 
 **Scope boundary:** the open-PR prohibition remains in force. These gates
 exclude concurrent registered MCP invocations within one process and the

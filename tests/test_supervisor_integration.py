@@ -56,6 +56,38 @@ def _prepare(root: Path, text: str = ORIGINAL) -> Path:
     return target
 
 
+def test_candidate_integrate_contends_before_journal_and_holds_lease(tmp_path, monkeypatch):
+    from app.workspace.maintenance import (
+        CandidateMaintenanceContended,
+        candidate_directory_admission,
+    )
+
+    root = tmp_path / ".mcp-candidate-clones" / "candidate"
+    target = _prepare(root)
+    journals = tmp_path / "journals"
+    with candidate_directory_admission(root, exclusive=True):
+        with pytest.raises(CandidateMaintenanceContended):
+            si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journals)
+        assert target.read_bytes() == ORIGINAL_BYTES
+        assert not journals.exists()
+
+    actual_write = si._write_new_bytes
+    observed = []
+
+    def fenced_write(fd, data):
+        with pytest.raises(CandidateMaintenanceContended):
+            with candidate_directory_admission(root, exclusive=True):
+                pytest.fail("maintenance entered during integration")
+        observed.append("write")
+        actual_write(fd, data)
+
+    monkeypatch.setattr(si, "_write_new_bytes", fenced_write)
+    si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journals)
+    assert observed == ["write"]
+    with candidate_directory_admission(root, exclusive=True):
+        assert target.read_bytes() == NEW_BYTES
+
+
 class TestIntegrateSuccess:
     def test_writes_new_content_and_preserves_mode_owner(self, tmp_path):
         root = tmp_path / "proj"
@@ -353,6 +385,41 @@ class TestRecoverPending:
             ORIGINAL_BYTES,
             _sha256(NEW_BYTES),
         )[:2]
+
+    def test_candidate_recovery_contends_and_retains_journal(self, tmp_path, monkeypatch):
+        from app.workspace.maintenance import (
+            CandidateMaintenanceContended,
+            candidate_directory_admission,
+        )
+
+        root = tmp_path / ".mcp-candidate-clones" / "candidate"
+        target = _prepare(root)
+        journals = tmp_path / "journals"
+        journal, backup = self._pending_journal(root, journals)
+        target.write_bytes(b"partial")
+        with candidate_directory_admission(root, exclusive=True):
+            with pytest.raises(CandidateMaintenanceContended):
+                si.recover_pending(root, journals)
+            assert target.read_bytes() == b"partial"
+            assert journal.exists() and backup.read_bytes() == ORIGINAL_BYTES
+
+        actual_write = si._write_all
+        observed = []
+
+        def fenced_write(fd, data):
+            with pytest.raises(CandidateMaintenanceContended):
+                with candidate_directory_admission(root, exclusive=True):
+                    pytest.fail("maintenance entered during recovery")
+            observed.append("restore")
+            actual_write(fd, data)
+
+        monkeypatch.setattr(si, "_write_all", fenced_write)
+        result = si.recover_pending(root, journals)
+        assert [item.status for item in result] == ["restored"]
+        assert observed == ["restore"]
+        with candidate_directory_admission(root, exclusive=True):
+            assert target.read_bytes() == ORIGINAL_BYTES
+            assert not journal.exists() and not backup.exists()
 
     def test_restores_partial_state(self, tmp_path):
         root = tmp_path / "proj"
