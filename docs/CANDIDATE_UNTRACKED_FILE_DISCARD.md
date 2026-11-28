@@ -68,8 +68,14 @@ the full requested untracked set; duplicates, tracked changes (including
 hidden tracked edits), unsafe paths, extra untracked files, active evidence,
 inbound dependencies, and unknown or open PR references deny the operation.
 
-Under the existing lineage and registry locks, a required audit binds every
-path fingerprint, size and digest. An exclusive durable operation plan records
+Under the existing lineage and registry locks, the batch additionally holds
+Git's own exclusive `index.lock` for its real managed index. An existing lock
+or alternate index path refuses the operation before archival. Read-only Git
+observations disable optional index updates. Ordinary Git index writers are
+excluded throughout archive/quarantine/removal; the lock identity is checked
+before mutations and only the operation's own lock is removed. A lost or stale
+lock requires explicit reconciliation, never blind deletion or replay.
+A required audit binds every path fingerprint, size and digest. An exclusive durable operation plan records
 the exact candidate/index/status lease, all archive IDs and quarantine names.
 Every file is archived and verified, including directory fsync, before any
 original entry is moved. The operation rechecks identity and references, then
@@ -86,7 +92,26 @@ never overwrite a newly created original pathname. An archive/plan collision
 refuses replay even when content is identical. Archives remain private and
 are not automatically pruned.
 
-**Scope boundary:** the open-PR prohibition remains in force for this first
-batch implementation. Exact file-only quiescence for an active PR needs a
-separately reviewed lease that excludes concurrent writers and delivery.
-Neither the batch interface nor a successful archive constitutes that lease.
+At the real MCP dispatch boundary, batch maintenance acquires an exclusive
+process-local admission slot. Other registered invocations hold shared
+slots until their actual handler (including synchronous worker execution)
+finishes. Conflicts return retryable WORKSPACE_CONTENDED before invoking the
+handler. Health and tool/skill discovery remain available. Cancelling a
+transport does not release a running handler's slot; detached asynchronous
+handlers are retained until completion. Direct internal Python calls are
+not the protocol admission boundary.
+
+The batch also holds an exclusive nonblocking flock on the real candidate
+directory inode. The common workspace file write/edit/patch functions hold a
+shared lock on the enclosing managed clone for their full operation. This
+covers cooperating REST and MCP file writers even across processes and
+registered aliases of the same directory, without creating a worktree lock
+file. Contention returns HTTP 409 / WORKSPACE_CONTENDED before mutation;
+normal writes resume when the file descriptor closes.
+
+**Scope boundary:** the open-PR prohibition remains in force. These gates
+exclude concurrent registered MCP invocations within one process and the
+participating file APIs across processes, not arbitrary REST endpoints, SSH
+commands, pre-existing detached jobs, external Gitea clients, or host-side
+writers. Exact file-only quiescence for an active PR still needs a reviewed
+lease across those remaining write planes.

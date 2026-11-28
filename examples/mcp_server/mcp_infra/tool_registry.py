@@ -31,6 +31,7 @@ from .gateway_errors import (
     _gateway_error_hint,
     _gateway_error_message,
 )
+from .invocation_admission import admitted_async_call, admitted_sync_call
 
 
 def _envelope_to_call_tool_result(envelope: dict[str, Any]):
@@ -58,6 +59,7 @@ def _envelope_to_call_tool_result(envelope: dict[str, Any]):
     )
 
 
+
 def register_tool(name: str):
     """Decorator: register MCP tool only if visible in the active mode.
 
@@ -81,7 +83,7 @@ def register_tool(name: str):
 
             @functools.wraps(func)
             async def async_result_wrapper(*args, **kwargs):
-                result = await func(*args, **kwargs)
+                result = await admitted_async_call(name, functools.partial(func, *args, **kwargs))
                 if isinstance(result, dict) and "ok" in result:
                     return _envelope_to_call_tool_result(result)
                 return result
@@ -100,7 +102,7 @@ def register_tool(name: str):
             # AnyIO propagates request contextvars to the worker, preserving
             # the SDK's current MCP session and lifecycle owner.
             result = await anyio.to_thread.run_sync(
-                functools.partial(func, *args, **kwargs),
+                functools.partial(admitted_sync_call, name, functools.partial(func, *args, **kwargs)),
                 abandon_on_cancel=False,
             )
             if isinstance(result, dict) and "ok" in result:
