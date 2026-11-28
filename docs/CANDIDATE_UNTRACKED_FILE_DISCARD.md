@@ -117,7 +117,12 @@ until maintenance has ended. The transactional registered-project patch
 endpoint also participates: shared admission covers reading and verifying
 preimages, backups, all writes and rollback/cleanup. Dry-run preview remains
 read-only and available during maintenance. A denied mutation returns HTTP
-409 / retryable WORKSPACE_CONTENDED before any file is changed. Supervisor
+409 / retryable WORKSPACE_CONTENDED before any file is changed. Patch staging
+and backups use exclusive creation. On a failed step, only this operation's
+own artifacts are removed after successful rollback and unchanged target
+observation; an ambiguous target or failed rollback retains recovery evidence.
+This is not a general stale-artifact sweep or protection from nonparticipating
+host writers. Supervisor
 single-file integration and recovery of pending journals also hold shared
 candidate admission for the full write/recovery lifetime, including journal
 creation, rollback and cleanup. Contention is retryable and leaves both the
