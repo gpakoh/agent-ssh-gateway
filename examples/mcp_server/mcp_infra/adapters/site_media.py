@@ -8,6 +8,7 @@ from typing import Any, Literal
 from tool_results import tool_error, tool_success
 
 from app.workspace.assets import AssetConflict, AssetError
+from app.workspace.maintenance import CandidateMaintenanceContended
 from app.workspace.media_pipeline import MediaUnavailable, convert_candidate_image
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_server.mcp_infra._server_ref import server_attr
@@ -43,6 +44,11 @@ def site_media_pipeline(
             min_psnr=min_psnr, previous_sha256=previous_sha256,
         )
         return tool_success(tool=tool, result=result)
+    except CandidateMaintenanceContended as exc:
+        return tool_error(
+            tool=tool, code="WORKSPACE_CONTENDED", message=str(exc),
+            retryable=True, source="gateway",
+        )
     except AssetConflict as exc:
         return tool_error(tool=tool, code="ASSET_CONFLICT", message=str(exc), source="gateway")
     except MediaUnavailable as exc:

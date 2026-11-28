@@ -20,9 +20,9 @@ BASE = "/api/workspace/projects/candidate-xloud-site-asset-test/assets"
 
 @pytest.fixture
 def assets(monkeypatch, tmp_path: Path):
-    candidate = tmp_path / "candidate"
+    candidate = tmp_path / ".mcp-candidate-clones" / "candidate"
     source = tmp_path / "source"
-    candidate.mkdir()
+    candidate.mkdir(parents=True)
     source.mkdir()
     (candidate / "public" / "visuals").mkdir(parents=True)
     (candidate / "public" / "fonts").mkdir(parents=True)
@@ -65,6 +65,57 @@ def _put(client, payload=PNG, *, path="public/visuals/banner.png", **kwargs):
         headers={"X-API-Key": "asset-test-key", "Content-Type": kwargs.pop("mime", "image/png")},
         **kwargs,
     )
+
+
+def test_asset_upload_contends_before_parent_creation_and_resumes(assets):
+    from app.workspace.maintenance import candidate_directory_admission
+
+    client, candidate, _ = assets
+    path = "public/visuals/new/banner.png"
+    with candidate_directory_admission(candidate, exclusive=True):
+        blocked = _put(client, path=path, extra="&create_parents=true")
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "WORKSPACE_CONTENDED"
+        assert blocked.json()["detail"]["retryable"] is True
+        assert not (candidate / "public/visuals/new").exists()
+    written = _put(client, path=path, extra="&create_parents=true")
+    assert written.status_code == 200
+    assert (candidate / path).read_bytes() == PNG
+
+
+def test_asset_writer_retains_admission_through_write_and_verification(assets, monkeypatch):
+    from app.workspace import assets as asset_module
+    from app.workspace.maintenance import (
+        CandidateMaintenanceContended,
+        candidate_directory_admission,
+    )
+
+    client, candidate, _ = assets
+    actual_write = asset_module._atomic_write
+    actual_inspect = asset_module.inspect_asset
+    observed = []
+
+    def fenced_write(*args, **kwargs):
+        with pytest.raises(CandidateMaintenanceContended):
+            with candidate_directory_admission(candidate, exclusive=True):
+                pytest.fail("maintenance entered before write")
+        observed.append("write")
+        return actual_write(*args, **kwargs)
+
+    def fenced_inspect(*args, **kwargs):
+        with pytest.raises(CandidateMaintenanceContended):
+            with candidate_directory_admission(candidate, exclusive=True):
+                pytest.fail("maintenance entered before verification")
+        observed.append("verify")
+        return actual_inspect(*args, **kwargs)
+
+    monkeypatch.setattr(asset_module, "_atomic_write", fenced_write)
+    monkeypatch.setattr(asset_module, "inspect_asset", fenced_inspect)
+    result = _put(client)
+    assert result.status_code == 200
+    assert observed == ["write", "verify"]
+    with candidate_directory_admission(candidate, exclusive=True):
+        assert (candidate / "public/visuals/banner.png").read_bytes() == PNG
 
 
 def test_raw_upload_inspect_download_exact_sha_and_bytes(assets):

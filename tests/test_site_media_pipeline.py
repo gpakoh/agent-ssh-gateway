@@ -55,7 +55,7 @@ class FakeResponse:
 
 @pytest.fixture
 def candidate(tmp_path, monkeypatch):
-    base = tmp_path / "candidate"
+    base = tmp_path / ".mcp-candidate-clones" / "candidate"
     source = tmp_path / "source"
     for r in (base, source):
         (r / "public/visuals").mkdir(parents=True)
@@ -80,6 +80,38 @@ def _convert(registry, *, source=SOURCE, target=TARGET, source_sha=None, **kwarg
         source_sha256=source_sha or digest(ORIGINAL),
         codec="webp", **kwargs,
     )
+
+
+def test_conversion_publish_contends_without_changing_target(candidate, monkeypatch):
+    from app.workspace.maintenance import candidate_directory_admission
+    from examples.mcp_server.mcp_infra.adapters import site_media
+
+    registry, root = candidate
+    monkeypatch.setattr(site_media, "server_attr", lambda _name: lambda: registry)
+
+    class FakeOpener:
+        def open(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    (root / TARGET).write_bytes(OUTPUT + b"old")
+    previous = digest(OUTPUT + b"old")
+    with patch("app.workspace.media_pipeline.urllib.request.build_opener", return_value=FakeOpener()):
+        with candidate_directory_admission(root, exclusive=True):
+            blocked = site_media.site_media_pipeline(
+                PROJECT, SOURCE, TARGET, digest(ORIGINAL), codec="webp",
+                previous_sha256=previous,
+            )
+            assert not blocked["ok"]
+            assert blocked["error"]["code"] == "WORKSPACE_CONTENDED"
+            assert blocked["error"]["retryable"] is True
+            assert (root / TARGET).read_bytes() == OUTPUT + b"old"
+        done = site_media.site_media_pipeline(
+            PROJECT, SOURCE, TARGET, digest(ORIGINAL), codec="webp",
+            previous_sha256=previous,
+        )
+    assert done["ok"], done
+    assert (root / TARGET).read_bytes() == OUTPUT
+    assert (root / SOURCE).read_bytes() == ORIGINAL
 
 
 def test_verified_conversion_never_mutates_source(candidate):
