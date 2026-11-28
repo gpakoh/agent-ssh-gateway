@@ -127,9 +127,11 @@ This is not a general stale-artifact sweep or protection from nonparticipating
 host writers. Supervisor recovery revalidates its journal under the target
 lock before restoring or removing it: an already-removed journal is skipped,
 and changed or invalid metadata is retained for a subsequent sweep or manual
-reconciliation. Supervisor single-file integration and recovery of pending
-journals also hold shared
-candidate admission for the full write/recovery lifetime, including journal
+reconciliation. Failed journal preparation before target mutation removes
+only its own exclusively created artifacts (journal before backup); a cleanup
+failure retains remaining evidence, and unconfirmed cleanup durability is
+logged. Supervisor single-file integration and recovery of pending journals
+also hold shared candidate admission for the full write/recovery lifetime, including journal
 creation, rollback and cleanup. Contention is retryable and leaves both the
 target bytes and pending journal untouched.
 
