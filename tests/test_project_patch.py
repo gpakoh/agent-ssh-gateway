@@ -190,6 +190,45 @@ async def test_rollback_removes_newly_created_file_not_leaves_it_empty(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_candidate_patch_holds_admission_during_rollback(tmp_path, monkeypatch):
+    import os
+
+    from app.workspace.maintenance import (
+        CandidateMaintenanceContended,
+        candidate_directory_admission,
+    )
+
+    root = tmp_path / ".mcp-candidate-clones" / "candidate-test"
+    root.mkdir(parents=True)
+    first = root / "first.txt"
+    first.write_text("old\n", encoding="utf-8")
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    patch = _traversal_patch("first.txt", "old", "new") + _new_file_patch("second.txt", ["x"])
+    real_rename = os.rename
+    observed = []
+
+    def rename_under_lease(src, dst):
+        with pytest.raises(CandidateMaintenanceContended):
+            with candidate_directory_admission(root, exclusive=True):
+                pytest.fail("maintenance entered during patch transaction")
+        if str(src).endswith(".tmp") and str(dst).endswith("second.txt"):
+            observed.append("failure")
+            raise OSError("simulated second-file failure")
+        observed.append("rollback" if str(src).endswith(".bak") else "write")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr("app.services.project_patch.os.rename", rename_under_lease)
+    result = await apply_project_patch("myproj", patch=patch, strip=0)
+    assert not result.success
+    assert observed == ["write", "failure", "rollback"]
+    assert first.read_text() == "old\n"
+    assert not (root / "second.txt").exists()
+    with candidate_directory_admission(root, exclusive=True):
+        pass
+
+
+@pytest.mark.asyncio
 async def test_unknown_project_raises(monkeypatch):
     registry = WorkspaceRegistry({}, [], granted_scopes={"project:patch"})
     monkeypatch.setattr("app.workspace.registry.get_registry", lambda *a, **k: registry)

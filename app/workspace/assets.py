@@ -16,6 +16,7 @@ from typing import Any
 from app.workspace.edit import (
     WriteError,
     _atomic_write,
+    _candidate_writer,
     _create_parent_directories,
     _symlink_safe_preflight,
 )
@@ -127,6 +128,7 @@ def inspect_asset(
     return result
 
 
+@_candidate_writer
 def publish_asset(
     registry: WorkspaceRegistry,
     project_id: str,

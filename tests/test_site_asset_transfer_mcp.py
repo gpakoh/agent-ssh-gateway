@@ -43,9 +43,9 @@ def sha(data: bytes) -> str:
 
 @pytest.fixture
 def workspace(tmp_path: Path, monkeypatch):
-    project = tmp_path / PROJECT
+    project = tmp_path / ".mcp-candidate-clones" / PROJECT
     source = tmp_path / "xloud"
-    project.mkdir()
+    project.mkdir(parents=True)
     source.mkdir()
     (project / "public" / "visuals").mkdir(parents=True)
     (source / "public" / "visuals").mkdir(parents=True)
@@ -210,6 +210,35 @@ def test_capacity_expiry_and_global_readonly(workspace, monkeypatch):
     with pytest.raises(AssetError, match="read-only"):
         store.finish(registry, ids[1], PROJECT, PATH)
     assert not (root / PATH).exists()
+
+
+def test_mcp_asset_finish_contends_and_keeps_staged_bytes(workspace, monkeypatch):
+    from app.workspace.maintenance import candidate_directory_admission
+
+    registry, root, _ = workspace
+    monkeypatch.setattr(site_assets, "server_attr", lambda key: lambda: registry)
+    monkeypatch.setattr(site_assets, "_STORE", AssetTransferStore())
+    start = site_assets.site_asset_transfer(
+        "begin", PROJECT, PATH, sha256=sha(HEADER), total_bytes=len(HEADER)
+    )
+    assert start["ok"], start
+    upload_id = start["result"]["upload_id"]
+    encoded, part_sha = _part(HEADER)
+    assert site_assets.site_asset_transfer(
+        "chunk", PROJECT, PATH, upload_id=upload_id,
+        chunk_b64=encoded, chunk_sha256=part_sha,
+    )["ok"]
+    with candidate_directory_admission(root, exclusive=True):
+        blocked = site_assets.site_asset_transfer("finish", PROJECT, PATH, upload_id=upload_id)
+        assert not blocked["ok"]
+        assert blocked["error"]["code"] == "WORKSPACE_CONTENDED"
+        assert blocked["error"]["retryable"] is True
+        assert not (root / PATH).exists()
+        staged = site_assets.site_asset_transfer("status", PROJECT, PATH, upload_id=upload_id)
+        assert staged["ok"] and staged["result"]["next_offset"] == len(HEADER)
+    finished = site_assets.site_asset_transfer("finish", PROJECT, PATH, upload_id=upload_id)
+    assert finished["ok"], finished
+    assert (root / PATH).read_bytes() == HEADER
 
 
 def test_mcp_adapter_envelope_and_tool_visibility(workspace, monkeypatch):

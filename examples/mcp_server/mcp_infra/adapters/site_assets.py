@@ -12,6 +12,7 @@ from tool_results import tool_error, tool_success
 
 from app.workspace.asset_transfer import AssetTransferStore
 from app.workspace.assets import AssetConflict, AssetError
+from app.workspace.maintenance import CandidateMaintenanceContended
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_server.mcp_infra._server_ref import server_attr
 from examples.mcp_server.mcp_infra.tool_registry import instrumented, register_tool
@@ -71,6 +72,11 @@ def site_asset_transfer(
         else:
             raise AssetError("Unknown asset transfer action")
         return tool_success(tool=tool, result=result)
+    except CandidateMaintenanceContended as exc:
+        return tool_error(
+            tool=tool, code="WORKSPACE_CONTENDED", message=str(exc),
+            retryable=True, source="gateway",
+        )
     except AssetConflict as exc:
         return tool_error(
             tool=tool, code="ASSET_CONFLICT", message=str(exc),

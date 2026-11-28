@@ -107,7 +107,17 @@ shared lock on the enclosing managed clone for their full operation. This
 covers cooperating REST and MCP file writers even across processes and
 registered aliases of the same directory, without creating a worktree lock
 file. Contention returns HTTP 409 / WORKSPACE_CONTENDED before mutation;
-normal writes resume when the file descriptor closes.
+normal writes resume when the file descriptor closes. The common binary
+asset publisher uses the same shared admission before creating parents or
+writing bytes. REST uploads, chunked MCP finish, and publication of converted
+media return retryable contention before filesystem mutation; a denied finish
+retains staged bytes for status and safe retry. Media conversion may already
+have completed on its isolated worker, but cannot publish into the candidate
+until maintenance has ended. The transactional registered-project patch
+endpoint also participates: shared admission covers reading and verifying
+preimages, backups, all writes and rollback/cleanup. Dry-run preview remains
+read-only and available during maintenance. A denied mutation returns HTTP
+409 / retryable WORKSPACE_CONTENDED before any file is changed.
 
 **Scope boundary:** the open-PR prohibition remains in force. These gates
 exclude concurrent registered MCP invocations within one process and the

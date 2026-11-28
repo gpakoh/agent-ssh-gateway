@@ -60,6 +60,7 @@ from app.services.file_editing import edit_many
 from app.services.project_patch import ProjectNotFoundError, apply_project_patch
 from app.services.project_structure import scan_project_structure, scan_project_tree
 from app.state import _err
+from app.workspace.maintenance import CandidateMaintenanceContended
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +202,11 @@ async def project_apply_patch(
             expected_hashes=req.expected_hashes,
             dry_run=req.dry_run,
         )
+    except CandidateMaintenanceContended as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_err(409, str(exc), code="WORKSPACE_CONTENDED", retryable=True),
+        ) from exc
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=_err(404, str(exc))) from exc
     except (PatchValidationError, HashMismatchError) as exc:
