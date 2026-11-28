@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
-MAX_WORKFLOW_BYTES = 65536
+MAX_WORKFLOW_BYTES = 128 * 1024
 MAX_RECEIPT_BYTES = 32768
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}\Z")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
@@ -467,13 +467,32 @@ async def dispatch_workflow(
         )
         try:
             if (
-                content.get("type") != "file"
+                not isinstance(content, dict)
+                or content.get("type") != "file"
                 or content.get("encoding") != "base64"
                 or content.get("resolved_commit_sha") != expected_ref_sha
                 or content.get("path") != workflow
+                or content.get("truncated", False) is not False
+                or content.get("content_omitted", False) is not False
+                or type(content.get("size")) is not int
+                or not 0 < content["size"] <= MAX_WORKFLOW_BYTES
+                or not isinstance(content.get("sha"), str)
+                or not SHA.fullmatch(content["sha"])
+                or not isinstance(content.get("content"), str)
+                or len(content["content"]) != 4 * ((content["size"] + 2) // 3)
             ):
                 raise ValueError
             raw = base64.b64decode(content["content"], validate=True)
+            # Match the Git blob identifier from the commit-pinned contents
+            # response; the receipt separately hashes the full bytes with SHA256.
+            if (
+                len(raw) != content["size"]
+                or hashlib.sha1(
+                    f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False
+                ).hexdigest()
+                != content["sha"]
+            ):
+                raise ValueError
         except (ValueError, TypeError, KeyError) as exc:
             raise DispatchRefused(
                 "WORKFLOW_INVALID", "Workflow source is not attested at the expected commit"
