@@ -706,7 +706,24 @@ def _recover_pending_admitted(
             if Path(meta["project_root"]).resolve() != resolved_root:
                 continue
             with _target_lock(journal_root, resolved_root, relative_path):
-                results.append(_recover_one(resolved_root, journal_root, journal_path, meta))
+                # A previous holder may have finished or replaced this
+                # journal while recovery waited for the target lock. Never
+                # restore or clean a different transaction using stale metadata.
+                try:
+                    current_meta = _validate_journal_meta(
+                        journal_path, json.loads(journal_path.read_text(encoding="utf-8"))
+                    )
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    raise SupervisorIntegrationError(
+                        f"journal cannot be revalidated under target lock: {exc}"
+                    ) from exc
+                if current_meta != meta:
+                    raise SupervisorIntegrationError(
+                        "journal changed while waiting for target lock; retained for a new sweep"
+                    )
+                results.append(_recover_one(resolved_root, journal_root, journal_path, current_meta))
         except SupervisorIntegrationError as exc:
             logger.warning("recovery failed closed for %s: %s", journal_path, exc)
             results.append(

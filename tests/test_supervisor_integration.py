@@ -421,6 +421,60 @@ class TestRecoverPending:
             assert target.read_bytes() == ORIGINAL_BYTES
             assert not journal.exists() and not backup.exists()
 
+    @pytest.mark.parametrize("replacement", ["absent", "new", "malformed"])
+    def test_recovery_rechecks_journal_after_target_lock(self, tmp_path, monkeypatch, replacement):
+        from contextlib import contextmanager
+
+        root = tmp_path / "proj"
+        target = _prepare(root)
+        journal_root = tmp_path / "journal"
+        journal, backup = self._pending_journal(root, journal_root)
+        target.write_bytes(NEW_BYTES)
+        actual_lock = si._target_lock
+        intervened = False
+
+        @contextmanager
+        def intervening_writer(*args):
+            nonlocal intervened
+            # A real preceding lock holder completes the first transaction
+            # after recovery has read its metadata but before recovery owns
+            # the lock. It can then start a different transaction on the
+            # same target, reusing the deterministic journal path.
+            if not intervened:
+                intervened = True
+                with actual_lock(*args):
+                    si._cleanup_journal(journal, backup, journal_root)
+                    if replacement != "absent":
+                        si._prepare_journal(
+                            journal_root, root.resolve(), "f.txt", target,
+                            target.stat(), NEW_BYTES, _sha256(NEW2_BYTES),
+                        )
+                        target.write_bytes(ORIGINAL_BYTES)
+                        if replacement == "malformed":
+                            journal.write_text("{", encoding="utf-8")
+            with actual_lock(*args) as lock:
+                yield lock
+
+        monkeypatch.setattr(si, "_target_lock", intervening_writer)
+        results = si.recover_pending(root, journal_root)
+        assert intervened
+        if replacement == "absent":
+            assert results == []
+            assert target.read_bytes() == NEW_BYTES
+            assert not journal.exists() and not backup.exists()
+        else:
+            assert len(results) == 1
+            assert results[0].status == "error"
+            assert results[0].journal_retained is True
+            assert target.read_bytes() == ORIGINAL_BYTES
+            assert journal.exists() and backup.read_bytes() == NEW_BYTES
+            if replacement == "new":
+                # A subsequent sweep can safely recover the new transaction.
+                retry = si.recover_pending(root, journal_root)
+                assert [item.status for item in retry] == ["restored"]
+                assert target.read_bytes() == NEW_BYTES
+                assert not journal.exists() and not backup.exists()
+
     def test_restores_partial_state(self, tmp_path):
         root = tmp_path / "proj"
         target = _prepare(root)

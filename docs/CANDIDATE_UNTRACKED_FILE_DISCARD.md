@@ -122,8 +122,11 @@ and backups use exclusive creation. On a failed step, only this operation's
 own artifacts are removed after successful rollback and unchanged target
 observation; an ambiguous target or failed rollback retains recovery evidence.
 This is not a general stale-artifact sweep or protection from nonparticipating
-host writers. Supervisor
-single-file integration and recovery of pending journals also hold shared
+host writers. Supervisor recovery revalidates its journal under the target
+lock before restoring or removing it: an already-removed journal is skipped,
+and changed or invalid metadata is retained for a subsequent sweep or manual
+reconciliation. Supervisor single-file integration and recovery of pending
+journals also hold shared
 candidate admission for the full write/recovery lifetime, including journal
 creation, rollback and cleanup. Contention is retryable and leaves both the
 target bytes and pending journal untouched.
