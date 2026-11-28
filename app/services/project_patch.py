@@ -14,6 +14,7 @@ import os
 import shutil
 import uuid
 from pathlib import Path
+from typing import Any
 
 from app.models import ProjectPatchApplyResponse, ProjectPatchFileResult
 from app.patch_apply import (
@@ -21,6 +22,7 @@ from app.patch_apply import (
     PatchValidationError,
     RollbackFailedError,
 )
+from app.workspace.maintenance import candidate_directory_admission, managed_candidate_root
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +119,22 @@ async def apply_project_patch(
             files=file_results,
         )
 
+    candidate = managed_candidate_root(project_root)
+    if candidate is not None:
+        with candidate_directory_admission(candidate, exclusive=False):
+            return _apply_patch_files(project_root, applier, files, rid, expected_hashes)
+    return _apply_patch_files(project_root, applier, files, rid, expected_hashes)
+
+
+def _apply_patch_files(
+    project_root: Path,
+    applier: PatchApplier,
+    files: list[dict[str, Any]],
+    rid: str,
+    expected_hashes: dict[str, str] | None,
+) -> ProjectPatchApplyResponse:
+    """Apply and roll back under the caller's maintenance admission."""
+    file_results: list[ProjectPatchFileResult] = []
     # Apply: read, verify hashes, apply in memory
     prepared: list[tuple[Path, str, str, int, bool]] = []
 

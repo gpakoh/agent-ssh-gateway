@@ -113,7 +113,11 @@ writing bytes. REST uploads, chunked MCP finish, and publication of converted
 media return retryable contention before filesystem mutation; a denied finish
 retains staged bytes for status and safe retry. Media conversion may already
 have completed on its isolated worker, but cannot publish into the candidate
-until maintenance has ended.
+until maintenance has ended. The transactional registered-project patch
+endpoint also participates: shared admission covers reading and verifying
+preimages, backups, all writes and rollback/cleanup. Dry-run preview remains
+read-only and available during maintenance. A denied mutation returns HTTP
+409 / retryable WORKSPACE_CONTENDED before any file is changed.
 
 **Scope boundary:** the open-PR prohibition remains in force. These gates
 exclude concurrent registered MCP invocations within one process and the
