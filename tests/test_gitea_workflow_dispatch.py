@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import multiprocessing
 import os
@@ -125,13 +126,24 @@ class Client:
 
     async def get_file(self, owner, repo, *, path, branch, include_content, max_content_bytes):
         assert branch == HEAD and path == PATH and include_content is True
-        return {
+        result = {
             "path": path,
             "type": "file",
             "encoding": "base64",
             "resolved_commit_sha": HEAD,
+            "size": len(self.raw),
+            "sha": hashlib.sha1(
+                f"blob {len(self.raw)}\0".encode() + self.raw, usedforsecurity=False
+            ).hexdigest(),
             "content": base64.b64encode(self.raw).decode(),
         }
+        if len(self.raw) > max_content_bytes:
+            result.update(
+                content="[truncated]",
+                truncated=True,
+                content_bytes=len(self.raw),
+            )
+        return result
 
     async def list_workflow_runs(self, owner, repo, workflow_id):
         assert workflow_id == "dispatch-probe.yml"
@@ -302,6 +314,53 @@ async def test_dry_run_checks_inputs_without_reserving_or_posting(tmp_path):
     assert (await status(client, tmp_path))["state"] == "not_found"
     await dispatch_workflow(client, **request(tmp_path))
     assert client.posts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [65536, 68072, 131072])
+async def test_complete_large_workflow_preflight_is_attested(tmp_path, size):
+    client = Client()
+    client.raw = RAW + b"#" + b"x" * (size - len(RAW) - 2) + b"\n"
+    result = await dispatch_workflow(client, **request(tmp_path, dry_run=True))
+    assert result["state"] == "preflight_passed"
+    assert result["workflow_sha256"] == hashlib.sha256(client.raw).hexdigest()
+    assert client.posts == 0 and not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"truncated": True},
+        {"content_omitted": True},
+        {"content": "eA=="},
+        {"content": None},
+        {"sha": "c" * 40},
+        {"size": True},
+        {"size": 1},
+        {"resolved_commit_sha": "c" * 40},
+    ],
+)
+async def test_incomplete_or_mismatched_workflow_never_crosses_post(tmp_path, change):
+    client = Client()
+    original = client.get_file
+
+    async def modified(*args, **kwargs):
+        return {**await original(*args, **kwargs), **change}
+
+    client.get_file = modified
+    with pytest.raises(DispatchRefused):
+        await dispatch_workflow(client, **request(tmp_path))
+    assert client.posts == 0 and not list(tmp_path.glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_overbound_workflow_never_crosses_post(tmp_path):
+    client = Client()
+    client.raw = RAW + b"#" + b"x" * 131072
+    with pytest.raises(DispatchRefused):
+        await dispatch_workflow(client, **request(tmp_path))
+    assert client.posts == 0 and not list(tmp_path.glob("*.json"))
 
 
 @pytest.mark.parametrize(
