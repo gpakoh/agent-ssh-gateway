@@ -894,8 +894,8 @@ class RedisJobQueue:
         local result = {}
         for _, jid in ipairs(candidates) do
             local env_key = env_prefix .. jid
-            local raw = redis.call('GET', env_key)
-            if raw then
+            local raw = redis.pcall('GET', env_key)
+            if type(raw) == 'string' then
                 local decoded, env = pcall(cjson.decode, raw)
                 if decoded and type(env) == 'table'
                    and env['job_id'] == jid
@@ -956,8 +956,8 @@ class RedisJobQueue:
         local result = {}
         for _, jid in ipairs(candidates) do
             local env_key = prefix .. jid
-            local raw = redis.call('GET', env_key)
-            if raw then
+            local raw = redis.pcall('GET', env_key)
+            if type(raw) == 'string' then
                 local decoded, env = pcall(cjson.decode, raw)
                 if decoded and type(env) == 'table'
                    and env['job_id'] == jid
@@ -1004,15 +1004,15 @@ class RedisJobQueue:
             local reply = redis.call('SCAN', cursor, 'MATCH', sub_prefix .. '*', 'COUNT', limit)
             cursor = tostring(reply[1])
             for _, sub_key in ipairs(reply[2]) do
-                local raw = redis.call('GET', sub_key)
-                if raw then
+                local raw = redis.pcall('GET', sub_key)
+                if type(raw) == 'string' then
                     local decoded, claim = pcall(cjson.decode, raw)
                     if decoded and type(claim) == 'table'
                        and type(claim['job_id']) == 'string'
                        and claim['job_id'] ~= '' then
                         local jid = claim['job_id']
-                        local env_raw = redis.call('GET', env_prefix .. jid)
-                        if env_raw then
+                        local env_raw = redis.pcall('GET', env_prefix .. jid)
+                        if type(env_raw) == 'string' then
                             local env_decoded, env = pcall(cjson.decode, env_raw)
                             if env_decoded and type(env) == 'table'
                                and env['job_id'] == jid
