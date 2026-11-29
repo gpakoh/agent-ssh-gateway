@@ -1055,6 +1055,42 @@ class TestRecoverJobInvalidEnvelope:
         assert result is None
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"stdin_b64": "!!!"},
+            {"stdin_b64": "aGVsbG8"},
+            {"stdin_b64": None},
+            {"status": "processing", "lease_expiry": "invalid"},
+            {"status": "processing", "lease_expiry": float("nan")},
+            {"status": "processing", "lease_expiry": None},
+            {"status": "processing", "lease_expiry": True},
+        ],
+    )
+    async def test_invalid_recovery_input_never_schedules_ssh(self, overrides):
+        q = _make_queue()
+        calls = [0]
+        mgr = _make_manager(q, _make_stream(calls), calls)
+        envelope = {
+            "job_id": "bad-job",
+            "session_id": "s1",
+            "command": "echo",
+            "owner_id": "o",
+            "timeout": 3600,
+            "stdin_b64": "aGVsbG8=",
+            "status": "pending",
+        }
+        envelope.update(overrides)
+        try:
+            assert await mgr.recover_job(envelope) is None
+            assert await mgr.get_job("bad-job") is None
+            assert "bad-job" not in mgr._session_leases
+            assert calls[0] == 0
+        finally:
+            await mgr.force_cleanup()
+
+
 class TestRecoverJobAlreadyInMemory:
     @pytest.mark.asyncio
     async def test_duplicate_recovery_skipped(self):

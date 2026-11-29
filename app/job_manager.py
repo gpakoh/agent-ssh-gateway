@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
 import os
 import time
 import uuid
@@ -703,10 +704,12 @@ class JobManager:
             submission_key = str(envelope.get("submission_key", "")).strip() or None
             redact_path_prefix = envelope.get("redact_path_prefix")
             timeout = int(envelope.get("timeout", 3600))
-            try:
-                stdin = base64.b64decode(envelope.get("stdin_b64", ""))
-            except Exception:
-                stdin = b""
+            stdin_b64 = envelope.get("stdin_b64", "")
+            if not isinstance(stdin_b64, str):
+                raise ValueError("invalid durable stdin encoding")
+            # Never substitute an empty payload for corrupt persisted input:
+            # doing so changes the accepted command's execution semantics.
+            stdin = base64.b64decode(stdin_b64, validate=True)
         except (KeyError, TypeError, ValueError):
             logger.warning("Invalid durable envelope — skipping recovery")
             return None
@@ -723,7 +726,17 @@ class JobManager:
                 # must never be automatically replayed after restart.
                 return None
             lease_expiry = envelope.get("lease_expiry")
-            if lease_expiry is not None and float(lease_expiry) >= time.time():
+            if isinstance(lease_expiry, bool) or not isinstance(lease_expiry, (int, float)):
+                logger.warning("Invalid durable processing lease — skipping recovery")
+                return None
+            try:
+                valid_expiry = math.isfinite(lease_expiry)
+            except OverflowError:
+                valid_expiry = False
+            if not valid_expiry:
+                logger.warning("Invalid durable processing lease — skipping recovery")
+                return None
+            if lease_expiry >= time.time():
                 # Still owned by a live lease; recovery callers must not race it.
                 return None
 
