@@ -540,19 +540,28 @@ class RedisJobQueue:
         local token = ARGV[1]
         local lease_ttl = tonumber(ARGV[2])
         local now = tonumber(ARGV[3])
-        local env_json = redis.call('GET', env_key)
-        if not env_json then
+        local jid = ARGV[4]
+        local env_json = redis.pcall('GET', env_key)
+        if type(env_json) ~= 'string' then
             return 0
         end
-        local env = cjson.decode(env_json)
+        local decoded, env = pcall(cjson.decode, env_json)
+        if not decoded or type(env) ~= 'table' or env['job_id'] ~= jid then
+            return 0
+        end
         local st = env['status']
-        if st == 'completed' or st == 'failed' or st == 'cancelled' or st == 'ambiguous' then
+        if st ~= 'pending' and st ~= 'processing' then
             return 0
         end
-        -- A crashed worker with acknowledged cancellation intent must never
-        -- be automatically re-executed: its remote outcome is ambiguous.
-        if st == 'processing' and env['cancel_requested'] then
+        -- Cancellation and malformed intent must fail closed before execution.
+        if env['cancel_requested'] ~= nil and env['cancel_requested'] ~= false then
             return 0
+        end
+        if st == 'processing' then
+            local expiry = env['lease_expiry']
+            if type(expiry) ~= 'number' or not (expiry > -math.huge and expiry < math.huge) then
+                return 0
+            end
         end
         if st == 'processing' and env['worker_token'] == token then
             -- Same worker reclaiming after crash/restart.
@@ -593,6 +602,7 @@ class RedisJobQueue:
                 worker_token,
                 str(lease_ttl),
                 str(now),
+                job_id,
             )
             if isinstance(result, (list, tuple)):
                 return int(result[0]) == 1

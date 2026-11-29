@@ -90,6 +90,56 @@ async def _exercise_recovery(queue: RedisJobQueue) -> None:
     assert await client.zscore(queue._processing_key, "wrong-type-processing") == now - 10
 
 
+async def _exercise_claim_validation(queue: RedisJobQueue) -> None:
+    client = queue._redis
+    assert client is not None
+    now = time.time()
+    invalid = {
+        "bad-json-claim": "{",
+        "scalar-claim": "1",
+        "wrong-id-claim": '{"job_id":"other","status":"pending"}',
+        "unknown-status-claim": '{"job_id":"unknown-status-claim","status":"unknown"}',
+        "missing-status-claim": '{"job_id":"missing-status-claim"}',
+        "cancel-pending-claim": json.dumps({
+            "job_id": "cancel-pending-claim", "status": "pending", "cancel_requested": True,
+        }),
+    }
+    for suffix, expiry in (
+        ("missing", None), ("bool", True), ("string", "invalid"),
+    ):
+        jid = "lease-" + suffix
+        invalid[jid] = json.dumps({
+            "job_id": jid, "status": "processing", "lease_expiry": expiry,
+            "worker_token": "worker",
+        })
+    for jid, raw in invalid.items():
+        key = queue._job_prefix + jid
+        await client.set(key, raw)
+        assert not await queue.claim_durable_execution(jid, worker_token="worker")
+        assert await client.get(key) == raw
+        assert await client.get(queue._lease_prefix + jid) is None
+        assert await client.zscore(queue._processing_key, jid) is None
+    wrong_type = queue._job_prefix + "wrong-type-claim"
+    await client.rpush(wrong_type, "evidence")
+    assert not await queue.claim_durable_execution("wrong-type-claim", worker_token="worker")
+    assert await client.lrange(wrong_type, 0, -1) == ["evidence"]
+
+    for jid, status, expiry in (
+        ("claim-pending", "pending", None),
+        ("claim-expired", "processing", now - 10),
+        ("claim-active", "processing", now + 60),
+    ):
+        await client.set(queue._job_prefix + jid, json.dumps({
+            "job_id": jid, "status": status, "lease_expiry": expiry,
+            "worker_token": "old", "cancel_requested": False,
+        }))
+        assert await queue.claim_durable_execution(jid, worker_token="worker") == (
+            jid != "claim-active"
+        )
+        if jid != "claim-active":
+            assert await queue.claim_durable_execution(jid, worker_token="worker")
+
+
 @pytest.mark.asyncio
 async def test_recovery_lua_interpreter():
     import fakeredis.aioredis
@@ -101,6 +151,7 @@ async def test_recovery_lua_interpreter():
         queue = RedisJobQueue()
         queue._redis = client
         await _exercise_recovery(queue)
+        await _exercise_claim_validation(queue)
     finally:
         await client.aclose()
 
@@ -134,6 +185,7 @@ async def test_native_redis_recovery_lua():
             queue = RedisJobQueue()
             queue._redis = client
             await _exercise_recovery(queue)
+            await _exercise_claim_validation(queue)
         finally:
             try:
                 await client.aclose()
