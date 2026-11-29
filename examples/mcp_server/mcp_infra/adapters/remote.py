@@ -1393,7 +1393,8 @@ async def _gitea_ci_evidence(
     required_contexts: tuple[str, ...] | None = None,
 ) -> str:
     workflow_payload = await client.list_workflows(owner, repo)
-    if _configured_workflow_count(workflow_payload) is None:
+    workflow_count = _configured_workflow_count(workflow_payload)
+    if workflow_count is None:
         return "CI_EVIDENCE_INCOMPLETE"
 
     try:
@@ -1506,7 +1507,22 @@ async def _gitea_ci_evidence(
                 required_contexts, context_groups, latest_exact_head_run,
                 expected_total, first_page_ids,
             )
-        if len(context_groups) > 1 and latest_exact_head_run is not None:
+        # Even one protected workflow can coexist with a newer unrelated
+        # PR run (including a workflow added only on the feature branch).
+        # Bind configured required contexts to the provider workflow endpoint.
+        # Retain the existing zero-workflow bootstrap path for a single group.
+        if latest_exact_head_run is not None and (
+            len(context_groups) > 1 or (workflow_count > 0 and context_groups)
+        ):
+            if len(context_groups) == 1:
+                # Preserve the existing conservative latest-PR green gate.
+                if (
+                    latest_exact_head_run.get("status") != "completed"
+                    or latest_exact_head_run.get("conclusion") != "success"
+                ):
+                    return "CI_NOT_GREEN"
+                if _ci_run_provenance_receipt(latest_exact_head_run, owner, repo) is None:
+                    return "CI_EVIDENCE_INCOMPLETE"
             return await _gitea_multi_workflow_ci_evidence(
                 client, owner, repo, expected_head_sha, workflow_payload,
                 context_groups, expected_total, first_page_ids,

@@ -142,7 +142,7 @@ class FakeMergeClient:
         self.apply_merge = apply_merge
         self.post_merge_read_failures = post_merge_read_failures
         self.workflow_payload = (
-            {"total_count": 1, "workflows": [{}]}
+            {"total_count": 1, "workflows": [{"id": "ci.yml", "name": "CI", "state": "active"}]}
             if workflow_payload is _DEFAULT_WORKFLOW_PAYLOAD
             else workflow_payload
         )
@@ -241,6 +241,11 @@ class FakeMergeClient:
         }
         self._last_ci_run = run
         return {"total_count": 1, "workflow_runs": [run]}
+
+    async def list_pull_request_workflow_runs(self, owner, repo, workflow_id):
+        assert (owner, repo, workflow_id) == ("owner", "repo", "ci.yml")
+        assert self._last_ci_run is not None
+        return {"total_count": 1, "workflow_runs": [dict(self._last_ci_run)]}
 
     async def get_action_run(self, owner: str, repo: str, run_id: int):
         assert (owner, repo) == ("owner", "repo")
@@ -1096,7 +1101,7 @@ async def test_adapter_merges_only_expected_green_head_and_confirms_result(monke
     ]
     assert client.pr_reads == 3
     assert client.workflow_reads == 2
-    assert client.action_run_pages == [1, 1, 1, 1]
+    assert client.action_run_pages == [1, 1, 1, 1, 1, 1]
     assert client.operations[-2:] == ["list_action_runs:1", "merge"]
     assert "token" not in repr(result)
 
@@ -1786,7 +1791,7 @@ async def test_adapter_second_ci_proof_blocks_new_pending_run_before_post(monkey
     assert result["error"]["code"] == "CI_NOT_GREEN"
     assert result["error"]["retryable"] is True
     assert client.workflow_reads == 2
-    assert client.action_run_pages == [1, 1, 1, 1]
+    assert client.action_run_pages == [1, 1, 1, 1, 1]
     assert client.operations[-1] == "list_action_runs:1"
     assert client.merge_calls == []
 
