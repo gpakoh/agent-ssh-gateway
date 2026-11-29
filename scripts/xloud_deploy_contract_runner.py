@@ -274,6 +274,7 @@ _LINKED_PROOF_MODES = frozenset({
 })
 _PROOF_STDOUT_LIMIT = 4096
 _PROOF_STDERR_LIMIT = 16384
+_PROOF_IMAGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _PROOF_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
 
 
@@ -373,6 +374,10 @@ def _proof_fields(args: argparse.Namespace, snapshot: dict[str, object]) -> dict
             or accepted.get("DEPLOYMENT_ATTEMPT_ID") != args.expected_deployment_attempt_id
             or accepted.get("INTENT_SHA256") != args.expected_intent_sha256):
         raise ValueError("linked accepted state required")
+    if (accepted.get("SITE_IMAGE") != args.expected_accepted_site_ref
+            or accepted.get("INTAKE_IMAGE") != args.expected_accepted_intake_ref
+            or accepted.get("STABILITY_SECONDS") != str(args.expected_accepted_stability_seconds)):
+        raise ValueError("accepted release lease mismatch")
     fields = {
         "status": "postaccepted_preflight_ok",
         "scope": "local_state_and_image_identity_only",
@@ -397,6 +402,8 @@ def _proof_fields(args: argparse.Namespace, snapshot: dict[str, object]) -> dict
                 or journal.get("STATE_VERSION") != "3" or journal.get("PHASE") != "committing"
                 or journal.get("PREVIOUS_LKG_SHA256") == lkg["sha256"]):
             raise ValueError("linked committing journal required")
+        if journal.get("PREVIOUS_LKG_SHA256") != args.expected_prior_lkg_sha256:
+            raise ValueError("prior LKG lease mismatch")
         for key in ("DEPLOYMENT_ATTEMPT_ID", "INTENT_SHA256", "SOURCE_REVISION", "SITE_IMAGE",
                     "INTAKE_IMAGE", "SITE_IMAGE_ID", "INTAKE_IMAGE_ID"):
             if journal.get(key) != accepted[key]:
@@ -444,6 +451,21 @@ def _run_linked_qualification(
             or not (args.expected_pending_sha256 == "absent" or _STATE_SHA256.fullmatch(args.expected_pending_sha256))
             or type(args.stability_seconds) is not int or not 90 <= args.stability_seconds <= 300):
         raise ValueError("qualification requires exact leases")
+    for ref in (args.expected_accepted_site_ref, args.expected_accepted_intake_ref):
+        if not isinstance(ref, str) or not _PROOF_IMAGE_REF.fullmatch(ref) or ref == "absent":
+            raise ValueError("invalid accepted release lease")
+    if (args.expected_accepted_site_ref == args.expected_accepted_intake_ref
+            or type(args.expected_accepted_stability_seconds) is not int
+            or not 90 <= args.expected_accepted_stability_seconds <= 300):
+        raise ValueError("invalid accepted release lease")
+    prior = args.expected_prior_lkg_sha256
+    if args.mode == "postaccepted-preflight":
+        if prior is not None:
+            raise ValueError("unexpected prior LKG lease")
+    elif (not isinstance(prior, str)
+          or not (prior == "absent" or _STATE_SHA256.fullmatch(prior))
+          or prior == args.expected_lkg_sha256):
+        raise ValueError("invalid prior LKG lease")
     if _proof_script_digest(script) != args.expected_script_sha256:
         raise ValueError("qualification script lease mismatch")
     before = _observe_linked_state(state_dir, secret=secret)
@@ -615,6 +637,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-deployment-attempt-id")
     parser.add_argument("--expected-intent-sha256")
     parser.add_argument("--expected-lkg-sha256")
+    parser.add_argument("--expected-prior-lkg-sha256")
+    parser.add_argument("--expected-accepted-site-ref")
+    parser.add_argument("--expected-accepted-intake-ref")
+    parser.add_argument("--expected-accepted-stability-seconds", type=int)
     parser.add_argument("--expected-pending-sha256")
     parser.add_argument("--expected-directory-identity")
     parser.add_argument("--expected-site-started-at")

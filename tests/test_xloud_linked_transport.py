@@ -95,6 +95,10 @@ def prepare_proof(args, mode):
                INTAKE_CONTAINER_ID="4" * 64, SITE_IPV4="192.0.2.149", STABILITY_SECONDS="90")
     args.expected_lkg_sha256 = write_state(path / "lkg.state", lkg)
     args.expected_pending_sha256 = "absent"
+    args.expected_prior_lkg_sha256 = None if mode == "postaccepted-preflight" else "absent"
+    args.expected_accepted_site_ref = args.site_image
+    args.expected_accepted_intake_ref = args.intake_image
+    args.expected_accepted_stability_seconds = 90
     fields = {
         "status": "postaccepted_preflight_ok",
         "deployment_attempt_id": ATTEMPT, "intent_sha256": INTENT,
@@ -459,3 +463,106 @@ async def test_fixed_runner_cli_through_outer_transport(args, mode, mismatch):
         with pytest.raises(ProofRejected):
             await run_linked_qualification(argv, **kwargs)
     assert {p.name: p.read_bytes() for p in state_dir.iterdir()} == before
+
+
+@pytest.mark.parametrize("mode", ["commit-reconcile-preflight", "commit-reconcile-stability"])
+@pytest.mark.parametrize("prior", [None, "bad", "9" * 64])
+def test_independent_prior_lkg_lease_required_before_child(args, mode, prior):
+    fields = prepare_proof(args, mode)
+    args.expected_prior_lkg_sha256 = prior
+    marker = Path(args.state_dir) / "child-ran"
+    set_script(args, f"touch {str(marker)!r}\n" + shell_frame(fields))
+    with pytest.raises(ValueError, match="prior LKG lease"):
+        runner._run(args)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("mode", ["postaccepted-preflight", "commit-reconcile-preflight"])
+@pytest.mark.parametrize("key,value", [
+    ("SITE_IMAGE", "registry.example/site:wrong"),
+    ("INTAKE_IMAGE", "registry.example/intake:wrong"),
+    ("STABILITY_SECONDS", "120"),
+])
+def test_accepted_state_must_match_independent_ref_and_duration(args, mode, key, value):
+    fields = prepare_proof(args, mode)
+    path = Path(args.state_dir) / "lkg.state"
+    data = dict(line.split("=", 1) for line in path.read_text().splitlines())
+    data[key] = value
+    # Deliberately update the hash lease. Matching bytes alone do not bind
+    # these semantic fields to the independently accepted release intent.
+    args.expected_lkg_sha256 = write_state(path, data)
+    fields["accepted_lkg_sha256"] = args.expected_lkg_sha256
+    if mode != "postaccepted-preflight" and key in {"SITE_IMAGE", "INTAKE_IMAGE"}:
+        pending = Path(args.state_dir) / "pending.state"
+        journal = dict(line.split("=", 1) for line in pending.read_text().splitlines())
+        journal[key] = value
+        args.expected_pending_sha256 = write_state(pending, journal)
+        fields["pending_sha256"] = args.expected_pending_sha256
+        setattr(args, key.lower(), value)
+    marker = Path(args.state_dir) / "child-ran"
+    set_script(args, f"touch {str(marker)!r}\n" + shell_frame(fields))
+    with pytest.raises(ValueError, match="accepted release lease"):
+        runner._run(args)
+    assert not marker.exists()
+
+
+def test_postaccepted_does_not_claim_prior_lkg_proof(args):
+    fields = prepare_proof(args, "postaccepted-preflight")
+    args.expected_prior_lkg_sha256 = "9" * 64
+    marker = Path(args.state_dir) / "child-ran"
+    set_script(args, f"touch {str(marker)!r}\n" + shell_frame(fields))
+    with pytest.raises(ValueError, match="prior LKG lease"):
+        runner._run(args)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("prior", ["absent", "9" * 64])
+def test_exact_prior_lkg_lease_allows_reconciliation_without_admission_env(args, prior):
+    fields = prepare_proof(args, "commit-reconcile-preflight")
+    pending = Path(args.state_dir) / "pending.state"
+    journal = dict(line.split("=", 1) for line in pending.read_text().splitlines())
+    journal["PREVIOUS_LKG_SHA256"] = prior
+    args.expected_pending_sha256 = write_state(pending, journal)
+    args.expected_prior_lkg_sha256 = prior
+    fields["pending_sha256"] = args.expected_pending_sha256
+    set_script(args, 'test -z "${XLOUD_EXPECTED_PRIOR_LKG_SHA256+x}" || exit 7\n' + shell_frame(fields))
+    before = pending.read_bytes()
+    result = runner._run(args)
+    assert result["stdout"] == frame(fields)
+    assert result["authorizes_mutation"] is False
+    assert pending.read_bytes() == before
+
+
+@pytest.mark.parametrize("field,value", [
+    ("expected_accepted_site_ref", None),
+    ("expected_accepted_site_ref", "-flag"),
+    ("expected_accepted_intake_ref", "registry.example/site:release"),
+    ("expected_accepted_intake_ref", "absent"),
+    ("expected_accepted_stability_seconds", None),
+    ("expected_accepted_stability_seconds", True),
+    ("expected_accepted_stability_seconds", 301),
+])
+def test_malformed_accepted_release_lease_never_starts_child(args, field, value):
+    fields = prepare_proof(args, "postaccepted-preflight")
+    setattr(args, field, value)
+    marker = Path(args.state_dir) / "child-ran"
+    set_script(args, f"touch {str(marker)!r}\n" + shell_frame(fields))
+    with pytest.raises(ValueError, match="accepted release lease"):
+        runner._run(args)
+    assert not marker.exists()
+
+
+def test_postaccepted_helper_distinguishes_target_and_accepted_refs(args):
+    fields = prepare_proof(args, "postaccepted-preflight")
+    args.site_image = "registry.example/site:future"
+    args.intake_image = "registry.example/intake:future"
+    args.site_image_id = "sha256:" + "5" * 64
+    args.intake_image_id = "sha256:" + "6" * 64
+    args.source_revision = "f" * 40
+    args.stability_seconds = 120
+    fields.update(target_source_revision=args.source_revision, target_site_image_id=args.site_image_id,
+                  target_intake_image_id=args.intake_image_id)
+    set_script(args, shell_frame(fields))
+    result = runner._run(args)
+    assert result["stdout"] == frame(fields)
+    assert result["authorizes_mutation"] is False

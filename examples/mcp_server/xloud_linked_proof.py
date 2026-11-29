@@ -122,7 +122,8 @@ def _pair_fields(pair: ReleasePair, prefix: str) -> dict[str, str]:
     }
 
 
-def _expected_fields(expected: ProofExpectation) -> dict[str, str]:
+def expected_proof_fields(expected: ProofExpectation) -> dict[str, str]:
+    """Validate independent proof expectations before dispatch or parsing."""
     if not isinstance(expected, ProofExpectation) or not isinstance(expected.mode, ProofMode):
         raise ProofRejected("invalid proof expectation")
     site = _require(expected.site_container_id, _SHA256)
@@ -182,7 +183,7 @@ def validate_linked_proof(
     stdout. No raw response text is returned or included in errors.
     """
     _validate_transport(exit_code, truncated, elapsed_seconds)
-    fields = _expected_fields(expected)
+    fields = expected_proof_fields(expected)
     if expected.mode is ProofMode.STABILITY and elapsed_seconds < (expected.stability_seconds or 0):
         raise ProofRejected("stability duration not verified")
     observed = _read_fields(stdout, set(fields))
@@ -296,7 +297,7 @@ def validate_qualification_envelope(
     duration. Neither a matched envelope nor its proof authorizes mutation.
     """
     _validate_transport(exit_code, truncated, elapsed_seconds)
-    _expected_fields(expected)
+    expected_proof_fields(expected)
     _require(expected_script_sha256, _SHA256)
     _require(expected_directory_identity, _DIRECTORY_IDENTITY)
     if (type(raw) is not str or not 0 < len(raw) <= 16384 or not raw.isascii()
