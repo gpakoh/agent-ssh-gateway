@@ -193,10 +193,20 @@ dump_health_failure_diagnostics() {
   # other services expose synthetic/authenticated health surfaces whose
   # bodies are not suitable for unconditional CI logging.
   if [ "$container" = "web-ssh-gateway" ]; then
-    local health_json
-    health_json=$(docker exec "$container" python3 -c \
+    # The application may never bind its HTTP port. Inspect only fixed lifecycle
+    # fields before rollback, never State.Error, probe output, logs or Config.Env.
+    local snapshot health_json
+    local state_pattern='^(created|running|paused|restarting|removing|exited|dead)\|(true|false)\|-?[0-9]+\|[0-9]+\|(none|starting|healthy|unhealthy)\|[0-9]+\|(-?[0-9]+,){0,5}$'
+    if snapshot=$(timeout -k 2 8 docker inspect --format \
+      '{{.State.Status}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}|{{.State.Health.FailingStreak}}|{{range .State.Health.Log}}{{.ExitCode}},{{end}}{{else}}none|0|{{end}}' \
+      "$container" 2>/dev/null) && [[ "$snapshot" =~ $state_pattern ]]; then
+      echo "  $name lifecycle (status|oom|exit|restarts|health|streak|probe exits): $snapshot"
+    else
+      echo "  $name lifecycle: unavailable"
+    fi
+    health_json=$(timeout -k 2 8 docker exec "$container" python3 -c \
       "import json, urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8085/health', timeout=4)); print(json.dumps(d, sort_keys=True, separators=(',', ':')))" \
-      2>/dev/null || true)
+      2>/dev/null) || health_json=""
     if [ -n "$health_json" ]; then
       echo "  $name health detail: $health_json"
     else
