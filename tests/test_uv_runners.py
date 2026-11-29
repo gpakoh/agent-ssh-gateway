@@ -936,7 +936,8 @@ class TestRunUvToolContract:
         assert 'if [ -d "$metadata_dir" ] && [ ! -w "$metadata_dir" ]; then' in script
         assert 'verifier_uv uv sync --frozen --all-extras --no-install-project' in script
         assert 'UV_RUN_SYNC_FLAG="--no-sync"' in script
-        assert "uv run --frozen --all-extras $UV_RUN_SYNC_FLAG --directory /project" in script
+        assert "uv run --frozen --all-extras --no-sync --directory /project" in script
+        assert script.index("VERIFIER_CHECK_PHASE: sync") < script.index("VERIFIER_CHECK_PHASE: execute")
         assert "uv run --frozen --all-extras --no-install-project" not in script
 
     @pytest.mark.parametrize(
