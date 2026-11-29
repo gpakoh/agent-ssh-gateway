@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from unittest.mock import AsyncMock
 
@@ -143,20 +144,38 @@ class _FakeRedis:
             return await self._eval_scan_pending(script, numkeys, args)
         raise RuntimeError(f"Unknown Lua script: {script[:80]}")
 
+    @staticmethod
+    def _recovery_object(raw):
+        try:
+            value = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    @staticmethod
+    def _expired_lease(env, now):
+        expiry = env.get("lease_expiry")
+        if type(expiry) not in (int, float):
+            return False
+        try:
+            return math.isfinite(expiry) and expiry < now
+        except OverflowError:
+            return False
+
     async def _eval_reconcile_cancel(self, _script: str, _numkeys: int, args: tuple):
         proc_key, dead_key = args[0], args[1]
         env_prefix, lease_prefix, now_s = args[2], args[3], args[4]
         now = float(now_s)
         result = []
-        for jid, _score in list(self._zsets.get(proc_key, {}).items()):
-            raw = self._data.get(env_prefix + jid)
-            if not raw:
+        for jid, score in list(self._zsets.get(proc_key, {}).items()):
+            if not 0 <= score <= now:
                 continue
-            env = json.loads(raw)
-            if (env.get("status") == "processing"
-                    and env.get("cancel_requested")
-                    and env.get("lease_expiry")
-                    and now > env["lease_expiry"]):
+            env = self._recovery_object(self._data.get(env_prefix + jid))
+            if (env is not None
+                    and env.get("job_id") == jid
+                    and env.get("status") == "processing"
+                    and env.get("cancel_requested") is True
+                    and self._expired_lease(env, now)):
                 env["status"] = "ambiguous"
                 env["finished_at"] = now
                 env["remote_outcome"] = "ambiguous"
@@ -182,16 +201,15 @@ class _FakeRedis:
             raw = self._data.get(key)
             if not raw:
                 continue
-            try:
-                claim = json.loads(raw)
-                jid = str(claim.get("job_id", ""))
-                env_raw = self._data.get(env_prefix + jid)
-                if env_raw:
-                    env = json.loads(env_raw)
-                    if env.get("status") == "pending":
-                        result.append(jid)
-            except Exception:
+            claim = self._recovery_object(raw)
+            if claim is None:
                 continue
+            jid = claim.get("job_id")
+            if not isinstance(jid, str) or not jid:
+                continue
+            env = self._recovery_object(self._data.get(env_prefix + jid))
+            if env is not None and env.get("job_id") == jid and env.get("status") == "pending":
+                result.append(jid)
         return result
 
     async def _eval_reserve(self, _script: str, _numkeys: int, args: tuple):
@@ -369,14 +387,13 @@ class _FakeRedis:
         candidates = [jid for jid, score in zset.items() if 0 <= score <= now]
         result = []
         for jid in candidates:
-            raw = self._data.get(prefix + jid)
-            if raw:
-                env = json.loads(raw)
-                if (env.get("status") == "processing"
-                        and not env.get("cancel_requested")
-                        and env.get("lease_expiry")
-                        and now > env["lease_expiry"]):
-                    result.append(jid)
+            env = self._recovery_object(self._data.get(prefix + jid))
+            if (env is not None
+                    and env.get("job_id") == jid
+                    and env.get("status") == "processing"
+                    and env.get("cancel_requested", False) is False
+                    and self._expired_lease(env, now)):
+                result.append(jid)
         return result
 
     # -- pipeline --------------------------------------------------------
@@ -742,6 +759,88 @@ class TestListRecoverableAndRecover:
         assert e["cmd"] == "echo"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["null", "[]", "1", '"text"', '{"job_id":"other"}', "{}"])
+    async def test_recover_durable_job_rejects_wrong_shape_or_identity(self, raw):
+        q = _make_queue()
+        key = q._job_prefix + "j1"
+        await q._redis.set(key, raw)
+        assert await q.recover_durable_job("j1") is None
+        assert await q._redis.get(key) == raw
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", [
+        "{", "null", "[]", "1",
+        '{"job_id":"broken","status":"processing","lease_expiry":"invalid"}',
+        '{"job_id":"broken","status":"processing","lease_expiry":true}',
+    ])
+    async def test_corrupt_processing_entry_does_not_hide_valid_recovery(self, raw):
+        q = _make_queue()
+        now = time.time()
+        broken_key = q._job_prefix + "broken"
+        await q._redis.set(broken_key, raw)
+        await q._redis.zadd(q._processing_key, {"broken": now - 10})
+        await q.reserve_submission_with_job(
+            "valid", job_id="valid", owner_id="o", payload_hash="p",
+            envelope={"job_id": "valid", "status": "pending"},
+        )
+        assert await q.claim_durable_execution("valid", worker_token="old", lease_ttl=60)
+        valid = await q.recover_durable_job("valid")
+        valid["lease_expiry"] = now - 10
+        await q._redis.set(q._job_prefix + "valid", json.dumps(valid))
+        await q._redis.zadd(q._processing_key, {"valid": now - 10})
+        await q.reserve_submission_with_job(
+            "pending", job_id="pending", owner_id="o", payload_hash="p",
+            envelope={"job_id": "pending", "status": "pending"},
+        )
+        assert await q.reconcile_expired_cancelled_processing() == []
+        assert set(await q.list_recoverable_durable_jobs()) == {"valid", "pending"}
+        assert await q._redis.get(broken_key) == raw
+
+    @pytest.mark.asyncio
+    async def test_invalid_claim_and_envelope_do_not_hide_pending_jobs(self):
+        q = _make_queue()
+        corrupt = {
+            q._submission_prefix + "bad-json": "{",
+            q._submission_prefix + "bad-shape": "null",
+            q._submission_prefix + "bad-id": '{"job_id":123}',
+            q._submission_prefix + "wrong-id": '{"job_id":"wrong"}',
+            q._job_prefix + "wrong": '{"job_id":"other","status":"pending"}',
+            q._submission_prefix + "bad-env": '{"job_id":"bad"}',
+            q._job_prefix + "bad": "[]",
+        }
+        for key, raw in corrupt.items():
+            await q._redis.set(key, raw)
+        await q.reserve_submission_with_job(
+            "valid", job_id="valid", owner_id="o", payload_hash="p",
+            envelope={"job_id": "valid", "status": "pending"},
+        )
+        assert await q.list_recoverable_durable_jobs() == ["valid"]
+        for key, raw in corrupt.items():
+            assert await q._redis.get(key) == raw
+
+    @pytest.mark.asyncio
+    async def test_cancel_reconciliation_skips_corrupt_peer(self):
+        q = _make_queue()
+        now = time.time()
+        key = q._job_prefix + "broken"
+        raw = '{"job_id":"broken","status":"processing","cancel_requested":true,"lease_expiry":"invalid"}'
+        await q._redis.set(key, raw)
+        await q._redis.zadd(q._processing_key, {"broken": now - 10})
+        await q.reserve_submission_with_job(
+            "valid", job_id="valid", owner_id="o", payload_hash="p",
+            envelope={"job_id": "valid", "status": "pending"},
+        )
+        assert await q.claim_durable_execution("valid", worker_token="old", lease_ttl=60)
+        assert await q.request_durable_cancellation("valid") == "cancelling"
+        valid = await q.recover_durable_job("valid")
+        valid["lease_expiry"] = now - 10
+        await q._redis.set(q._job_prefix + "valid", json.dumps(valid))
+        await q._redis.zadd(q._processing_key, {"valid": now - 10})
+        assert await q.reconcile_expired_cancelled_processing() == ["valid"]
+        assert (await q.recover_durable_job("valid"))["status"] == "ambiguous"
+        assert await q._redis.get(key) == raw
+
+    @pytest.mark.asyncio
     async def test_recover_durable_job_missing_returns_none(self):
         q = _make_queue()
         assert await q.recover_durable_job("no-such") is None
@@ -1053,6 +1152,42 @@ class TestRecoverJobInvalidEnvelope:
         mgr = _make_manager(q)
         result = await mgr.recover_job({})
         assert result is None
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"stdin_b64": "!!!"},
+            {"stdin_b64": "aGVsbG8"},
+            {"stdin_b64": None},
+            {"status": "processing", "lease_expiry": "invalid"},
+            {"status": "processing", "lease_expiry": float("nan")},
+            {"status": "processing", "lease_expiry": None},
+            {"status": "processing", "lease_expiry": True},
+        ],
+    )
+    async def test_invalid_recovery_input_never_schedules_ssh(self, overrides):
+        q = _make_queue()
+        calls = [0]
+        mgr = _make_manager(q, _make_stream(calls), calls)
+        envelope = {
+            "job_id": "bad-job",
+            "session_id": "s1",
+            "command": "echo",
+            "owner_id": "o",
+            "timeout": 3600,
+            "stdin_b64": "aGVsbG8=",
+            "status": "pending",
+        }
+        envelope.update(overrides)
+        try:
+            assert await mgr.recover_job(envelope) is None
+            assert await mgr.get_job("bad-job") is None
+            assert "bad-job" not in mgr._session_leases
+            assert calls[0] == 0
+        finally:
+            await mgr.force_cleanup()
 
 
 class TestRecoverJobAlreadyInMemory:
