@@ -896,10 +896,13 @@ class RedisJobQueue:
             local env_key = env_prefix .. jid
             local raw = redis.call('GET', env_key)
             if raw then
-                local env = cjson.decode(raw)
-                if env['status'] == 'processing'
-                   and env['cancel_requested']
-                   and env['lease_expiry']
+                local decoded, env = pcall(cjson.decode, raw)
+                if decoded and type(env) == 'table'
+                   and env['job_id'] == jid
+                   and env['status'] == 'processing'
+                   and env['cancel_requested'] == true
+                   and type(env['lease_expiry']) == 'number'
+                   and env['lease_expiry'] > -math.huge
                    and now > env['lease_expiry'] then
                     env['status'] = 'ambiguous'
                     env['finished_at'] = now
@@ -955,10 +958,13 @@ class RedisJobQueue:
             local env_key = prefix .. jid
             local raw = redis.call('GET', env_key)
             if raw then
-                local env = cjson.decode(raw)
-                if env['status'] == 'processing'
-                   and not env['cancel_requested']
-                   and env['lease_expiry']
+                local decoded, env = pcall(cjson.decode, raw)
+                if decoded and type(env) == 'table'
+                   and env['job_id'] == jid
+                   and env['status'] == 'processing'
+                   and (env['cancel_requested'] == nil or env['cancel_requested'] == false)
+                   and type(env['lease_expiry']) == 'number'
+                   and env['lease_expiry'] > -math.huge
                    and now > env['lease_expiry'] then
                     table.insert(result, jid)
                 end
@@ -1000,13 +1006,19 @@ class RedisJobQueue:
             for _, sub_key in ipairs(reply[2]) do
                 local raw = redis.call('GET', sub_key)
                 if raw then
-                    local claim = cjson.decode(raw)
-                    local jid = tostring(claim['job_id'])
-                    local env_raw = redis.call('GET', env_prefix .. jid)
-                    if env_raw then
-                        local env = cjson.decode(env_raw)
-                        if env['status'] == 'pending' then
-                            table.insert(result, jid)
+                    local decoded, claim = pcall(cjson.decode, raw)
+                    if decoded and type(claim) == 'table'
+                       and type(claim['job_id']) == 'string'
+                       and claim['job_id'] ~= '' then
+                        local jid = claim['job_id']
+                        local env_raw = redis.call('GET', env_prefix .. jid)
+                        if env_raw then
+                            local env_decoded, env = pcall(cjson.decode, env_raw)
+                            if env_decoded and type(env) == 'table'
+                               and env['job_id'] == jid
+                               and env['status'] == 'pending' then
+                                table.insert(result, jid)
+                            end
                         end
                     end
                 end
@@ -1046,9 +1058,13 @@ class RedisJobQueue:
         if raw is None:
             return None
         try:
-            return json.loads(raw)
-        except (json.JSONDecodeError, KeyError, TypeError):
+            envelope = json.loads(raw)
+        except (ValueError, TypeError):
             return None
+        if not isinstance(envelope, dict) or envelope.get("job_id") != job_id:
+            logger.warning("Invalid durable envelope shape or identity — skipping recovery")
+            return None
+        return envelope
 
     async def save_terminal_job(
         self,
