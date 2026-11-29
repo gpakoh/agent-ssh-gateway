@@ -192,7 +192,7 @@ class LinkedDeployJournal:
             raise _invalid() from None
 
     def _records(self) -> list[_Record]:
-        records = []
+        records: list[_Record] = []
         with os.scandir(self._root) as entries:
             for entry in entries:
                 if entry.name == _LOCK_FILE:
