@@ -329,29 +329,46 @@ def _target_lock(journal_root: Path, resolved_root: Path, relative_path: str) ->
             os.close(fd)
 
 
-def _write_backup(backup_path: Path, original_bytes: bytes) -> None:
+def _write_preparation_artifact(
+    path: Path, payload: bytes, owned: list[tuple[Path, int, int]],
+) -> None:
+    """Record ownership immediately after exclusive creation, before writing."""
     try:
-        fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        raise JournalPendingError(f"pending journal backup already exists: {backup_path}") from None
+        raise JournalPendingError(f"pending recovery artifact already exists: {path}") from None
     try:
-        os.fchmod(fd, 0o600)
-        _write_all(fd, original_bytes)
-    finally:
-        os.close(fd)
-
-
-def _write_journal(journal_path: Path, meta: dict) -> None:
-    payload = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8") + b"\n"
-    try:
-        fd = os.open(journal_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise JournalPendingError(f"pending recovery journal already exists: {journal_path}") from None
-    try:
+        entry = os.fstat(fd)
+        owned.append((path, entry.st_dev, entry.st_ino))
         os.fchmod(fd, 0o600)
         _write_all(fd, payload)
     finally:
         os.close(fd)
+
+
+def _abort_preparation(journal_root: Path, owned: list[tuple[Path, int, int]]) -> None:
+    """Discard only our artifacts before the target mutation boundary.
+
+    The caller holds the per-target lock. Remove the journal before its
+    backup; if cleanup cannot be proven, retain the remaining evidence.
+    """
+    for path, dev, ino in reversed(owned):
+        try:
+            entry = path.lstat()
+            if not stat.S_ISREG(entry.st_mode) or (entry.st_dev, entry.st_ino) != (dev, ino):
+                logger.warning("Preparation artifact identity changed; retained: %s", path)
+                break
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("Preparation cleanup failed; retained: %s", path, exc_info=True)
+            break
+    if owned:
+        try:
+            _fsync_dir(journal_root)
+        except OSError:
+            logger.warning("Preparation cleanup durability not confirmed", exc_info=True)
 
 
 def _prepare_journal(
@@ -381,13 +398,15 @@ def _prepare_journal(
         "new_hash": new_hash,
         "backup": backup_path.name,
     }
-    _write_backup(backup_path, original_bytes)
+    payload = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+    owned: list[tuple[Path, int, int]] = []
     try:
-        _write_journal(journal_path, meta)
+        _write_preparation_artifact(backup_path, original_bytes, owned)
+        _write_preparation_artifact(journal_path, payload, owned)
+        _fsync_dir(journal_root)
     except BaseException:
-        backup_path.unlink(missing_ok=True)
+        _abort_preparation(journal_root, owned)
         raise
-    _fsync_dir(journal_root)
     return journal_path, backup_path, meta
 
 
@@ -706,7 +725,24 @@ def _recover_pending_admitted(
             if Path(meta["project_root"]).resolve() != resolved_root:
                 continue
             with _target_lock(journal_root, resolved_root, relative_path):
-                results.append(_recover_one(resolved_root, journal_root, journal_path, meta))
+                # A previous holder may have finished or replaced this
+                # journal while recovery waited for the target lock. Never
+                # restore or clean a different transaction using stale metadata.
+                try:
+                    current_meta = _validate_journal_meta(
+                        journal_path, json.loads(journal_path.read_text(encoding="utf-8"))
+                    )
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    raise SupervisorIntegrationError(
+                        f"journal cannot be revalidated under target lock: {exc}"
+                    ) from exc
+                if current_meta != meta:
+                    raise SupervisorIntegrationError(
+                        "journal changed while waiting for target lock; retained for a new sweep"
+                    )
+                results.append(_recover_one(resolved_root, journal_root, journal_path, current_meta))
         except SupervisorIntegrationError as exc:
             logger.warning("recovery failed closed for %s: %s", journal_path, exc)
             results.append(

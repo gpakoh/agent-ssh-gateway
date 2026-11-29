@@ -187,6 +187,7 @@ async def test_rollback_removes_newly_created_file_not_leaves_it_empty(tmp_path,
         f"(exists={first_path.exists()})"
     )
     assert not (project_root / "second.txt").exists()
+    assert list(project_root.iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -225,7 +226,149 @@ async def test_candidate_patch_holds_admission_during_rollback(tmp_path, monkeyp
     assert first.read_text() == "old\n"
     assert not (root / "second.txt").exists()
     with candidate_directory_admission(root, exclusive=True):
-        pass
+        assert sorted(p.name for p in root.iterdir()) == ["first.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback_fails", [False, True])
+async def test_failed_existing_file_patch_cleans_only_reconciled_artifacts(
+    tmp_path, monkeypatch, rollback_fails
+):
+    import os
+
+    from app.patch_apply import RollbackFailedError
+
+    root = tmp_path / ".mcp-candidate-clones" / "candidate-test"
+    root.mkdir(parents=True)
+    first = root / "first.txt"
+    second = root / "second.txt"
+    first.write_bytes(b"old first\n")
+    second.write_bytes(b"old second\n")
+    # An unrelated artifact must never be swept up by cleanup.
+    unrelated = root / ".unrelated.mcp-patch-previous.tmp"
+    unrelated.write_bytes(b"preserve")
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    patch = (
+        _traversal_patch("first.txt", "old first", "new first")
+        + _traversal_patch("second.txt", "old second", "new second")
+    )
+    real_rename = os.rename
+
+    def fail_rename(src, dst):
+        if str(src).endswith(".tmp") and str(dst).endswith("second.txt"):
+            raise OSError("simulated second-file failure")
+        if rollback_fails and str(src).endswith(".bak"):
+            raise OSError("simulated rollback failure")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr("app.services.project_patch.os.rename", fail_rename)
+    if rollback_fails:
+        with pytest.raises(RollbackFailedError):
+            await apply_project_patch("myproj", patch=patch, strip=0)
+        assert first.read_bytes() == b"new first\n"
+        backups = list(root.glob(".first.txt.mcp-patch-*.bak"))
+        assert len(backups) == 1 and backups[0].read_bytes() == b"old first\n"
+    else:
+        result = await apply_project_patch("myproj", patch=patch, strip=0)
+        assert not result.success
+        assert first.read_bytes() == b"old first\n"
+        assert sorted(p.name for p in root.iterdir()) == [
+            unrelated.name, "first.txt", "second.txt",
+        ]
+    assert second.read_bytes() == b"old second\n"
+    assert unrelated.read_bytes() == b"preserve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["tmp", "bak"])
+async def test_patch_does_not_overwrite_or_clean_preexisting_artifact(
+    tmp_path, monkeypatch, suffix
+):
+    from types import SimpleNamespace
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_bytes(b"old\n")
+    rid = "0123456789ab"
+    artifact = root / f".file.txt.mcp-patch-{rid}.{suffix}"
+    artifact.write_bytes(b"unrelated recovery evidence")
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    monkeypatch.setattr(
+        "app.services.project_patch.uuid.uuid4", lambda: SimpleNamespace(hex=rid),
+    )
+    result = await apply_project_patch(
+        "myproj", patch=_traversal_patch("file.txt", "old", "new"), strip=0,
+    )
+    assert not result.success
+    assert target.read_bytes() == b"old\n"
+    assert artifact.read_bytes() == b"unrelated recovery evidence"
+    assert sorted(p.name for p in root.iterdir()) == sorted([target.name, artifact.name])
+
+
+@pytest.mark.asyncio
+async def test_patch_ambiguous_rename_preserves_backup(tmp_path, monkeypatch):
+    import os
+
+    from app.patch_apply import RollbackFailedError
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_bytes(b"old\n")
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    real_rename = os.rename
+
+    def ambiguous_rename(src, dst):
+        real_rename(src, dst)
+        if str(src).endswith(".tmp"):
+            raise OSError("simulated lost acknowledgement after rename")
+
+    monkeypatch.setattr("app.services.project_patch.os.rename", ambiguous_rename)
+    with pytest.raises(RollbackFailedError):
+        await apply_project_patch(
+            "myproj", patch=_traversal_patch("file.txt", "old", "new"), strip=0,
+        )
+    assert target.read_bytes() == b"new\n"
+    backups = list(root.glob(".file.txt.mcp-patch-*.bak"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"old\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["file.txt", "./file.txt", "alias.txt"])
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_duplicate_resolved_patch_target_rejected_before_mutation(
+    tmp_path, monkeypatch, alias, dry_run
+):
+    from app.patch_apply import PatchValidationError
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_bytes(b"old\n")
+    if alias == "alias.txt":
+        (root / alias).symlink_to(target.name)
+    registry = _make_registry(tmp_path, root)
+    monkeypatch.setattr("app.workspace.registry.get_registry", lambda: registry)
+    before = target.stat()
+    names = sorted(p.name for p in root.iterdir())
+    patch = (
+        "diff --git a/file.txt b/file.txt\n"
+        + _traversal_patch("file.txt", "old", "first")
+        + f"diff --git a/{alias} b/{alias}\n"
+        + _traversal_patch(alias, "old", "second")
+    )
+    with pytest.raises(PatchValidationError, match="Duplicate resolved patch target"):
+        await apply_project_patch("myproj", patch=patch, strip=0, dry_run=dry_run)
+    after = target.stat()
+    assert (after.st_dev, after.st_ino, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_mtime_ns,
+    )
+    assert target.read_bytes() == b"old\n"
+    assert sorted(p.name for p in root.iterdir()) == names
 
 
 @pytest.mark.asyncio

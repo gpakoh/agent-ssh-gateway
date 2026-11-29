@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,23 @@ def _resolve_within_root(project_root: Path, rel_path: str) -> Path:
     if full_path != resolved_root and resolved_root not in full_path.parents:
         raise PatchValidationError(f"Path escapes project root: {rel_path!r}")
     return full_path
+
+
+def _resolve_unique_targets(
+    project_root: Path, files: list[dict[str, Any]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Reject repeated resolved destinations before reading or writing preimages."""
+    seen: set[Path] = set()
+    targets: list[tuple[Path, dict[str, Any]]] = []
+    for file_info in files:
+        target = _resolve_within_root(project_root, file_info["path"])
+        if target in seen:
+            raise PatchValidationError(
+                f"Duplicate resolved patch target: {file_info['path']!r}"
+            )
+        seen.add(target)
+        targets.append((target, file_info))
+    return targets
 
 
 async def apply_project_patch(
@@ -91,8 +109,7 @@ async def apply_project_patch(
     # Dry run: apply in memory only
     if dry_run:
         preview_parts = []
-        for f in files:
-            full_path = _resolve_within_root(project_root, f["path"])
+        for full_path, f in _resolve_unique_targets(project_root, files):
             if full_path.exists():
                 original = full_path.read_text(encoding="utf-8", errors="replace")
             else:
@@ -126,6 +143,38 @@ async def apply_project_patch(
     return _apply_patch_files(project_root, applier, files, rid, expected_hashes)
 
 
+def _entry_version(path: Path) -> tuple[int, int, int, int, int, int] | None:
+    """Snapshot a directory entry without following a replacement symlink."""
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (
+        entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size,
+        entry.st_mtime_ns, entry.st_ctime_ns,
+    )
+
+
+def _artifact_owned(path: Path, identity: tuple[int, int]) -> bool:
+    entry = path.lstat()
+    return stat.S_ISREG(entry.st_mode) and (entry.st_dev, entry.st_ino) == identity
+
+
+def _cleanup_owned_artifact(path: Path, identity: tuple[int, int] | None) -> None:
+    """Never sweep prior transaction evidence or an entry replaced by another writer."""
+    if identity is None:
+        return
+    try:
+        if not _artifact_owned(path, identity):
+            logger.warning("Patch artifact identity changed; retained: %s", path)
+            return
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("Patch artifact cleanup failed; retained: %s", path, exc_info=True)
+
+
 def _apply_patch_files(
     project_root: Path,
     applier: PatchApplier,
@@ -138,8 +187,7 @@ def _apply_patch_files(
     # Apply: read, verify hashes, apply in memory
     prepared: list[tuple[Path, str, str, int, bool]] = []
 
-    for f in files:
-        full_path = _resolve_within_root(project_root, f["path"])
+    for full_path, f in _resolve_unique_targets(project_root, files):
 
         # Check file size
         if full_path.exists():
@@ -166,17 +214,29 @@ def _apply_patch_files(
         prepared.append((full_path, original, new_content, f["hunk_count"], is_delete))
 
     # Transactional write with rollback
-    completed: list[tuple[Path, Path, bool]] = []
+    completed: list[tuple[Path, Path, bool, tuple[int, int] | None]] = []
 
     for full_path, _original, new_content, _hunk_count, is_delete in prepared:
         backup = full_path.parent / f".{full_path.name}.mcp-patch-{rid}.bak"
         tmp = full_path.parent / f".{full_path.name}.mcp-patch-{rid}.tmp"
         existed_before = full_path.exists()
+        backup_identity: tuple[int, int] | None = None
+        tmp_identity: tuple[int, int] | None = None
+        target_before = None
+        target_observed = False
 
         try:
-            # Backup
+            target_before = _entry_version(full_path)
+            target_observed = True
+            # Reserve exact artifact names exclusively; never overwrite
+            # evidence from another operation, even on a request-id collision.
             if existed_before:
-                shutil.copy2(str(full_path), str(backup))
+                with backup.open("xb") as dst:
+                    entry = os.fstat(dst.fileno())
+                    backup_identity = (entry.st_dev, entry.st_ino)
+                    with full_path.open("rb") as src:
+                        shutil.copyfileobj(src, dst)
+                shutil.copystat(full_path, backup)
 
             if is_delete:
                 # /dev/null target means "delete this file" — remove it
@@ -185,28 +245,28 @@ def _apply_patch_files(
                 # restore the file if a later write in the batch fails.
                 os.remove(str(full_path))
             else:
-                # Write temp file
-                tmp.write_text(new_content, encoding="utf-8")
-
-                # fsync
-                fd = os.open(str(tmp), os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                # Write and fsync through the exclusively created descriptor.
+                with tmp.open("x", encoding="utf-8") as dst:
+                    entry = os.fstat(dst.fileno())
+                    tmp_identity = (entry.st_dev, entry.st_ino)
+                    dst.write(new_content)
+                    dst.flush()
+                    os.fsync(dst.fileno())
 
                 # Atomic rename
                 os.rename(str(tmp), str(full_path))
 
-            completed.append((full_path, backup, existed_before))
+            completed.append((full_path, backup, existed_before, backup_identity))
 
         except Exception as exc:
             logger.error("Patch write failed for %s: %s", full_path, exc)
             # Rollback completed files
             rollback_errors = []
-            for rb_path, rb_backup, rb_existed_before in completed:
+            for rb_path, rb_backup, rb_existed_before, rb_identity in reversed(completed):
                 try:
                     if rb_existed_before:
+                        if rb_identity is None or not _artifact_owned(rb_backup, rb_identity):
+                            raise OSError("rollback backup identity changed")
                         os.rename(str(rb_backup), str(rb_path))
                     else:
                         os.remove(str(rb_path))
@@ -214,19 +274,25 @@ def _apply_patch_files(
                     rollback_errors.append(f"{rb_path}: {rb_exc}")
                     logger.error("Rollback failed for %s: %s", rb_path, rb_exc)
 
-            # Cleanup temp files
-            for rb_path, _, _ in completed:
-                tmp_rb = rb_path.parent / f".{rb_path.name}.mcp-patch-{rid}.tmp"
+            # The failed step is not in completed. Reconcile its original
+            # entry before discarding its own staging/backup files. An
+            # ambiguous write/delete outcome must retain recovery evidence.
+            if target_observed:
                 try:
-                    tmp_rb.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    if _entry_version(full_path) != target_before:
+                        rollback_errors.append(f"{full_path}: failed step changed target")
+                except OSError as observation_error:
+                    rollback_errors.append(f"{full_path}: {observation_error}")
 
             if rollback_errors:
                 raise RollbackFailedError(
                     f"Write failed for {full_path} and rollback also failed: "
                     + "; ".join(rollback_errors)
                 ) from exc
+
+            if target_observed:
+                _cleanup_owned_artifact(tmp, tmp_identity)
+                _cleanup_owned_artifact(backup, backup_identity)
 
             file_results.append(
                 ProjectPatchFileResult(
@@ -244,17 +310,10 @@ def _apply_patch_files(
                 files=file_results,
             )
 
-    # Cleanup backups on success
-    for rb_path, rb_backup, _rb_existed_before in completed:
-        try:
-            rb_backup.unlink(missing_ok=True)
-        except Exception:
-            pass
-        tmp = rb_path.parent / f".{rb_path.name}.mcp-patch-{rid}.tmp"
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+    # Successful renames consumed their staging entries. Remove only backups
+    # actually created by this operation; never unlink an unrelated temp name.
+    for _, rb_backup, _, rb_identity in completed:
+        _cleanup_owned_artifact(rb_backup, rb_identity)
 
     file_results = [
         ProjectPatchFileResult(

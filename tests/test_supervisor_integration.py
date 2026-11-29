@@ -282,6 +282,84 @@ class TestLockingAndJournal:
         finally:
             si._cleanup_journal(journal_path, backup_path, journal_root)
 
+    @pytest.mark.parametrize("stage", ["backup", "journal", "directory"])
+    def test_failed_journal_preparation_does_not_leave_stale_artifacts(
+        self, tmp_path, monkeypatch, stage
+    ):
+        root = tmp_path / "proj"
+        target = _prepare(root)
+        journal_root = tmp_path / "journal"
+        actual_write = si._write_all
+        actual_sync = si._fsync_dir
+        calls = 0
+
+        def fail_write(fd, data):
+            nonlocal calls
+            calls += 1
+            if (stage == "backup" and calls == 1) or (stage == "journal" and calls == 2):
+                os.write(fd, data[:3])
+                raise OSError("injected preparation failure")
+            actual_write(fd, data)
+
+        def fail_sync(path):
+            if stage == "directory":
+                raise OSError("injected preparation failure")
+            actual_sync(path)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(si, "_write_all", fail_write)
+            mp.setattr(si, "_fsync_dir", fail_sync)
+            with pytest.raises(OSError, match="injected preparation failure"):
+                si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journal_root)
+
+        assert target.read_bytes() == ORIGINAL_BYTES
+        assert not list(journal_root.glob("*.json"))
+        assert not list(journal_root.glob("*.bak"))
+        si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journal_root)
+        assert target.read_bytes() == NEW_BYTES
+
+    def test_failed_preparation_preserves_preexisting_backup(self, tmp_path):
+        root = tmp_path / "proj"
+        target = _prepare(root)
+        journal_root = tmp_path / "journal"
+        journal_root.mkdir()
+        journal, backup, _ = si._journal_paths(journal_root, root.resolve(), "f.txt")
+        backup.write_bytes(b"prior evidence")
+        with pytest.raises(si.JournalPendingError):
+            si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journal_root)
+        assert target.read_bytes() == ORIGINAL_BYTES
+        assert not journal.exists()
+        assert backup.read_bytes() == b"prior evidence"
+
+    def test_failed_preparation_cleanup_retains_backup_if_journal_unlink_fails(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "proj"
+        target = _prepare(root)
+        journal_root = tmp_path / "journal"
+        journal, backup, _ = si._journal_paths(journal_root, root.resolve(), "f.txt")
+        actual_unlink = Path.unlink
+
+        def fail_unlink(path, *args, **kwargs):
+            if path == journal:
+                raise PermissionError("injected journal cleanup failure")
+            return actual_unlink(path, *args, **kwargs)
+
+        def fail_sync(path):
+            raise OSError("injected preparation failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", fail_unlink)
+            mp.setattr(si, "_fsync_dir", fail_sync)
+            with pytest.raises(OSError, match="injected preparation failure"):
+                si.integrate_file(root, "f.txt", _sha256(ORIGINAL_BYTES), NEW, journal_root)
+
+        assert target.read_bytes() == ORIGINAL_BYTES
+        assert journal.exists() and backup.read_bytes() == ORIGINAL_BYTES
+        result = si.recover_pending(root, journal_root)
+        assert [item.status for item in result] == ["unchanged"]
+        assert not journal.exists() and not backup.exists()
+
     def test_pending_journal_blocks_integrate(self, tmp_path):
         root = tmp_path / "proj"
         target = _prepare(root)
@@ -420,6 +498,60 @@ class TestRecoverPending:
         with candidate_directory_admission(root, exclusive=True):
             assert target.read_bytes() == ORIGINAL_BYTES
             assert not journal.exists() and not backup.exists()
+
+    @pytest.mark.parametrize("replacement", ["absent", "new", "malformed"])
+    def test_recovery_rechecks_journal_after_target_lock(self, tmp_path, monkeypatch, replacement):
+        from contextlib import contextmanager
+
+        root = tmp_path / "proj"
+        target = _prepare(root)
+        journal_root = tmp_path / "journal"
+        journal, backup = self._pending_journal(root, journal_root)
+        target.write_bytes(NEW_BYTES)
+        actual_lock = si._target_lock
+        intervened = False
+
+        @contextmanager
+        def intervening_writer(*args):
+            nonlocal intervened
+            # A real preceding lock holder completes the first transaction
+            # after recovery has read its metadata but before recovery owns
+            # the lock. It can then start a different transaction on the
+            # same target, reusing the deterministic journal path.
+            if not intervened:
+                intervened = True
+                with actual_lock(*args):
+                    si._cleanup_journal(journal, backup, journal_root)
+                    if replacement != "absent":
+                        si._prepare_journal(
+                            journal_root, root.resolve(), "f.txt", target,
+                            target.stat(), NEW_BYTES, _sha256(NEW2_BYTES),
+                        )
+                        target.write_bytes(ORIGINAL_BYTES)
+                        if replacement == "malformed":
+                            journal.write_text("{", encoding="utf-8")
+            with actual_lock(*args) as lock:
+                yield lock
+
+        monkeypatch.setattr(si, "_target_lock", intervening_writer)
+        results = si.recover_pending(root, journal_root)
+        assert intervened
+        if replacement == "absent":
+            assert results == []
+            assert target.read_bytes() == NEW_BYTES
+            assert not journal.exists() and not backup.exists()
+        else:
+            assert len(results) == 1
+            assert results[0].status == "error"
+            assert results[0].journal_retained is True
+            assert target.read_bytes() == ORIGINAL_BYTES
+            assert journal.exists() and backup.read_bytes() == NEW_BYTES
+            if replacement == "new":
+                # A subsequent sweep can safely recover the new transaction.
+                retry = si.recover_pending(root, journal_root)
+                assert [item.status for item in retry] == ["restored"]
+                assert target.read_bytes() == NEW_BYTES
+                assert not journal.exists() and not backup.exists()
 
     def test_restores_partial_state(self, tmp_path):
         root = tmp_path / "proj"
