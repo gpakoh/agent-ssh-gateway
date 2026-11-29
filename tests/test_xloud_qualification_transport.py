@@ -8,18 +8,18 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_xloud_linked_proof import (
+
+from examples.mcp_server.mcp_infra.xloud_qualification_transport import (
+    run_linked_qualification,
+)
+from examples.mcp_server.xloud_linked_proof import ProofMode, ProofRejected
+from tests.test_xloud_linked_proof import (
     DIRECTORY_IDENTITY,
     SCRIPT_DIGEST,
     expectation,
     qualification_frame,
     qualification_payload,
 )
-
-from examples.mcp_server.mcp_infra.xloud_qualification_transport import (
-    run_linked_qualification,
-)
-from examples.mcp_server.xloud_linked_proof import ProofMode, ProofRejected
 
 
 def frame(**changes):

@@ -8,12 +8,12 @@ import sys
 from uuid import uuid4
 
 import pytest
-from test_xloud_deploy_intent import fp, make_intent, make_observation
 
 from examples.mcp_server import xloud_deploy_journal as journal_module
 from examples.mcp_server.xloud_deploy_intent import IntentRejected
 from examples.mcp_server.xloud_deploy_journal import JournalRejected, LinkedDeployJournal
 from examples.mcp_server.xloud_linked_proof import ProofRejected
+from tests.test_xloud_deploy_intent import fp, make_intent, make_observation
 
 
 def lease(root):
