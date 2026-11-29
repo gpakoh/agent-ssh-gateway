@@ -138,7 +138,10 @@ def shell_frame(fields):
 @pytest.mark.parametrize("mode", ["postaccepted-preflight", "commit-reconcile-preflight"])
 def test_real_qualification_transport_matches_gateway_parser(args, mode):
     from examples.mcp_server.xloud_linked_proof import (
-        ProofExpectation, ProofMode, ReleasePair, validate_linked_proof,
+        ProofExpectation,
+        ProofMode,
+        ReleasePair,
+        validate_linked_proof,
     )
 
     fields = prepare_proof(args, mode)
@@ -272,7 +275,10 @@ def test_stability_real_fast_child_cannot_claim_90_seconds(args):
 
 def test_stability_format_and_parser_with_simulated_clock(args, monkeypatch):
     from examples.mcp_server.xloud_linked_proof import (
-        ProofExpectation, ProofMode, ReleasePair, validate_linked_proof,
+        ProofExpectation,
+        ProofMode,
+        ReleasePair,
+        validate_linked_proof,
     )
     fields = prepare_proof(args, "commit-reconcile-stability")
     set_script(args, shell_frame(fields))
