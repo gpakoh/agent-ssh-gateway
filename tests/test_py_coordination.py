@@ -91,6 +91,46 @@ def test_source_repo_mapping_preserves_registered_case(mapping, expected, monkey
     assert browser._source_project("nod-gateway") == expected
 
 
+def test_android_catalog_pins_both_existing_ids_to_same_repo(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    import yaml
+
+    from app.routers import coordination as browser
+    from app.workspace.registry import WorkspaceRegistry
+
+    # Load the actual reviewed catalog entries, not a fabricated repo mapping.
+    catalog = yaml.safe_load((Path(__file__).resolve().parents[1] / "projects.yaml").read_text())
+    ids = ("nod-android", "nod_android")
+    rows = {project: catalog["projects"][project] for project in ids}
+    checkout = tmp_path / "NOD_android"
+    checkout.mkdir()
+    source = tmp_path / "projects.yaml"
+    source.write_text(yaml.safe_dump({
+        "version": 1, "registry_root": str(tmp_path), "projects": rows,
+    }))
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(yaml.safe_dump({
+        "projects": {"nod-android": {
+            "root": "NOD_android", "type": "android-monorepo",
+            "gitea_repo": "gpakoh/wrong-repository",
+        }},
+    }))
+    monkeypatch.setenv("MCP_RUNTIME_PROJECTS_PATH", str(overlay))
+    monkeypatch.setenv("MCP_COORD_GITEA_OWNER", "gpakoh")
+    monkeypatch.setenv("COORDINATION_GITEA_OWNER", "gpakoh")
+    registry = WorkspaceRegistry.load(source)
+    monkeypatch.setattr(adapter, "server_attr", lambda _: lambda: registry)
+    monkeypatch.setattr(browser, "get_registry", lambda: registry)
+
+    for project in ids:
+        metadata = registry.project_info(project)
+        assert Path(metadata["root"]) == checkout
+        assert metadata["gitea_repo"] == "gpakoh/NOD_android"
+        assert adapter._registered(project) == "NOD_android"
+        assert browser._source_project(project) == "NOD_android"
+
+
 @pytest.mark.parametrize(
     "mapping",
     ["other/NOD_gateway", "gpakoh/nod-gateway/extra", "gpakoh/%2f", "gpakoh/", 3, ""],
