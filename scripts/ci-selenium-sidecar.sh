@@ -10,13 +10,31 @@ valid_engine() { [[ "$1" =~ ^[A-Za-z0-9:_.-]{1,128}$ ]]; }
 engine() {
     local observed
     observed=$(timeout -k 5 20 docker info --format '{{.ID}}' 9<&-) || return 1
-    valid_engine "$observed" || return 1
+    valid_engine "$observed" || return 2
     printf '%s\n' "$observed"
 }
 check_engine() {
     local observed
     observed=$(engine) || fail 'cannot observe Docker Engine identity'
     [[ "$observed" == "$engine_id" ]] || fail 'Docker Engine identity changed'
+}
+# Only a failed read after successful acquisition is retried. An actual
+# mismatch or malformed successful response is terminal. Three attempts,
+# each bounded by 20s + 5s kill grace, and 1s/2s backoff (78s CLI budget).
+check_engine_after_pull() {
+    local observed attempt rc
+    for attempt in 1 2 3; do
+        if observed=$(engine); then
+            [[ "$observed" == "$engine_id" ]] || fail 'Docker Engine identity changed'
+            return 0
+        else
+            rc=$?
+        fi
+        [[ "$rc" == 1 ]] || fail 'invalid Docker Engine identity'
+        [[ "$attempt" != 3 ]] || fail 'cannot observe Docker Engine identity after pinned image acquisition'
+        echo "::warning::Selenium Engine observation unavailable after pull (attempt $attempt/3); retrying read only" >&2
+        sleep "$attempt" 9<&- || fail 'Engine observation backoff interrupted'
+    done
 }
 write_state() {
     local temporary
@@ -73,8 +91,10 @@ start() {
     write_state
     if ! timeout -k 5 20 docker image inspect "$image" 9<&- >/dev/null 2>&1; then
         timeout -k 5 600 docker pull "$image" 9<&- >&2 || fail 'pinned image acquisition failed before container dispatch'
+        check_engine_after_pull
+    else
+        check_engine
     fi
-    check_engine
     timeout -k 5 20 docker image inspect "$image" 9<&- >/dev/null || fail 'pinned image unavailable before container dispatch'
     timeout -k 5 20 docker inspect "$job_container" 9<&- >/dev/null || fail 'job container unavailable'
     check_engine
