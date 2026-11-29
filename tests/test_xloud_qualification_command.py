@@ -8,7 +8,12 @@ import pytest
 from examples.mcp_server.mcp_infra.xloud_qualification_command import (
     build_same_release_qualification_args,
 )
-from examples.mcp_server.xloud_linked_proof import ProofExpectation, ProofMode, ProofRejected, ReleasePair
+from examples.mcp_server.xloud_linked_proof import (
+    ProofExpectation,
+    ProofMode,
+    ProofRejected,
+    ReleasePair,
+)
 from scripts import xloud_deploy_contract_runner as runner
 from tests.test_xloud_deploy_intent import make_intent
 from tests.test_xloud_linked_proof import START_INTAKE, START_SITE
