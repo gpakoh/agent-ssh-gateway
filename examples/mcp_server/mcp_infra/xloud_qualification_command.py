@@ -60,7 +60,7 @@ def build_same_release_qualification_args(
     source, operator = _root(candidate_root), _root(operator_root)
     if source.is_relative_to(operator) or operator.is_relative_to(source):
         raise ProofRejected("qualification roots overlap")
-    args = (
+    args: tuple[str, ...] = (
         "--mode", expected.mode.value,
         "--script", str(source / "deploy-xloud.sh"),
         "--source-root", str(source),
