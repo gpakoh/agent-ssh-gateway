@@ -1247,6 +1247,63 @@ class TestRunUvToolContract:
             is expected
         )
 
+    @pytest.mark.parametrize("tool_key", ["ruff", "pytest", "mypy"])
+    def test_missing_pyproject_during_sync_uses_external_fallback(
+        self, monkeypatch, tool_key
+    ):
+        from mcp_client_tools import _run_uv_tool
+
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        client = self._make_mock(
+            exit_code=2,
+            stdout="error: No `pyproject.toml` found in current directory or any parent directory\n",
+            stderr="VERIFIER_LOCK_ACQUIRED: scope=test waited_s=0\nVERIFIER_CHECK_PHASE: sync\n",
+        )
+        scripts = []
+
+        def fallback(project, script, **kwargs):
+            assert project == "proj"
+            scripts.append(script)
+            return {"exit_code": 0, "stdout": "verified", "job_id": "fallback"}
+
+        monkeypatch.setattr(client, "execute_project_script", fallback)
+        result = _run_uv_tool(client, "proj", tool_key, "run_" + tool_key, target=["."])
+
+        assert result["ok"] is True
+        assert result["result"]["stdout"] == "verified"
+        assert result["result"]["job_id"] == "fallback"
+        assert len(scripts) == 1
+        assert "flock -n 9" in scripts[0]
+        if tool_key == "ruff":
+            assert "verifier_uv uvx --from ruff" in scripts[0]
+        else:
+            assert "supported requirements file" in scripts[0]
+            assert f'--no-sync {tool_key}' in scripts[0]
+
+    @pytest.mark.parametrize(
+        ("exit_code", "phase", "stdout", "expected"),
+        [
+            (2, "sync", "error: No `pyproject.toml` found in current directory or any parent directory", True),
+            (1, "sync", "error: No `pyproject.toml` found in current directory or any parent directory", False),
+            (2, "execute", "error: No `pyproject.toml` found in current directory or any parent directory", False),
+            (2, "sync\nVERIFIER_CHECK_PHASE: execute", "error: No `pyproject.toml` found in current directory or any parent directory", False),
+            (2, "", "error: No `pyproject.toml` found in current directory or any parent directory", False),
+            (2, "sync", "test failure: No `pyproject.toml` found in current directory or any parent directory", False),
+        ],
+    )
+    def test_missing_pyproject_fallback_requires_pre_execution_evidence(
+        self, exit_code, phase, stdout, expected
+    ):
+        from mcp_client_tools import _uv_run_needs_external_fallback
+
+        assert _uv_run_needs_external_fallback(
+            {
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": f"VERIFIER_CHECK_PHASE: {phase}\n" if phase else "",
+            }
+        ) is expected
+
     def test_compileall_missing_uv_lock_uses_no_project_python(self, monkeypatch):
         """compileall must bypass a missing project lockfile with stdlib Python."""
         from mcp_client_tools import _run_uv_tool
