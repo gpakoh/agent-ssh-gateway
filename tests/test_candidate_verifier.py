@@ -983,6 +983,57 @@ def test_real_verifier_script_missing_executable_reports_environment_plane(tmp_p
     assert err.details["mutation_occurred"] is False
 
 
+@pytest.mark.parametrize("prior_checks", [[], ["true"]])
+def test_real_verifier_failure_prefix_preserves_missing_tool_evidence(
+    tmp_path: Path, prior_checks: list[str]
+) -> None:
+    command = "mcp-verifier-nonexistent-executable-882 --version"
+    commands = [*prior_checks, command, "true"]
+    run_id = "8822" * 8
+    image = "registry.invalid/ssh-gateway-sshd:deadbeef"
+    rc, stdout, _source_head = _run_verifier_script_locally(
+        tmp_path, commands, run_id=run_id, verifier_image=image
+    )
+    assert rc == 83
+    err = candidate_verifier_module._structured_verifier_failure(
+        rc, commands, stdout, "", run_id=run_id, verifier_image=image
+    )
+    assert err.code == "VERIFIER_TOOL_UNAVAILABLE"
+    assert err.details["check_index"] == len(prior_checks)
+    assert err.details["failed_receipt"]["exit_code"] == 127
+    assert len(err.details["check_evidence"]) == len(prior_checks) + 1
+    assert err.details["mutation_occurred"] is False
+
+
+@pytest.mark.parametrize("invalid", ["wrong_marker", "duplicate_marker", "success_only", "after_failure"])
+def test_failed_prefix_rejects_inconsistent_receipt_evidence(invalid: str) -> None:
+    commands = ["true", "missing --version", "true"]
+    run_id = "8823" * 8
+    image = "registry.invalid/ssh-gateway-sshd:deadbeef"
+    first = _receipt_line(run_id, image, 0, commands[0])
+    failed = _receipt_line(
+        run_id, image, 1, commands[1], exit_code=127,
+        primary_tool={"kind": "unresolved", "reason": "not_found_on_trusted_path"},
+    )
+    frames = [first, failed]
+    markers = "MCP_VERIFY_EXIT=127\nMCP_VERIFY_CHECK=1\n"
+    if invalid == "wrong_marker":
+        markers = "MCP_VERIFY_EXIT=127\nMCP_VERIFY_CHECK=0\n"
+    elif invalid == "duplicate_marker":
+        markers += "MCP_VERIFY_CHECK=1\n"
+    elif invalid == "success_only":
+        frames = [first]
+    else:
+        frames.append(_receipt_line(run_id, image, 2, commands[2]))
+    err = candidate_verifier_module._structured_verifier_failure(
+        83, commands, "\n".join(frames) + "\n" + markers, "",
+        run_id=run_id, verifier_image=image,
+    )
+    assert err.code == "CANDIDATE_CHECK_FAILED"
+    assert "failed_receipt" not in err.details
+    assert "check_evidence" not in err.details
+
+
 def test_existing_primary_tool_exit_127_remains_candidate_check_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
