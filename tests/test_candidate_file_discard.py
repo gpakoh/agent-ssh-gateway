@@ -92,6 +92,61 @@ def test_discard_rejects_bad_target_path(registry_fixture, monkeypatch, relative
     assert path.read_bytes() == b"abandoned scratch\n"
 
 
+def test_discard_exact_python_cache_file(registry_fixture, monkeypatch):
+    from tests.test_candidate_clone import _git
+
+    root, scratch, params = _setup(registry_fixture, monkeypatch)
+    relative = "tests/__pycache__/test_retry_fixture_lifecycle.cpython-312.pyc"
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    scratch.rename(path)
+    params["relative_path"] = relative
+    head = _git(root, "rev-parse", "HEAD")
+
+    receipt = discard_untracked_candidate_file(**params)
+
+    assert receipt["discarded"] is True
+    assert not path.exists()
+    assert _git(root, "status", "--porcelain") == ""
+    assert _git(root, "rev-parse", "HEAD") == head
+    archive = params["journal_root"] / "candidate-file-archive" / (receipt["archive_id"] + ".blob")
+    assert archive.read_bytes() == b"abandoned scratch\n"
+
+
+@pytest.mark.parametrize("relative", [
+    "tests/__pycache__/file.txt",
+    "tests/__pycache__/nested/test.cpython-312.pyc",
+    "tests/__pycache__/__pycache__/test.cpython-312.pyc",
+    "tests/_private/test.cpython-312.pyc",
+    "tests/__pycache__/../test.cpython-312.pyc",
+    ".git/__pycache__/test.cpython-312.pyc",
+    ".ai-bridge/__pycache__/test.cpython-312.pyc",
+    "tests/__pycache__",
+])
+def test_cache_path_exception_does_not_admit_other_paths(registry_fixture, monkeypatch, relative):
+    _, path, params = _setup(registry_fixture, monkeypatch)
+    params["relative_path"] = relative
+    with pytest.raises(CandidateCloneError, match="relative_path"):
+        discard_untracked_candidate_file(**params)
+    assert path.read_bytes() == b"abandoned scratch\n"
+    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
+def test_cache_path_still_requires_exact_idle_untracked_file(registry_fixture, monkeypatch):
+    root, scratch, params = _setup(registry_fixture, monkeypatch)
+    relative = "tests/__pycache__/test_retry_fixture_lifecycle.cpython-312.pyc"
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    scratch.rename(path)
+    params["relative_path"] = relative
+    (root / "valuable.txt").write_bytes(b"preserve")
+    with pytest.raises(CandidateCloneError, match="other changes"):
+        discard_untracked_candidate_file(**params)
+    assert path.read_bytes() == b"abandoned scratch\n"
+    assert (root / "valuable.txt").read_bytes() == b"preserve"
+    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
 def _setup_legacy_plan(registry_fixture, monkeypatch):
     root, scratch, params = _setup(registry_fixture, monkeypatch)
     bridge = root / ".ai-bridge"
@@ -368,6 +423,36 @@ def _setup_batch(registry_fixture, monkeypatch, *, second_content=b"b" * (4 * 10
         expected_status_sha256=hashlib.sha256(_git_bytes(root, ["status", "--porcelain=v1"])).hexdigest(),
     )
     return root, path, other, params
+
+
+def test_batch_discards_exact_python_cache_path(registry_fixture, monkeypatch):
+    from examples.mcp_server.candidate_file_discard import (
+        _git_bytes,
+        discard_untracked_candidate_files,
+    )
+    from tests.test_candidate_clone import _git
+
+    root, first, second, params = _setup_batch(registry_fixture, monkeypatch, second_content=b"second")
+    relative = "tests/__pycache__/test_retry_fixture_lifecycle.cpython-312.pyc"
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    first.rename(path)
+    params["files"][0]["relative_path"] = relative
+    params["expected_status_sha256"] = hashlib.sha256(
+        _git_bytes(root, ["status", "--porcelain=v1"])
+    ).hexdigest()
+
+    receipt = discard_untracked_candidate_files(**params)
+    assert receipt["discarded"] is True
+    assert not path.exists() and not second.exists()
+    assert _git(root, "status", "--porcelain") == ""
+    assert _git(root, "rev-parse", "HEAD") == params["expected_head_sha"]
+    archive_root = params["journal_root"] / "candidate-file-archive"
+    actual = {
+        record["path"]: (archive_root / (record["archive_id"] + ".blob")).read_bytes()
+        for record in receipt["files"]
+    }
+    assert actual == {relative: b"abandoned scratch\n", second.name: b"second"}
 
 
 def test_batch_refuses_shared_directory_writer_before_archival(registry_fixture, monkeypatch):
