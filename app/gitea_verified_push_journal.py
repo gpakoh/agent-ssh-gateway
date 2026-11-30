@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from app.gitea_operation_lock_observation import observe_operation_lock
 from app.gitea_workflow_dispatch import (
     HASH,
     KEY,
@@ -221,7 +222,14 @@ async def verified_push_with_receipt(
         old = _read(root, operation_key)
         if old is not None:
             _binding(old, actor, contract_sha)
-        return _view(old)
+        view = _view(old)
+        if old is not None and old["phase"] != "terminal":
+            view["operation_lock_observation"] = {
+                "state": observe_operation_lock(root, digest(operation_key)),
+                "scope": "local_exclusive_writer_lock_inode",
+                "atomic_with_receipt": False,
+            }
+        return view
 
     try:
         with operation_lock(root, operation_key) as path:
