@@ -2267,6 +2267,9 @@ async def test_keyed_push_busy_and_cancelled_receipt_never_replays(
         status = await remote.gitea_push_verified_commit(**_keyed_push_args(), receipt_only=True)
         assert status["result"]["state"] == expected_phase
         assert status["result"]["terminal_observation"] is False
+        assert status["result"]["operation_lock_observation"] == {
+            "state": "held", "scope": "local_exclusive_writer_lock_inode", "atomic_with_receipt": False,
+        }
         busy = await remote.gitea_push_verified_commit(**_keyed_push_args())
         assert busy["error"]["code"] == "OPERATION_BUSY"
         assert busy["error"]["retryable"] is False
@@ -2276,6 +2279,9 @@ async def test_keyed_push_busy_and_cancelled_receipt_never_replays(
             await task
     status = await remote.gitea_push_verified_commit(**_keyed_push_args(), receipt_only=True)
     assert status["result"]["state"] == expected_phase
+    assert status["result"]["operation_lock_observation"]["state"] == "not_held"
+    assert status["result"]["authorizes_mutation"] is False
+    assert status["result"]["current_remote_state_verified"] is False
     assert status["result"]["replay_allowed"] is False
     duplicate = await remote.gitea_push_verified_commit(**_keyed_push_args())
     assert duplicate["error"]["code"] == "OPERATION_KEY_ALREADY_USED"
