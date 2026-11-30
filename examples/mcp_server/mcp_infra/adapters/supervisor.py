@@ -1599,7 +1599,7 @@ async def candidate_discard_untracked_files(
     expected_status_sha256: str,
     files: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Archive and remove the exact set of 2..8 untracked files from an idle managed clone."""
+    """Archive and remove the exact set of 2..16 untracked files from an idle managed clone."""
 
     async def _run() -> dict[str, Any]:
         try:
