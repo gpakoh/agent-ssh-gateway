@@ -654,3 +654,108 @@ def test_batch_replay_preserves_recreated_exact_files(registry_fixture, monkeypa
         module.discard_untracked_candidate_files(**params)
     assert first.read_bytes() == b"abandoned scratch\n"
     assert second.read_bytes() == b"second"
+
+
+def _setup_generated_build_batch(registry_fixture, monkeypatch, count):
+    from examples.mcp_server.candidate_file_discard import _git_bytes
+
+    root, scratch, single = _setup(registry_fixture, monkeypatch)
+    scratch.unlink()
+    paths = []
+    for index in range(count):
+        path = root / "build" / "lib" / "app" / ("services" if index % 2 else "routes") / f"generated_{index:02}.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"# generated module {index}\n".encode())
+        paths.append(path)
+    originals = {path.relative_to(root).as_posix(): path.read_bytes() for path in paths}
+    params = {
+        key: value for key, value in single.items()
+        if key not in {"relative_path", "expected_size", "expected_sha256"}
+    }
+    params.update(
+        files=[
+            {"relative_path": name, "expected_sha256": hashlib.sha256(data).hexdigest(),
+             "expected_size": len(data)}
+            for name, data in originals.items()
+        ],
+        expected_index_sha256=hashlib.sha256(_git_bytes(root, ["ls-files", "--stage", "-z"])).hexdigest(),
+        expected_status_sha256=hashlib.sha256(_git_bytes(root, ["status", "--porcelain=v1"])).hexdigest(),
+    )
+    return root, originals, params
+
+
+@pytest.mark.parametrize("count", [15, 16])
+def test_batch_generated_build_archives_every_file_before_any_move(registry_fixture, monkeypatch, count):
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, originals, params = _setup_generated_build_batch(registry_fixture, monkeypatch, count)
+    archive_root = params["journal_root"] / "candidate-file-archive"
+    rename = module.os.rename
+    observed = []
+
+    def verify_archive_before_move(src, dst, *args, **kwargs):
+        if isinstance(dst, str) and dst.startswith(".mcp-discard-"):
+            archived = [p.read_bytes() for p in archive_root.glob("*.blob")]
+            assert all(data in archived for data in originals.values())
+            observed.append(src)
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "rename", verify_archive_before_move)
+    index_before = (root / ".git" / "index").read_bytes()
+    receipt = module.discard_untracked_candidate_files(**params)
+    assert receipt["discarded"] is True
+    assert sorted(receipt["removed"]) == sorted(originals)
+    assert len(observed) == count
+    assert (root / ".git" / "index").read_bytes() == index_before
+    assert module._git_bytes(root, ["rev-parse", "HEAD"]).decode().strip() == params["expected_head_sha"]
+    assert module._git_bytes(root, ["status", "--porcelain=v1", "--untracked-files=all"]) == b""
+    assert (root / "build").is_dir()
+    assert not list((root / "build").rglob("*.py"))
+    for record in receipt["files"]:
+        assert (archive_root / (record["archive_id"] + ".blob")).read_bytes() == originals[record["path"]]
+    assert (archive_root / (receipt["operation_id"] + ".blob")).is_file()
+    completed_id = hashlib.sha256((receipt["operation_id"] + ":completed").encode()).hexdigest()
+    assert (archive_root / (completed_id + ".blob")).is_file()
+
+
+@pytest.mark.parametrize("fault", ["count", "total-bytes", "extra-file", "last-hash", "last-archive"])
+def test_batch_generated_build_rejects_unproven_full_set(registry_fixture, monkeypatch, fault):
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, originals, params = _setup_generated_build_batch(
+        registry_fixture, monkeypatch, 17 if fault == "count" else 15,
+    )
+    if fault == "total-bytes":
+        for item in params["files"]:
+            item["expected_size"] = 2 * 1024 * 1024
+    elif fault == "extra-file":
+        (root / "unreviewed.txt").write_bytes(b"keep")
+        originals["unreviewed.txt"] = b"keep"
+    elif fault == "last-hash":
+        params["files"][-1]["expected_sha256"] = "0" * 64
+    elif fault == "last-archive":
+        archive = module._archive
+        calls = []
+
+        def fail_last(*args, **kwargs):
+            calls.append(args[1])
+            if len(calls) == 1 + len(params["files"]):
+                raise CandidateCloneError("AUDIT_UNAVAILABLE", "injected final archive failure")
+            return archive(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_archive", fail_last)
+    with pytest.raises(CandidateCloneError) as error:
+        module.discard_untracked_candidate_files(**params)
+    if fault in {"count", "total-bytes"}:
+        assert error.value.code == "INVALID_INPUT"
+    elif fault == "last-archive":
+        assert len(calls) == 16
+        assert error.value.retryable is False
+        assert error.value.details["removed"] == []
+        assert error.value.details["outcome"] == "partial_or_unknown"
+    for name, data in originals.items():
+        assert (root / name).read_bytes() == data
+    assert not list(root.rglob(".mcp-discard-*"))
+    assert not (root / ".git" / "index.lock").exists()
+    if fault != "last-archive":
+        assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
