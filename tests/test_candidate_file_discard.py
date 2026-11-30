@@ -93,7 +93,7 @@ def test_discard_rejects_bad_target_path(registry_fixture, monkeypatch, relative
 
 
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
-@pytest.mark.parametrize("when", ["before", "reference_guard"])
+@pytest.mark.parametrize("when", ["before", "reference_guard", "second_reference_guard"])
 def test_single_discard_rejects_hidden_tracked_drift(registry_fixture, monkeypatch, flag, when):
     from tests.test_candidate_clone import _git
 
@@ -109,7 +109,9 @@ def test_single_discard_rejects_hidden_tracked_drift(registry_fixture, monkeypat
 
     def guard():
         calls.append(True)
-        if when == "reference_guard":
+        if when == "reference_guard" and len(calls) == 1:
+            drift()
+        if when == "second_reference_guard" and len(calls) == 2:
             drift()
 
     params["reference_guard"] = guard
@@ -119,8 +121,14 @@ def test_single_discard_rejects_hidden_tracked_drift(registry_fixture, monkeypat
         discard_untracked_candidate_file(**params)
     assert path.read_bytes() == original
     assert tracked.read_bytes() == b"uncommitted source to preserve"
-    assert len(calls) == (0 if when == "before" else 1)
-    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+    assert len(calls) == {"before": 0, "reference_guard": 1, "second_reference_guard": 2}[when]
+    assert not list(root.glob(".mcp-discard-*"))
+    archives = list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+    if when == "second_reference_guard":
+        assert len(archives) == 1
+        assert archives[0].read_bytes() == original
+    else:
+        assert not archives
 
 
 def test_discard_exact_python_cache_file(registry_fixture, monkeypatch):
