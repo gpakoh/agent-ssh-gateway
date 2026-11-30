@@ -818,6 +818,56 @@ async def test_verified_workspace_adapter_requires_checks_before_workspace_acces
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["load", "lookup"])
+async def test_verified_push_registry_policy_denial_is_distinct_and_redacted(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from app.workspace.policy import WorkspacePolicyError
+
+    def deny(*_args: Any, **_kwargs: Any) -> Any:
+        raise WorkspacePolicyError("private-registry-path-and-secret")
+
+    def must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("verification or remote access after registry denial")
+
+    class DeniedRegistry:
+        project_info = deny
+
+    monkeypatch.setenv("GITEA_TOKEN", "managed-token")
+    monkeypatch.setattr(
+        remote, "_server_workspace_registry", deny if stage == "load" else DeniedRegistry
+    )
+    for name in (
+        "verify_registered_delivery_workspace",
+        "verify_workspace_via_docker",
+        "_server_gitea_client",
+        "push_exact_sha",
+    ):
+        monkeypatch.setattr(remote, name, must_not_run)
+
+    result = await remote.gitea_push_verified_commit(
+        project="gpt-browser-bridge-hardening",
+        owner="gpakoh",
+        repo="gpt-browser-bridge",
+        destination_branch="hardening/runtime-deploy",
+        expected_base_sha="0" * 40,
+        expected_head_sha=SHA,
+        allowed_files="app/**",
+        required_checks="pytest -q",
+    )
+
+    assert result["ok"] is False
+    error = result["error"]
+    assert error["code"] == "POLICY_DENIED"
+    assert error["retryable"] is False
+    assert error["details"]["phase"] == "workspace_registry"
+    assert error["details"]["registry_stage"] == stage
+    assert error["details"]["mutation_started"] is False
+    assert error["details"]["mutation_occurred"] is False
+    assert "private-registry-path-and-secret" not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_verified_workspace_adapter_denial_happens_before_gitea(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
