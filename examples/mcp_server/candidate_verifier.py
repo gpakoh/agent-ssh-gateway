@@ -552,6 +552,7 @@ def _parse_check_receipts(
     run_id: str,
     verifier_image: str,
     required_checks: list[str],
+    failed_check_prefix: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse and strictly validate the verifier's per-check receipt frames.
 
@@ -568,9 +569,15 @@ def _parse_check_receipts(
         if total > _max_total_receipt_chars(len(required_checks)):
             raise _receipt_failure("verifier receipt evidence exceeds its bound")
         payloads.append(_decode_receipt_frame(line))
-    if len(payloads) != len(required_checks):
-        raise _receipt_failure("verifier receipt frame count does not match required checks")
-    return [
+    if failed_check_prefix:
+        if not 1 <= len(payloads) <= len(required_checks):
+            raise _receipt_failure("verifier failure receipt frame count is invalid")
+        commands = required_checks[:len(payloads)]
+    else:
+        if len(payloads) != len(required_checks):
+            raise _receipt_failure("verifier receipt frame count does not match required checks")
+        commands = required_checks
+    receipts = [
         _validated_receipt_check(
             payload,
             run_id=run_id,
@@ -578,8 +585,20 @@ def _parse_check_receipts(
             expected_index=index,
             expected_command=command,
         )
-        for index, (payload, command) in enumerate(zip(payloads, required_checks, strict=True))
+        for index, (payload, command) in enumerate(zip(payloads, commands, strict=True))
     ]
+    if failed_check_prefix:
+        # Exit 83 stops immediately at the first failed check. Only the exact
+        # executed prefix, ending in one failure, is evidence of that failure.
+        last = receipts[-1]
+        if (
+            any(item["exit_code"] != 0 for item in receipts[:-1])
+            or last["exit_code"] == 0
+            or _MCP_VERIFY_CHECK_RE.findall(text) != [str(last["check_index"])]
+            or _MCP_VERIFY_EXIT_RE.findall(text) != [str(last["exit_code"])]
+        ):
+            raise _receipt_failure("verifier failure receipt sequence is inconsistent")
+    return receipts
 
 
 def _try_validated_evidence(
@@ -588,6 +607,7 @@ def _try_validated_evidence(
     run_id: str,
     verifier_image: str,
     required_checks: list[str],
+    failed_check_prefix: bool = False,
 ) -> list[dict[str, Any]] | None:
     """Best-effort validated evidence for failure details; None when untrustworthy."""
     try:
@@ -596,6 +616,7 @@ def _try_validated_evidence(
             run_id=run_id,
             verifier_image=verifier_image,
             required_checks=required_checks,
+            failed_check_prefix=failed_check_prefix,
         )
     except CandidateVerificationError:
         return None
@@ -645,6 +666,7 @@ def _structured_verifier_failure(
             run_id=run_id,
             verifier_image=verifier_image,
             required_checks=checks,
+            failed_check_prefix=exit_code == 83,
         )
         if parsed is not None:
             evidence = parsed
