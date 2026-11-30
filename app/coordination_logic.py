@@ -31,6 +31,9 @@ _MAX_PAGES = 10
 # Exhaustive idempotency checks may inspect a larger bounded history than UI
 # reads. Never use the truncated UI scan to decide whether a POST is safe.
 _WRITE_MAX_PAGES = 100
+# Allow one recovery read per affected page, with a small scan-wide budget.
+# A persistently null page still fails closed; do not retry any mutation.
+_TIMELINE_NULL_RETRY_BUDGET = 3
 
 
 class CoordinationOutcomeUnknown(RuntimeError):
@@ -321,7 +324,7 @@ async def _issue_timeline_comment_pages(
     client: Any, owner: str, repo: str, number: int, issue: dict[str, Any], *,
     max_pages: int = 2, allow_partial: bool = True,
 ) -> tuple[list[dict[str, Any]], bool, str | None, int]:
-    """Retry one unexpected null page only under unchanged Issue evidence."""
+    """Retry distinct unexpected null pages under bounded, unchanged Issue evidence."""
     initial_version = tuple(issue.get(key) for key in _ISSUE_VERSION_FIELDS)
     count = issue.get("comments")
     issue_id = issue.get("id")
@@ -332,7 +335,7 @@ async def _issue_timeline_comment_pages(
         and type(issue.get("number")) is int and issue["number"] == number
         and isinstance(updated_at, str) and bool(updated_at.strip())
     )
-    retried = False
+    retries = 0
 
     async def unchanged() -> bool:
         current = await client.get_issue(owner, repo, number)
@@ -343,11 +346,11 @@ async def _issue_timeline_comment_pages(
         )
 
     async def fetch(page: int) -> Any:
-        nonlocal retried
+        nonlocal retries
         rows = await client.list_issue_timeline(owner, repo, number, limit=_PAGE_SIZE, page=page)
-        if rows is not None or not can_retry or retried:
+        if rows is not None or not can_retry or retries >= _TIMELINE_NULL_RETRY_BUDGET:
             return rows
-        retried = True
+        retries += 1
         if not await unchanged():
             return None
         return await client.list_issue_timeline(owner, repo, number, limit=_PAGE_SIZE, page=page)
@@ -357,7 +360,7 @@ async def _issue_timeline_comment_pages(
         verified_no_comments=type(count) is int and count == 0,
     )
     comments, truncated, _, pages_read = result
-    if retried and not truncated:
+    if retries and not truncated:
         reason = None
         if type(count) is not int or count != len(comments):
             reason = "comment_count_mismatch"
