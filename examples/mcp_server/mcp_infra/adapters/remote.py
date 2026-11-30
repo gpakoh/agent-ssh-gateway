@@ -29,6 +29,7 @@ from typing import Any
 import httpx
 from tool_results import tool_error, tool_success, validate_pagination
 
+from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_client_remote.fleet import gitea_client
 from examples.mcp_client_remote.fleet.gitea_client import (
     MAX_PR_BODY,
@@ -8447,7 +8448,33 @@ async def _gitea_push_verified_commit_impl(
         )
 
     try:
-        info = _server_workspace_registry().project_info(project)
+        registry_stage = "load"
+        try:
+            registry = _server_workspace_registry()
+            registry_stage = "lookup"
+            info = registry.project_info(project)
+        except WorkspacePolicyError:
+            # Do not echo registry exception text: it can contain host paths
+            # or configuration data. Distinguish policy denial from a failed
+            # verifier without claiming why the registry denied the request.
+            return tool_error(
+                tool="gitea_push_verified_commit",
+                code="POLICY_DENIED",
+                message="workspace registry denied delivery preflight",
+                retryable=False,
+                source="gitea",
+                details={
+                    "phase": "workspace_registry",
+                    "registry_stage": registry_stage,
+                    "mutation_started": False,
+                    "mutation_occurred": False,
+                    "expected_base_sha": expected_base_sha,
+                    "expected_head_sha": expected_head_sha,
+                    "allowed_files": allowed,
+                    "required_checks": checks,
+                    "branch": destination_branch,
+                },
+            )
         project_root = info["root"]
         proof_before = await asyncio.to_thread(
             verify_registered_delivery_workspace,
