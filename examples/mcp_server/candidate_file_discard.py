@@ -314,7 +314,11 @@ def discard_untracked_candidate_file(
             _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
             clone._require_no_inbound_candidate_dependencies(candidate_root.parent, candidate_root)
             _exact_status(candidate_root, relative_path)
+            clone._require_tracked_files_match_head(candidate_root)
             reference_guard()  # Must verify external active PR/agent refs and durable audit.
+            # The reference check can take time; re-prove tracked content before archival.
+            _exact_status(candidate_root, relative_path)
+            clone._require_tracked_files_match_head(candidate_root)
             parent_fd = _open_parent(candidate_root, parts)
             try:
                 if relative_path == _LEGACY_PLAN:
@@ -323,6 +327,8 @@ def discard_untracked_candidate_file(
                 _archive(journal_root, archive_id, data)
                 _exact_status(candidate_root, relative_path)
                 reference_guard()
+                _exact_status(candidate_root, relative_path)
+                clone._require_tracked_files_match_head(candidate_root)
                 if relative_path == _LEGACY_PLAN:
                     _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
                     _require_plan_only_layout(parent_fd)

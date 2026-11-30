@@ -92,6 +92,37 @@ def test_discard_rejects_bad_target_path(registry_fixture, monkeypatch, relative
     assert path.read_bytes() == b"abandoned scratch\n"
 
 
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+@pytest.mark.parametrize("when", ["before", "reference_guard"])
+def test_single_discard_rejects_hidden_tracked_drift(registry_fixture, monkeypatch, flag, when):
+    from tests.test_candidate_clone import _git
+
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    original = path.read_bytes()
+    tracked = root / "README.md"
+    _git(root, "update-index", flag, "README.md")
+    calls = []
+
+    def drift():
+        tracked.write_bytes(b"uncommitted source to preserve")
+        assert _git(root, "status", "--porcelain") == "?? scratch.txt"
+
+    def guard():
+        calls.append(True)
+        if when == "reference_guard":
+            drift()
+
+    params["reference_guard"] = guard
+    if when == "before":
+        drift()
+    with pytest.raises(CandidateCloneError, match="tracked content differs from HEAD"):
+        discard_untracked_candidate_file(**params)
+    assert path.read_bytes() == original
+    assert tracked.read_bytes() == b"uncommitted source to preserve"
+    assert len(calls) == (0 if when == "before" else 1)
+    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
 def test_discard_exact_python_cache_file(registry_fixture, monkeypatch):
     from tests.test_candidate_clone import _git
 
