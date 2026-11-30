@@ -58,11 +58,21 @@ load_state() {
     esac
 }
 prove_absent() {
-    local rows
-    check_engine
-    rows=$(timeout -k 5 20 docker container ls -a --no-trunc --filter "id=$id" --format '{{.ID}}' 9<&-) || fail "cleanup observation unavailable for $id"
-    check_engine
-    [[ -z "$rows" ]] || fail "cleanup not proven for $id"
+    local rows attempt
+    # A timed-out rm may complete after its CLI has exited. Observe only;
+    # never dispatch rm again. At most three rounds of three bounded reads
+    # (20s + 5s kill grace each) and 2s/4s backoff: 231s CLI budget.
+    for attempt in 1 2 3; do
+        check_engine
+        rows=$(timeout -k 5 20 docker container ls -a --no-trunc --filter "id=$id" --format '{{.ID}}' 9<&-) || fail "cleanup observation unavailable for $id"
+        check_engine
+        [[ -n "$rows" ]] || return 0
+        # Only the exact still-present ID in a removing receipt is eligible.
+        # A removed receipt, unexpected output or daemon drift fails closed.
+        [[ "$phase" == removing && "$rows" == "$id" && "$attempt" != 3 ]] || fail "cleanup not proven for $id"
+        echo "::warning::Selenium sidecar still present (attempt $attempt/3); retrying read only" >&2
+        sleep "$((attempt * 2))" 9<&- || fail 'cleanup observation backoff interrupted'
+    done
 }
 retire() {
     check_engine

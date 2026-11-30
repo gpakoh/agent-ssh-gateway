@@ -1287,8 +1287,22 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
         and "--frozen" in line
         for line in stdout_lower.splitlines()
     )
+    # uv sync can fail before a tool starts in a requirements-only or
+    # non-package checkout. Require the exact observed diagnostic and the
+    # verifier's sync-only phase; never replay a tool that reached execute.
+    phases = [
+        line for line in stderr_lower.splitlines()
+        if line.startswith("verifier_check_phase:")
+    ]
+    missing_project = (
+        raw.get("exit_code") == 2
+        and phases == ["verifier_check_phase: sync"]
+        and stdout_lower.strip()
+        == "error: no `pyproject.toml` found in current directory or any parent directory"
+    )
     return (
-        "read-only file system" in stderr_lower
+        missing_project
+        or "read-only file system" in stderr_lower
         or "failed to remove directory" in stderr_lower
         or (
             "unable to find lockfile" in stderr_lower

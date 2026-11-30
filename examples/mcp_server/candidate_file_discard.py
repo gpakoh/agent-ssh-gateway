@@ -1,9 +1,10 @@
-"""Single-file, fail-closed managed candidate discard with durable content preservation.
+"""Fail-closed managed candidate discard with durable content preservation.
 
 This is deliberately not a generic project delete API. It only accepts an
-exact managed candidate clone with one untracked regular file. The bytes are
-archived outside the workspace *before* the original directory entry is
-removed, and all existing candidate cleanup/reference guards still apply.
+exact managed candidate clone with one untracked regular file or a bounded
+exact set of untracked regular files. Every file's bytes are archived outside
+the workspace before any original entry is removed; all existing candidate
+cleanup/reference guards still apply.
 """
 
 from __future__ import annotations
@@ -374,7 +375,10 @@ def discard_untracked_candidate_file(
 
 # The single-file API retains its original limit and semantics. A batch is a
 # separately bounded operation with a durable plan and archive-all barrier.
-_BATCH_MAX_FILES = 8
+# A generated build tree may have more than eight small files (#1064).
+# Keep the total data budget fixed; at most 16 parent descriptors and
+# per-file archive records are held by one exact-set transaction.
+_BATCH_MAX_FILES = 16
 _BATCH_MAX_FILE_BYTES = 8 * 1024 * 1024
 _BATCH_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 
@@ -494,7 +498,7 @@ def _batch_state(
 
 def _batch_specs(files: list[dict[str, Any]]) -> list[tuple[str, str, int, tuple[str, ...]]]:
     if not isinstance(files, list) or not 2 <= len(files) <= _BATCH_MAX_FILES:
-        _deny("batch requires 2..8 exact files", code="INVALID_INPUT")
+        _deny(f"batch requires 2..{_BATCH_MAX_FILES} exact files", code="INVALID_INPUT")
     specs = []
     for item in files:
         if not isinstance(item, dict) or set(item) != {"relative_path", "expected_sha256", "expected_size"}:

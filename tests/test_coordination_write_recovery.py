@@ -111,6 +111,45 @@ def test_write_recovers_one_read_then_posts_once(rows: list[Any], pages: list[in
     assert len(client.posts) == 1
 
 
+def test_multiple_recovered_pages_post_once() -> None:
+    client = Client([None, SERVICES, None, [COMMENT]])
+    result = submit(client)
+    assert result == {"number": NUMBER, "event_id": 52, "created": True, "state": "message"}
+    assert client.pages == [1, 1, 2, 2]
+    assert client.reads == 4
+    assert len(client.posts) == 1
+
+
+def test_existing_key_on_later_recovered_page_never_posts() -> None:
+    client = Client([None, SERVICES, None, [EVENT]])
+    result = submit(client)
+    assert result["created"] is False
+    assert result["event"]["id"] == 51
+    assert client.pages == [1, 1, 2, 2]
+    assert client.posts == []
+
+
+def test_retry_budget_exhaustion_never_posts() -> None:
+    rows = []
+    for start in (1, 51, 101):
+        rows.extend([None, [{"id": n, "type": "label"} for n in range(start, start + 50)]])
+    rows.append(None)
+    client = Client(rows)
+    with pytest.raises(CoordinationOutcomeUnknown, match="null"):
+        submit(client)
+    assert client.pages == [1, 1, 2, 2, 3, 3, 4]
+    assert client.posts == []
+
+
+def test_later_retry_version_drift_never_posts() -> None:
+    client = Client([None, SERVICES, None],
+                    [ISSUE, ISSUE, {**ISSUE, "updated_at": "changed"}])
+    with pytest.raises(CoordinationOutcomeUnknown, match="null"):
+        submit(client)
+    assert client.pages == [1, 1, 2]
+    assert client.posts == []
+
+
 def test_existing_event_after_recovery_never_posts() -> None:
     client = Client([None, [EVENT]])
     result = submit(client)
@@ -137,7 +176,7 @@ def test_post_timeout_without_effect_never_retries_post() -> None:
 
 @pytest.mark.parametrize("rows,versions", [
     ([None, None], None),
-    ([None, SERVICES, None], None),
+    ([None, SERVICES, None, None], None),
     ([None, []], None),
     ([None], [ISSUE, {**ISSUE, "comments": 2}]),
     ([None, [COMMENT]], [ISSUE, ISSUE, {**ISSUE, "updated_at": "changed"}]),

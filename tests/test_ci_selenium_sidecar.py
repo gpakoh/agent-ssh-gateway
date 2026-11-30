@@ -89,7 +89,20 @@ elif a[:2] == ['container', 'ls']:
     assert '--no-trunc' in a and '-a' in a
     if s['list_rc']:
         sys.exit(s['list_rc'])
-    if s.get('list_output') is not None:
+    if s.get('list_observations'):
+        target = a[a.index('--filter')+1].removeprefix('id=')
+        reply = s['list_observations'].pop(0)
+        if reply == 'engine-drift':
+            s['engine'] = 'different-engine'
+            reply = target
+        if reply == '' and target in s['containers']:
+            s['containers'].remove(target)
+        save_state()
+        if isinstance(reply, int):
+            sys.exit(reply)
+        if reply:
+            print(reply)
+    elif s.get('list_output') is not None:
         print(s['list_output'])
     else:
         target = a[a.index('--filter')+1].removeprefix('id=')
@@ -165,6 +178,71 @@ class Fixture:
 
     def count(self, command):
         return sum(call[:len(command)] == command for call in self.read()["calls"])
+
+
+def _delayed_removal_fixture(tmp_path, observations):
+    f = Fixture(tmp_path)
+    f.change(remove_effect=False, rm_rc=124, list_observations=observations)
+    # Exercise the actual retry loop while checking its fixed backoff and
+    # descriptor ownership, without adding seconds to every test case.
+    sleep = tmp_path / "bin" / "sleep"
+    sleep.write_text(
+        '#!/bin/bash\n'
+        '[[ "$1" == 2 || "$1" == 4 ]] || exit 99\n'
+        '[[ ! -e /proc/$/fd/9 ]] || exit 99\n'
+    )
+    sleep.chmod(0o755)
+    return f
+
+
+@pytest.mark.parametrize("mode", ["finalize", "replace"])
+@pytest.mark.parametrize("present", [1, 2])
+def test_delayed_removal_observes_exact_absence_without_replay(tmp_path, mode, present):
+    f = _delayed_removal_fixture(tmp_path, [OLD] * present + [""])
+    result = f.step(mode)
+    assert result.returncode == 0, result.stderr
+    assert f.count(["rm", "-f"]) == 1
+    assert f.count(["container", "ls"]) == present + 1
+    assert f.count(["run"]) == int(mode == "replace")
+    assert f.read()["containers"] == ([NEW] if mode == "replace" else [])
+    assert f.receipt.read_text().startswith("running|" if mode == "replace" else "removed|")
+
+
+@pytest.mark.parametrize("mode", ["finalize", "replace"])
+def test_delayed_removal_presence_exhausts_budget_and_preserves_receipt(tmp_path, mode):
+    f = _delayed_removal_fixture(tmp_path, [OLD] * 3 + [""])
+    assert f.step(mode).returncode != 0
+    assert f.count(["container", "ls"]) == 3
+    assert f.count(["rm", "-f"]) == 1 and f.count(["run"]) == 0
+    assert f.receipt.read_text().startswith("removing|")
+    assert f.step("finalize").returncode == 0
+    assert f.count(["rm", "-f"]) == 1 and f.count(["run"]) == 0
+
+
+@pytest.mark.parametrize("reply", [NEW, OLD + "\n" + NEW, "bad", 124, "engine-drift"])
+def test_delayed_removal_stops_on_unexpected_or_unavailable_observation(tmp_path, reply):
+    f = _delayed_removal_fixture(tmp_path, [OLD, reply, ""])
+    assert f.step("replace").returncode != 0
+    assert f.count(["container", "ls"]) == 2
+    assert f.count(["rm", "-f"]) == 1 and f.count(["run"]) == 0
+    assert f.receipt.read_text().startswith("removing|")
+    assert f.read()["list_observations"] == [""]
+
+
+def test_removed_receipt_refuses_reappearance_without_retry(tmp_path):
+    f = _delayed_removal_fixture(tmp_path, [OLD, ""])
+    f.receipt.write_text(f"removed|engine-1|{OLD}|{f.prefix}-initial\n")
+    assert f.step("finalize").returncode != 0
+    assert f.count(["container", "ls"]) == 1 and f.count(["rm", "-f"]) == 0
+    assert f.read()["list_observations"] == [""]
+
+
+def test_resumed_removing_receipt_reconciles_without_rm(tmp_path):
+    f = _delayed_removal_fixture(tmp_path, [OLD, ""])
+    f.receipt.write_text(f"removing|engine-1|{OLD}|{f.prefix}-initial\n")
+    assert f.step("finalize").returncode == 0
+    assert f.count(["container", "ls"]) == 2 and f.count(["rm", "-f"]) == 0
+    assert f.receipt.read_text().startswith("removed|")
 
 
 @pytest.mark.parametrize("mode", ["start", "replace"])
