@@ -68,7 +68,7 @@ def test_transient(rows: list[Any], pages: list[int]) -> None:
 
 @pytest.mark.parametrize("rows,versions", [
     ([None, None], [ISSUE]),
-    ([None, SERVICES, None], [ISSUE]),
+    ([None, SERVICES, None, None], [ISSUE, ISSUE]),
     ([None, [COMMENT]], [ISSUE, {**ISSUE, "updated_at": "changed"}]),
     ([None, []], [ISSUE]),
     ([None], [{**ISSUE, "comments": 2}]),
@@ -99,6 +99,39 @@ def test_normal_unchanged(rows: list[Any], issue: dict[str, Any], expected: list
     client = Client(rows)
     assert run(client, issue)[:3] == (expected, False, None)
     assert client.pages == [1] and client.reads == 0
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_transient_nulls_on_distinct_pages(partial: bool) -> None:
+    # Each page has a separate transient provider failure. A successful retry
+    # on page 1 must not consume the only recovery opportunity for page 2.
+    client = Client([None, SERVICES, None, [COMMENT]], [ISSUE, ISSUE, ISSUE])
+    assert run(client, partial=partial)[:3] == ([COMMENT], False, None)
+    assert client.pages == [1, 1, 2, 2]
+    assert client.reads == 3
+
+
+def test_scan_wide_retry_budget_is_bounded() -> None:
+    pages = [
+        [{"id": n, "type": "label"} for n in range(start, start + 50)]
+        for start in (1, 51, 101)
+    ]
+    client = Client([None, pages[0], None, pages[1], None, pages[2], None],
+                    [ISSUE, ISSUE, ISSUE])
+    assert run(client, partial=True, max_pages=4)[1:4] == (
+        True, "unverifiable_null_timeline_page", 4,
+    )
+    assert client.pages == [1, 1, 2, 2, 3, 3, 4]
+    assert client.reads == 3
+
+
+def test_later_retry_requires_same_issue_version() -> None:
+    client = Client([None, SERVICES, None],
+                    [ISSUE, {**ISSUE, "updated_at": "changed"}])
+    with pytest.raises(CoordinationOutcomeUnknown, match="null"):
+        run(client)
+    assert client.pages == [1, 1, 2]
+    assert client.reads == 2
 
 
 def test_preview_drift_no_complete_result() -> None:
