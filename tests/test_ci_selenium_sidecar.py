@@ -49,7 +49,17 @@ a = sys.argv[1:]
 s['calls'].append(a)
 save_state()
 if a[0] == 'info':
-    print(s['engine'])
+    if s.get('pulled') and s.get('post_pull_info'):
+        reply = s['post_pull_info'].pop(0)
+        save_state()
+        if reply is None:
+            time.sleep(30)
+            sys.exit(99)
+        if isinstance(reply, int):
+            sys.exit(reply)
+        print(reply)
+    else:
+        print(s['engine'])
 elif a[0] == 'inspect':
     pass
 elif a[:2] == ['image', 'inspect']:
@@ -58,6 +68,7 @@ elif a[0] == 'pull':
     assert a[1].rsplit('@sha256:', 1)[-1]
     receipt = Path(os.environ['FAKE_RECEIPT']).read_text().strip().split('|')
     assert receipt[:3] == ['preparing', s['engine'], '-']
+    s['pulled'] = True
     if s.get('pull_effect', True):
         s['image_present'] = True
     if s.get('drift_after_pull'):
@@ -154,6 +165,68 @@ class Fixture:
 
     def count(self, command):
         return sum(call[:len(command)] == command for call in self.read()["calls"])
+
+
+@pytest.mark.parametrize("mode", ["start", "replace"])
+@pytest.mark.parametrize("failures", [[124], [1, 124]])
+def test_post_pull_engine_observation_recovers_without_replaying_mutation(tmp_path, mode, failures):
+    f = Fixture(tmp_path, existing=mode == "replace")
+    f.change(image_present=False, post_pull_info=failures + ["engine-1"])
+    result = f.step(mode)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == NEW
+    assert f.read()["post_pull_info"] == []
+    assert f.count(["pull"]) == 1 and f.count(["run"]) == 1
+    assert f.count(["rm", "-f"]) == int(mode == "replace")
+    assert f.receipt.read_text().startswith(f"running|engine-1|{NEW}|")
+    assert f.step("finalize").returncode == 0
+    assert f.read()["containers"] == []
+
+
+@pytest.mark.parametrize("mode", ["start", "replace"])
+@pytest.mark.parametrize("observations,remaining,error", [
+    ([124, 124, 124, "engine-1"], ["engine-1"], "cannot observe Docker Engine identity"),
+    ([124, "different-engine", "engine-1"], ["engine-1"], "Docker Engine identity changed"),
+    (["different-engine", "engine-1"], ["engine-1"], "Docker Engine identity changed"),
+    (["engine-1\nother", "engine-1"], ["engine-1"], "invalid Docker Engine identity"),
+    (["", "engine-1"], ["engine-1"], "invalid Docker Engine identity"),
+])
+def test_post_pull_engine_observation_fails_closed(tmp_path, mode, observations, remaining, error):
+    f = Fixture(tmp_path, existing=mode == "replace")
+    f.change(image_present=False, post_pull_info=observations)
+    result = f.step(mode)
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert f.read()["post_pull_info"] == remaining
+    assert f.receipt.read_text().startswith("preparing|engine-1|-|")
+    assert f.count(["pull"]) == 1 and f.count(["run"]) == 0
+    assert f.count(["rm", "-f"]) == int(mode == "replace")
+    assert f.read()["containers"] == []
+
+
+def test_post_pull_real_info_timeout_is_bounded_and_retried(tmp_path):
+    f = Fixture(tmp_path, existing=False)
+    f.change(image_present=False, post_pull_info=[None, "engine-1"])
+    real_timeout = shutil.which("timeout")
+    assert real_timeout is not None
+    f.env["REAL_TIMEOUT"] = real_timeout
+    timeout = tmp_path / "bin" / "timeout"
+    timeout.write_text(
+        '#!/bin/bash\n'
+        'if [[ "$4" == docker && "$5" == info ]]; then\n'
+        '  [[ "$1" == -k && "$2" == 5 && "$3" == 20 ]] || exit 99\n'
+        '  shift 3\n'
+        '  exec "$REAL_TIMEOUT" -k 1 3 "$@"\n'
+        'fi\n'
+        'exec "$REAL_TIMEOUT" "$@"\n'
+    )
+    timeout.chmod(0o755)
+    result = f.step("start")
+    assert result.returncode == 0, result.stderr
+    assert "retrying read only" in result.stderr
+    assert f.count(["pull"]) == 1 and f.count(["run"]) == 1
+    assert f.step("finalize").returncode == 0
+    assert f.read()["containers"] == []
 
 
 @pytest.mark.parametrize("rm_rc", [0, 124])

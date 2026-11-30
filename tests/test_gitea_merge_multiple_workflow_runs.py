@@ -346,3 +346,116 @@ async def test_full_merge_gate_refuses_second_check_context_drift_before_post(
     assert result["ok"] is False
     assert result["error"]["code"] == "CI_EVIDENCE_INCOMPLETE"
     assert client.merge_calls == []
+
+
+SITE_CONTEXTS = (
+    "Site Audit CI / build-images (pull_request)",
+    "Site Audit CI / postgres-integration (pull_request)",
+    "Site Audit CI / verify (pull_request)",
+)
+
+
+class SingleRequiredWorkflowClient(MultiWorkflowClient):
+    """Site #327: optional workflow exists on PR head, not on default branch."""
+
+    def __init__(self):
+        super().__init__()
+        self.workflows = [{"id": "ci.yml", "name": "Site Audit CI", "state": "active"}]
+        self.workflow_ids = {"ci.yml": [101]}
+        self.job_names = {
+            101: ["verify", "postgres-integration", "build-images"],
+            102: ["isolated-consumer"],
+        }
+
+    async def get_branch(self, owner, repo, branch):
+        payload = await super().get_branch(owner, repo, branch)
+        payload["status_check_contexts"] = list(SITE_CONTEXTS)
+        return payload
+
+
+async def site_evidence(client):
+    return await remote._gitea_ci_evidence(
+        client, "owner", "repo", HEAD, required_contexts=SITE_CONTEXTS
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_ignores_newer_optional_success():
+    client = SingleRequiredWorkflowClient()
+    assert await site_evidence(client) == "CI_GREEN"
+    assert client.requested_workflows == ["ci.yml", "ci.yml"]
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_never_borrows_other_workflow_jobs():
+    client = SingleRequiredWorkflowClient()
+    client.job_names[101] = ["verify"]
+    client.job_names[102] = ["verify", "postgres-integration", "build-images"]
+    assert await site_evidence(client) == "CI_EVIDENCE_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_does_not_borrow_optional_green():
+    client = SingleRequiredWorkflowClient()
+    client.runs[101]["conclusion"] = "failure"
+    client.job_names[102] = client.job_names[101].copy()
+    assert await site_evidence(client) == "CI_NOT_GREEN"
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_refuses_missing_scoped_run():
+    client = SingleRequiredWorkflowClient()
+    client.workflow_ids["ci.yml"] = []
+    client.job_names[102] = client.job_names[101].copy()
+    assert await site_evidence(client) == "CI_EVIDENCE_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_refuses_ambiguous_catalog():
+    client = SingleRequiredWorkflowClient()
+    client.workflows.append({"id": "other.yml", "name": "Site Audit CI", "state": "active"})
+    client.job_names[102] = client.job_names[101].copy()
+    assert await site_evidence(client) == "CI_EVIDENCE_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_rejects_rerun_during_job_attestation():
+    client = SingleRequiredWorkflowClient()
+    client.mutate_rerun_after_jobs = True
+    assert await site_evidence(client) == "CI_EVIDENCE_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_full_merge_rechecks_scoped_jobs(monkeypatch):
+    client = SingleRequiredWorkflowClient()
+    monkeypatch.setenv("GITEA_TOKEN", "token")
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: lambda token: client)
+
+    result = await remote.gitea_merge_pull_request(
+        "owner", "repo", 25, HEAD, expected_base_sha="b" * 40
+    )
+    assert result["ok"] is True
+    assert len(client.merge_calls) == 1
+    assert client.requested_workflows == ["ci.yml"] * 4
+
+
+@pytest.mark.asyncio
+async def test_single_required_workflow_full_merge_refuses_second_gate_drift(monkeypatch):
+    client = SingleRequiredWorkflowClient()
+    original = client.get_branch
+
+    async def drift(owner, repo, branch):
+        payload = await original(owner, repo, branch)
+        if client.branch_reads == 2:
+            client.job_names[101] = ["verify"]
+        return payload
+
+    client.get_branch = drift
+    monkeypatch.setenv("GITEA_TOKEN", "token")
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: lambda token: client)
+    result = await remote.gitea_merge_pull_request(
+        "owner", "repo", 25, HEAD, expected_base_sha="b" * 40
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] == "CI_EVIDENCE_INCOMPLETE"
+    assert client.merge_calls == []
