@@ -28,6 +28,7 @@ from verifier_child_policy import (
     owned_uv_guard_lines,
 )
 from verifier_lock_policy import LOCK_BUSY_EXIT_CODE, lock_acquire_script
+from verifier_sync_policy import sync_transaction_command
 
 from examples.mcp_server.verifier_storage import (
     verifier_project_root as _verifier_project_root,
@@ -465,7 +466,7 @@ def _uv_readonly_editable_build_failed(raw: dict[str, Any]) -> bool:
     stdout = str(raw.get("stdout") or raw.get("output") or "").lower()
     stderr = str(raw.get("stderr") or "").lower()
     return (
-        "verifier_check_phase: execute" in stderr
+        ("verifier_check_phase: execute" in stderr or "verifier_check_phase: sync" in stderr)
         and "failed to build `" in stdout
         and "setuptools.build_meta.build_editable" in stdout
         and "cannot update time stamp of directory" in stdout
@@ -539,10 +540,11 @@ def _build_primary_script(
             f"python3 -c {shlex.quote(walk)} -- {target_args}"
         )
     else:
-        # uv run has no --no-install-project flag. On a read-only checkout,
-        # first synchronize ONLY dependencies into the external verifier venv,
-        # then execute from source without triggering a second editable build.
-        # Both commands share the owned-process deadline and external caches.
+        # Explicitly separate environment writes from the check. Persist an
+        # incomplete-sync marker before uv can mutate the external venv, then
+        # clear it only after a successful sync. A later invocation can recover
+        # an interrupted sync under the same lock; a failed check is not replayed.
+        # The read-only case still excludes the editable project install.
         lines.extend(
             [
                 'UV_RUN_SYNC_FLAG=""',
@@ -555,16 +557,20 @@ def _build_primary_script(
                 '    break',
                 '  fi',
                 'done',
+                'echo "VERIFIER_CHECK_PHASE: sync" >&2',
+                sync_transaction_command("begin"),
                 'if [ -n "$UV_RUN_SYNC_FLAG" ]; then',
-                '  echo "VERIFIER_CHECK_PHASE: sync" >&2',
                 '  verifier_uv uv sync --frozen --all-extras --no-install-project --directory "$PROJECT_DIR" 2>&1',
+                'else',
+                '  verifier_uv uv sync --frozen --all-extras --directory "$PROJECT_DIR" 2>&1',
                 'fi',
+                sync_transaction_command("finish"),
             ]
         )
         cmd_s = " ".join(shlex.quote(a) for a in _UV_TOOL_MAP[tool])
         cache_s = " ".join(shlex.quote(a) for a in _tool_cache_args(tool, project_dir))
         run = (
-            f"uv run --frozen --all-extras $UV_RUN_SYNC_FLAG --directory {shlex.quote(proj)} -- "
+            f"uv run --frozen --all-extras --no-sync --directory {shlex.quote(proj)} -- "
             f"{cmd_s} {cache_s} -- {target_args}"
         )
     lines.append('echo "VERIFIER_CHECK_PHASE: execute" >&2')
