@@ -513,7 +513,7 @@ class PatchError(WorkspacePolicyError):
     """Raised when a patch cannot be applied."""
 
 
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@(.*)$")
 
 
 def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
@@ -521,6 +521,7 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
 
     Each hunk dict has:
         - old_start: int
+        - old_count: int
         - old_lines: list[str]  (context + removed, without +/- prefix)
         - new_lines: list[str]  (context + added, without +/- prefix)
         - removed: list[str]    (lines with - prefix)
@@ -538,6 +539,7 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
                 hunks.append(current)
             current = {
                 "old_start": int(m.group(1)),
+                "old_count": int(m.group(2)) if m.group(2) is not None else 1,
                 "old_lines": [],
                 "new_lines": [],
                 "removed": [],
@@ -578,9 +580,17 @@ def _apply_hunks(old_lines: list[str], hunks: list[dict[str, Any]]) -> list[str]
     offset = 0
 
     for i, hunk in enumerate(hunks):
-        old_start = hunk["old_start"] - 1 + offset  # 0-based
         old_lines_hunk = hunk["old_lines"]
         new_lines_hunk = hunk["new_lines"]
+        empty_old_range = hunk["old_count"] == 0
+        if empty_old_range != (not old_lines_hunk):
+            raise PatchError(f"Hunk {i + 1}: inconsistent empty old range")
+
+        # A zero-length unified diff range denotes the gap AFTER old_start
+        # lines, including gap 0 before the first line. Nonempty ranges
+        # instead identify the first old line using one-based numbering.
+        original_start = hunk["old_start"] if empty_old_range else hunk["old_start"] - 1
+        old_start = original_start + offset
 
         # A zero-context, pure-insertion hunk has old_lines_hunk == [], so
         # the per-line loop below never runs and never validates old_start
