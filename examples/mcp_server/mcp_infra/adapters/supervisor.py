@@ -848,6 +848,109 @@ async def _require_merged_candidate_pr_delivery(
         ) from exc
 
 
+async def _require_candidate_pr_supersession(
+    *,
+    token: str,
+    owner: str,
+    repo: str,
+    expected_branch: str,
+    expected_head_sha: str,
+    supersession: tuple[int, int, str],
+) -> dict[str, Any]:
+    """Verify the revisions named by an operator's explicit replacement decision."""
+    from examples.mcp_server.mcp_infra.adapters.remote import (
+        _same_gitea_repo_from_pr_head,
+        _server_gitea_client,
+        _valid_commit_sha,
+    )
+
+    obsolete_number, replacement_number, replacement_sha = supersession
+
+    def pr_head(pr: Any, number: int) -> dict[str, Any]:
+        head = pr.get("head") if isinstance(pr, dict) else None
+        if (
+            not isinstance(head, dict)
+            or type(pr.get("number")) is not int
+            or pr["number"] != number
+            or pr.get("state") != "closed"
+            or _same_gitea_repo_from_pr_head(head, owner=owner, repo=repo) is not True
+            or _valid_commit_sha(head.get("sha")) is None
+        ):
+            raise CandidateCloneError(
+                "CHECK_FAILED", "supersession requires exact closed same-repository pull requests"
+            )
+        return head
+
+    async def require_ancestor(client: Any, ancestor: str, descendant: str) -> None:
+        if ancestor == descendant:
+            return
+        forward = await client.compare_commits(owner, repo, base=ancestor, head=descendant)
+        reverse = await client.compare_commits(owner, repo, base=descendant, head=ancestor)
+        ahead = forward.get("total_commits") if isinstance(forward, dict) else None
+        behind = reverse.get("total_commits") if isinstance(reverse, dict) else None
+        if type(ahead) is not int or ahead < 1 or type(behind) is not int or behind != 0:
+            raise CandidateCloneError("CHECK_FAILED", "supersession ancestry is not proven")
+
+    try:
+        async with _server_gitea_client()(token) as client:
+            obsolete = await client.get_pull_request(owner, repo, obsolete_number)
+            obsolete_head = pr_head(obsolete, obsolete_number)
+            ref = obsolete_head.get("ref")
+            if (
+                type(obsolete.get("merged")) is not bool
+                or not isinstance(ref, str)
+                or not _candidate_pr_delivery_ref_matches(
+                    ref, obsolete_number, expected_branch=expected_branch
+                )
+                or (
+                    ref != expected_branch
+                    and obsolete_head.get("label") not in
+                    (expected_branch, f"{owner}:{expected_branch}")
+                )
+            ):
+                raise CandidateCloneError(
+                    "CHECK_FAILED", "superseded pull request does not match the candidate branch"
+                )
+            obsolete_sha = obsolete_head["sha"].lower()
+            await require_ancestor(client, obsolete_sha, expected_head_sha)
+
+            replacement = await client.get_pull_request(owner, repo, replacement_number)
+            replacement_head = pr_head(replacement, replacement_number)
+            metadata = await client.get_repo(owner, repo)
+            default = metadata.get("default_branch") if isinstance(metadata, dict) else None
+            base = replacement.get("base")
+            if (
+                not isinstance(default, str)
+                or not default
+                or not isinstance(base, dict)
+                or base.get("ref") != default
+                or replacement.get("merged") is not True
+                or _valid_commit_sha(replacement.get("merge_commit_sha")) != replacement_sha
+            ):
+                raise CandidateCloneError(
+                    "CHECK_FAILED", "replacement merge is not proven on the default branch"
+                )
+            branch = await client.get_branch(owner, repo, default)
+            commit = branch.get("commit") if isinstance(branch, dict) else None
+            current = _valid_commit_sha(commit.get("id")) if isinstance(commit, dict) else None
+            if current is None:
+                raise CandidateCloneError("CHECK_FAILED", "current default branch head is unavailable")
+            await require_ancestor(client, replacement_sha, current)
+    except CandidateCloneError:
+        raise
+    except Exception as exc:
+        raise CandidateCloneError(
+            "CHECK_FAILED", "pull request supersession could not be verified", retryable=True
+        ) from exc
+    return {
+        "pull_number": replacement_number,
+        "merge_commit_sha": replacement_sha,
+        "superseded_head_sha": obsolete_sha,
+        "superseding_head_sha": replacement_head["sha"].lower(),
+        "delivery_default_branch": default,
+    }
+
+
 async def candidate_adopt(
     project_id: str,
     expected_head_sha: str,
@@ -1038,12 +1141,18 @@ async def candidate_archive_terminal_legacy_handoff(
     expected_plan_sha256: str,
     reason: str,
     acknowledge: bool = False,
+    superseded_pull_number: int | None = None,
+    superseding_pull_number: int | None = None,
+    expected_superseding_merge_sha: str | None = None,
 ) -> dict[str, Any]:
     """Archive a proven terminal legacy handoff; does NOT delete a candidate.
 
     An exact historical plan fingerprint is required. Terminal proof combines
     a merged same-repository PR, no matching open PR, and zero fleet leases,
-    with mandatory audit. Normal candidate_cleanup still owns deletion.
+    with mandatory audit. For an explicitly reviewed replacement, supply
+    both PR numbers and the exact replacement merge SHA. The reason is the
+    operator's delivery attestation; the gateway verifies the PR identities
+    and ancestry. Normal candidate_cleanup still owns deletion.
     """
 
     async def _run() -> dict[str, Any]:
@@ -1065,6 +1174,28 @@ async def candidate_archive_terminal_legacy_handoff(
         except ValueError:
             return tool_error(
                 tool=tool, code="INVALID_INPUT", message="Registry journal is misconfigured."
+            )
+
+        supplied = (superseded_pull_number, superseding_pull_number, expected_superseding_merge_sha)
+        supersession = None
+        if any(value is not None for value in supplied):
+            if (
+                type(superseded_pull_number) is not int
+                or superseded_pull_number < 1
+                or type(superseding_pull_number) is not int
+                or superseding_pull_number < 1
+                or superseded_pull_number == superseding_pull_number
+                or not isinstance(expected_superseding_merge_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", expected_superseding_merge_sha)
+                or not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha)
+            ):
+                return tool_error(
+                    tool=tool,
+                    code="INVALID_INPUT",
+                    message="Supersession requires two distinct PR numbers and exact lowercase SHAs.",
+                )
+            supersession = (
+                superseded_pull_number, superseding_pull_number, expected_superseding_merge_sha
             )
 
         correlation_id = uuid.uuid4().hex
@@ -1090,13 +1221,33 @@ async def candidate_archive_terminal_legacy_handoff(
                     "trusted source Git identity is unavailable",
                     retryable=True,
                 ) from exc
-            delivery = await _require_merged_candidate_pr_delivery(
-                token=token,
-                owner=owner,
-                repo=repo,
-                expected_branch=expected_branch,
-                expected_head_sha=expected_head_sha,
-            )
+            identity = {
+                "token": token,
+                "owner": owner,
+                "repo": repo,
+                "expected_branch": expected_branch,
+                "expected_head_sha": expected_head_sha,
+            }
+            if supersession is None:
+                delivery = await _require_merged_candidate_pr_delivery(**identity)
+            else:
+                delivery = await _require_candidate_pr_supersession(
+                    **identity, supersession=supersession
+                )
+                supersession_evidence = {
+                    "delivery_attestation": "explicit_operator_supersession",
+                    "superseded_pull_number": supersession[0],
+                    "superseded_head_sha": delivery["superseded_head_sha"],
+                    "superseding_head_sha": delivery["superseding_head_sha"],
+                    "delivery_default_branch": delivery["delivery_default_branch"],
+                }
+                if audit_written and any(
+                    evidence.get(key) != value for key, value in supersession_evidence.items()
+                ):
+                    raise CandidateCloneError(
+                        "CHECK_FAILED", "supersession proof changed during archival"
+                    )
+                evidence.update(supersession_evidence)
             if (
                 type(delivery.get("pull_number")) is not int
                 or not isinstance(delivery.get("merge_commit_sha"), str)
@@ -1195,6 +1346,7 @@ async def candidate_archive_terminal_legacy_handoff(
                     config_dir=config_dir,
                     journal_root=journal_root,
                     terminal_guard=_terminal_guard,
+                    supersession=supersession,
                 )
         except CandidateCloneError as exc:
             return tool_error(

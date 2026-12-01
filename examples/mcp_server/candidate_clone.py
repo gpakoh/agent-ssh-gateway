@@ -994,7 +994,9 @@ def _cleanup_journal_dir(path: Path, *, create: bool) -> Iterator[int | None]:
             os.close(root_fd)
 
 
-def _read_cleanup_tombstone(path: Path) -> dict[str, Any] | None:
+def _read_cleanup_tombstone(
+    path: Path, *, max_bytes: int = _CLEANUP_TOMBSTONE_MAX_BYTES
+) -> dict[str, Any] | None:
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         raise _fail("POLICY_DENIED", "secure candidate cleanup tombstone reads are unavailable")
@@ -1014,10 +1016,10 @@ def _read_cleanup_tombstone(path: Path) -> dict[str, Any] | None:
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_nlink != 1
-                or metadata.st_size > _CLEANUP_TOMBSTONE_MAX_BYTES
+                or metadata.st_size > max_bytes
             ):
                 raise _fail("WORKSPACE_CONTENDED", "candidate cleanup tombstone is invalid")
-            remaining = _CLEANUP_TOMBSTONE_MAX_BYTES + 1
+            remaining = max_bytes + 1
             chunks: list[bytes] = []
             while remaining > 0:
                 chunk = os.read(fd, min(64 * 1024, remaining))
@@ -1026,7 +1028,7 @@ def _read_cleanup_tombstone(path: Path) -> dict[str, Any] | None:
                 chunks.append(chunk)
                 remaining -= len(chunk)
             raw = b"".join(chunks)
-            if len(raw) > _CLEANUP_TOMBSTONE_MAX_BYTES:
+            if len(raw) > max_bytes:
                 raise _fail("WORKSPACE_CONTENDED", "candidate cleanup tombstone is invalid")
         finally:
             os.close(fd)
@@ -1040,9 +1042,11 @@ def _read_cleanup_tombstone(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def _write_cleanup_tombstone(path: Path, data: dict[str, Any]) -> None:
+def _write_cleanup_tombstone(
+    path: Path, data: dict[str, Any], *, max_bytes: int = _CLEANUP_TOMBSTONE_MAX_BYTES
+) -> None:
     encoded = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if len(encoded) > _CLEANUP_TOMBSTONE_MAX_BYTES:
+    if len(encoded) > max_bytes:
         raise _fail("TOOL_EXECUTION_FAILED", "candidate cleanup tombstone is too large")
 
     nofollow = getattr(os, "O_NOFOLLOW", None)
