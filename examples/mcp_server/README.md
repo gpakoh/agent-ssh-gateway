@@ -17,7 +17,7 @@ Errors use `isError: true` with an `Error:` prefix in the text.
 `MCP_GATEWAY_TOOL_MODE` controls which tools are exposed to the MCP client.
 
 - `minimal` — health, session health, restricted execute, job status/result. Suitable for limited-scope automation.
-- `standard` — default read/audit workflow. Includes file reading, repo status, session listing, job waiting, and all workspace tools (write, edit, patch, preview ×3, verify).
+- `standard` — default read/audit workflow. Includes file reading, repo status, session listing, job waiting, and all workspace tools (write, edit, patch, tree bootstrap, preview ×3, verify).
 - `full` — reserved for diagnostics, handoff, and workspace tools. Adds `gateway_self_test` plus all standard workspace tools.
 - `mcp_client` — ChatGPT-oriented surface. It includes project, repository, Docker, agent, and workspace capabilities, but the effective surface is reduced to a non-mutating first-attach set when `MCP_CLIENT_SAFE_MODE=true`.
 - `mcp_client_write` — explicit full-control ChatGPT mode. It starts from the broad `mcp_client` surface and additionally exposes guarded Git/Gitea and supervisor write/admin tools. Runtime scopes, policy, confirmation, and audit checks still apply.
@@ -139,6 +139,7 @@ Tools:
 - `gateway_read_handoff` — read `.ai-bridge/current-plan.md`, `agent-status.md`, and `implementation-diff.patch`
 - `gateway_show_handoff_status` — compact handoff file availability check
 - `gateway_write_handoff_plan` — write `.ai-bridge/current-plan.md` (requires `WRITE_MODE=handoff`)
+- `workspace_apply_tree` — preview or atomically publish a bounded new top-level tree in a registered candidate; apply requires the exact preview manifest SHA-256
 
 ## Tool usage examples
 
