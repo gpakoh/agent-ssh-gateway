@@ -48,6 +48,10 @@ Tool mode controls visibility only. Write permissions are orthogonal — see [Ha
 - `gateway_show_handoff_status` — show compact handoff file availability
 - `gateway_write_handoff_plan` — write `.ai-bridge/current-plan.md` (requires `MCP_GATEWAY_WRITE_MODE=handoff`)
 
+## Workspace tree bootstrap
+
+`workspace_apply_tree` creates a bounded new top-level subtree inside a registered managed candidate. Call it with `dry_run=true` to receive the file manifest and `manifest_sha256`; apply with `dry_run=false` and that exact value in `expected_manifest_sha256`. Existing destinations are refused, the publish uses the workspace atomic create-only path, and the result includes hashes and sizes rather than file contents. The tool requires `mcp:project` and is unavailable in `mcp_client` safe mode.
+
 ## ChatGPT-safe mode
 
 For ChatGPT remote MCP first attach, use:
@@ -139,7 +143,6 @@ Tools:
 - `gateway_read_handoff` — read `.ai-bridge/current-plan.md`, `agent-status.md`, and `implementation-diff.patch`
 - `gateway_show_handoff_status` — compact handoff file availability check
 - `gateway_write_handoff_plan` — write `.ai-bridge/current-plan.md` (requires `WRITE_MODE=handoff`)
-- `workspace_apply_tree` — preview or atomically publish a bounded new top-level tree in a registered candidate; apply requires the exact preview manifest SHA-256
 
 ## Tool usage examples
 
