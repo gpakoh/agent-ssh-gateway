@@ -648,6 +648,50 @@ class TestApplyPatch:
                 registry=edit_workspace["registry"],
             )
 
+    @pytest.mark.parametrize("new_content", [
+        "inserted\none\ntwo\nthree\n",
+        "one\ninserted\ntwo\nthree\n",
+        "one\ntwo\nthree\ninserted\n",
+        "first\none\ntwo\nlast\nthree\n",
+        "ONE\ntwo\nthree\ninserted\n",
+    ])
+    def test_zero_context_insertions_match_generated_diff(self, edit_workspace, new_content):
+        from difflib import unified_diff
+
+        from app.workspace.preview import project_file_preview_patch
+
+        original = "one\ntwo\nthree\n"
+        target = edit_workspace["project"] / "src" / "main.py"
+        target.write_bytes(original.encode())
+        patch = "".join(unified_diff(
+            original.splitlines(keepends=True),
+            new_content.splitlines(keepends=True),
+            fromfile="a/src/main.py", tofile="b/src/main.py", n=0,
+        ))
+        registry = edit_workspace["registry"]
+        preview = project_file_preview_patch("edit-project", "src/main.py", patch, registry=registry)
+        assert target.read_bytes() == original.encode()
+        applied = project_apply_patch("edit-project", "src/main.py", patch, registry=registry)
+        assert target.read_bytes() == new_content.encode()
+        assert preview["after_hash"] == applied["post_write"]["current_hash"]
+
+    @pytest.mark.parametrize("header,body", [
+        ("@@ -4,0 +5,1 @@", "+inserted\n"),
+        ("@@ -1,1 +2,1 @@", "+inserted\n"),
+        ("@@ -1,0 +2,1 @@", "-one\n+inserted\n"),
+    ])
+    def test_invalid_zero_context_insertion_does_not_mutate(self, edit_workspace, header, body):
+        from app.workspace.preview import project_file_preview_patch
+
+        target = edit_workspace["project"] / "src" / "main.py"
+        original = b"one\ntwo\nthree\n"
+        target.write_bytes(original)
+        patch = "--- a/src/main.py\n+++ b/src/main.py\n" + header + "\n" + body
+        for operation in (project_file_preview_patch, project_apply_patch):
+            with pytest.raises(PatchError):
+                operation("edit-project", "src/main.py", patch, registry=edit_workspace["registry"])
+            assert target.read_bytes() == original
+
     def test_insertion_hunk_out_of_range_rejected(self, edit_workspace):
         """Regression: _apply_hunks() only bounds-checked old_start against
         result's length INSIDE the per-context-line loop -- a zero-context,
