@@ -404,9 +404,17 @@ def gateway_workspace_apply_tree(
             message="expected_manifest_sha256 is required when dry_run is false",
             details={"field": "expected_manifest_sha256"}, retryable=False, source="gateway",
         )
-    try:
-        from app.workspace.tree import project_apply_tree
+    from app.workspace.tree import TreeInputError, prepare_tree_input, project_apply_tree
 
+    try:
+        prepare_tree_input(destination, files)
+    except TreeInputError as exc:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message=str(exc),
+            details={"field": exc.field}, retryable=False, source="gateway",
+        )
+
+    try:
         registry = _server_workspace_registry()
         candidate_required = _workspace_candidate_required(tool, project_id, registry)
         if candidate_required is not None:

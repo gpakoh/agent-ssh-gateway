@@ -151,6 +151,58 @@ def _materialize(
             shutil.rmtree(stage_name, dir_fd=root_fd)
 
 
+class TreeInputError(WriteError):
+    """Pure input failure, with a stable field for API diagnostics."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+def prepare_tree_input(
+    destination: str, files: dict[str, str],
+) -> tuple[list[tuple[tuple[str, ...], bytes]], list[dict[str, Any]], int]:
+    """Validate bounded tree input without registry, locks or filesystem I/O."""
+    try:
+        if len(_parts(destination)) != 1:
+            raise WriteError("Tree destination must be one new top-level directory")
+    except WriteError as exc:
+        raise TreeInputError("destination", str(exc)) from exc
+    if not isinstance(files, dict) or not 1 <= len(files) <= _MAX_FILES:
+        raise TreeInputError("files", "Tree file count exceeds bounds or is empty")
+
+    entries: list[tuple[tuple[str, ...], bytes]] = []
+    manifest: list[dict[str, Any]] = []
+    paths: set[tuple[str, ...]] = set()
+    total = 0
+    try:
+        for path, content in files.items():
+            parts = _parts(path)
+            if not isinstance(content, str) or len(content) > _MAX_FILE_BYTES:
+                raise WriteError("Tree file exceeds byte limit or is not text")
+            try:
+                data = content.encode("utf-8")
+            except UnicodeError as exc:
+                raise WriteError("Tree content is not valid UTF-8") from exc
+            total += len(data)
+            if len(data) > _MAX_FILE_BYTES or total > _MAX_TOTAL_BYTES or b"\x00" in data:
+                raise WriteError("Tree byte limit exceeded or binary content")
+            paths.add(parts)
+            entries.append((parts, data))
+            manifest.append({
+                "path": "/".join((destination, *parts)),
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+        if any(parts[:i] in paths for parts in paths for i in range(1, len(parts))):
+            raise WriteError("Tree file and directory paths conflict")
+    except WriteError as exc:
+        raise TreeInputError("files", str(exc)) from exc
+    manifest.sort(key=lambda entry: entry["path"])
+    entries.sort(key=lambda entry: entry[0])
+    return entries, manifest, total
+
+
 def project_apply_tree(
     project_id: str,
     destination: str,
@@ -172,10 +224,7 @@ def project_apply_tree(
     root = policy._resolve_project_root(project_id)
     if managed_candidate_root(root) != root:
         raise WriteError("Tree bootstrap requires a managed candidate root")
-    if len(_parts(destination)) != 1:
-        raise WriteError("Tree destination must be one new top-level directory")
-    if not isinstance(files, dict) or not 1 <= len(files) <= _MAX_FILES:
-        raise WriteError("Tree file count exceeds bounds or is empty")
+    entries, manifest, total = prepare_tree_input(destination, files)
 
     with candidate_directory_admission(root, exclusive=True):
         policy.validate_write(project_id, destination)
@@ -186,36 +235,11 @@ def project_apply_tree(
             root_fd = os.open(root, _DIR_FLAGS)
             try:
                 _absent(root_fd, destination)
-                entries: list[tuple[tuple[str, ...], bytes]] = []
-                manifest: list[dict[str, Any]] = []
-                paths: set[tuple[str, ...]] = set()
-                total = 0
-                for path, content in files.items():
-                    parts = _parts(path)
-                    if not isinstance(content, str) or len(content) > _MAX_FILE_BYTES:
-                        raise WriteError("Tree file exceeds byte limit or is not text")
-                    try:
-                        data = content.encode("utf-8")
-                    except UnicodeError as exc:
-                        raise WriteError("Tree content is not valid UTF-8") from exc
-                    total += len(data)
-                    if len(data) > _MAX_FILE_BYTES or total > _MAX_TOTAL_BYTES or b"\x00" in data:
-                        raise WriteError("Tree byte limit exceeded or binary content")
+                for parts, _data in entries:
                     for depth in range(1, len(parts) + 1):
                         relative = "/".join((destination, *parts[:depth]))
                         full = policy.validate_write(project_id, relative)
                         _symlink_safe_preflight(full, root)
-                    paths.add(parts)
-                    entries.append((parts, data))
-                    manifest.append({
-                        "path": "/".join((destination, *parts)),
-                        "size": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                    })
-                if any(parts[:i] in paths for parts in paths for i in range(1, len(parts))):
-                    raise WriteError("Tree file and directory paths conflict")
-                manifest.sort(key=lambda entry: entry["path"])
-                entries.sort(key=lambda entry: entry[0])
                 identity = _identity(os.fstat(root_fd))
                 if identity != _identity(root.lstat()):
                     raise WriteError("Candidate root changed")
