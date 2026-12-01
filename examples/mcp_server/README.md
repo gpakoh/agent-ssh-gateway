@@ -17,7 +17,7 @@ Errors use `isError: true` with an `Error:` prefix in the text.
 `MCP_GATEWAY_TOOL_MODE` controls which tools are exposed to the MCP client.
 
 - `minimal` — health, session health, restricted execute, job status/result. Suitable for limited-scope automation.
-- `standard` — default read/audit workflow. Includes file reading, repo status, session listing, job waiting, and all workspace tools (write, edit, patch, preview ×3, verify).
+- `standard` — default read/audit workflow. Includes file reading, repo status, session listing, job waiting, and all workspace tools (write, edit, patch, tree bootstrap, preview ×3, verify).
 - `full` — reserved for diagnostics, handoff, and workspace tools. Adds `gateway_self_test` plus all standard workspace tools.
 - `mcp_client` — ChatGPT-oriented surface. It includes project, repository, Docker, agent, and workspace capabilities, but the effective surface is reduced to a non-mutating first-attach set when `MCP_CLIENT_SAFE_MODE=true`.
 - `mcp_client_write` — explicit full-control ChatGPT mode. It starts from the broad `mcp_client` surface and additionally exposes guarded Git/Gitea and supervisor write/admin tools. Runtime scopes, policy, confirmation, and audit checks still apply.
@@ -47,6 +47,10 @@ Tool mode controls visibility only. Write permissions are orthogonal — see [Ha
 - `gateway_read_handoff` — read .ai-bridge handoff files
 - `gateway_show_handoff_status` — show compact handoff file availability
 - `gateway_write_handoff_plan` — write `.ai-bridge/current-plan.md` (requires `MCP_GATEWAY_WRITE_MODE=handoff`)
+
+## Workspace tree bootstrap
+
+`workspace_apply_tree` creates a bounded new top-level subtree inside a registered managed candidate. Call it with `dry_run=true` to receive the file manifest and `manifest_sha256`; apply with `dry_run=false` and that exact value in `expected_manifest_sha256`. Existing destinations are refused, the publish uses the workspace atomic create-only path, and the result includes hashes and sizes rather than file contents. The tool requires `mcp:project` and is unavailable in `mcp_client` safe mode.
 
 ## ChatGPT-safe mode
 

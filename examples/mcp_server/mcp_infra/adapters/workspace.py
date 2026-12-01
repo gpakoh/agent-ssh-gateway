@@ -339,6 +339,91 @@ def gateway_workspace_apply_patch(
         return _workspace_mutation_error("workspace_apply_patch", exc)
 
 
+def gateway_workspace_apply_tree(
+    project_id: str,
+    destination: str,
+    files: dict[str, str],
+    dry_run: bool = True,
+    expected_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Preview or publish a new candidate-only top-level file tree.
+
+    Apply requires the manifest SHA-256 returned by a successful dry run.
+    File contents are never included in the result.
+    """
+    from app.config import settings as _settings
+
+    tool = "workspace_apply_tree"
+    if _settings.workspace_readonly:
+        return tool_error(tool=tool, code="WORKSPACE_READONLY", message="Workspace is in read-only mode")
+    if type(dry_run) is not bool:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message="dry_run must be a boolean",
+            details={"field": "dry_run"}, retryable=False, source="gateway",
+        )
+    if not isinstance(destination, str) or _workspace_relative_path_error(tool, destination):
+        return tool_error(
+            tool=tool, code="INVALID_INPUT",
+            message="destination must be one safe top-level directory name",
+            details={"field": "destination"}, retryable=False, source="gateway",
+        )
+    if (
+        len(Path(destination).parts) != 1
+        or Path(destination).as_posix() != destination
+        or "\\" in destination
+        or destination in {".", ".."}
+    ):
+        return tool_error(
+            tool=tool, code="INVALID_INPUT",
+            message="destination must be one safe top-level directory name",
+            details={"field": "destination"}, retryable=False, source="gateway",
+        )
+    if not isinstance(files, dict) or not 1 <= len(files) <= 64:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message="files must contain 1 to 64 text files",
+            details={"field": "files"}, retryable=False, source="gateway",
+        )
+    if any(not isinstance(path, str) or not isinstance(content, str) for path, content in files.items()):
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message="files must map paths to text content",
+            details={"field": "files"}, retryable=False, source="gateway",
+        )
+    if expected_manifest_sha256 is not None and (
+        not isinstance(expected_manifest_sha256, str)
+        or len(expected_manifest_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in expected_manifest_sha256)
+    ):
+        return tool_error(
+            tool=tool, code="INVALID_INPUT",
+            message="expected_manifest_sha256 must be a lowercase SHA-256 hex digest",
+            details={"field": "expected_manifest_sha256"}, retryable=False, source="gateway",
+        )
+    if not dry_run and expected_manifest_sha256 is None:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT",
+            message="expected_manifest_sha256 is required when dry_run is false",
+            details={"field": "expected_manifest_sha256"}, retryable=False, source="gateway",
+        )
+    try:
+        from app.workspace.tree import project_apply_tree
+
+        registry = _server_workspace_registry()
+        candidate_required = _workspace_candidate_required(tool, project_id, registry)
+        if candidate_required is not None:
+            return candidate_required
+        result = project_apply_tree(
+            project_id=project_id,
+            destination=destination,
+            files=files,
+            dry_run=dry_run,
+            expected_manifest_sha256=expected_manifest_sha256,
+            registry=registry,
+        )
+        return tool_success(tool=tool, result=result)
+    except Exception as exc:
+        return _workspace_mutation_error(tool, exc)
+
+
 def _workspace_max_bytes_error(tool: str, max_bytes: int) -> dict[str, Any] | None:
     """Reject a malformed workspace bound before registry or filesystem work."""
     if type(max_bytes) is int and max_bytes > 0:
@@ -679,6 +764,7 @@ def register_all() -> None:
     register_tool("workspace_file_write")(instrumented("workspace_file_write")(gateway_workspace_file_write))
     register_tool("workspace_file_edit")(instrumented("workspace_file_edit")(gateway_workspace_file_edit))
     register_tool("workspace_apply_patch")(instrumented("workspace_apply_patch")(gateway_workspace_apply_patch))
+    register_tool("workspace_apply_tree")(instrumented("workspace_apply_tree")(gateway_workspace_apply_tree))
     register_tool("workspace_preview_write")(instrumented("workspace_preview_write")(gateway_workspace_preview_write))
     register_tool("workspace_preview_edit")(instrumented("workspace_preview_edit")(gateway_workspace_preview_edit))
     register_tool("workspace_preview_patch")(instrumented("workspace_preview_patch")(gateway_workspace_preview_patch))

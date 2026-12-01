@@ -26,6 +26,7 @@ from app.workspace.git import (  # noqa: F401
 )
 from app.workspace.registry import WorkspaceRegistry, get_registry
 from app.workspace.search import project_search_text  # noqa: F401
+from app.workspace.tree import project_apply_tree  # noqa: F401
 
 
 def workspace_list_projects(registry: WorkspaceRegistry | None = None) -> list[dict[str, Any]]:
