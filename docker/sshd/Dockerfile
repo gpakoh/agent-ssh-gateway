@@ -4,6 +4,7 @@ ARG OPENCODE_VERSION=1.18.16
 ARG UV_VERSION=0.12.5
 ARG NODEJS_APK_VERSION=22.23.5-r0
 ARG NPM_APK_VERSION=11.6.4-r0
+ARG OPENJDK17_APK_VERSION=17.0.19_p10-r0
 
 # python3: the generated agent script (agent_tools.py) runs python3 heredocs
 # on the SSH target for proxy lease (fetch) and limit reporting (report).
@@ -24,13 +25,18 @@ ARG NPM_APK_VERSION=11.6.4-r0
 # execution and trusted candidate verification (MCP_VERIFIER_IMAGE). Pin the
 # Alpine 3.22 Node 22/npm package versions and assert the major at build time;
 # JS/Astro checks must not fail because either trusted execution plane lacks npm.
+# OpenJDK 17 JDK is required by trusted Gradle checks for Android candidates.
+# This same image is used by OpenCode execution and candidate verification; pin
+# the Alpine package and assert both runtime and compiler majors during build.
 # OpenSSH rejects a locked shadow account even if it has a valid authorized key.
 # Use a non-crypt NP shadow sentinel: account stays enabled for public-key auth
 # without provisioning an actual password or usable password hash.
 RUN apk add --no-cache openssh-server openssh-client-default git curl bash python3 py3-pip ripgrep \
-        "nodejs=${NODEJS_APK_VERSION}" "npm=${NPM_APK_VERSION}" && \
+        "nodejs=${NODEJS_APK_VERSION}" "npm=${NPM_APK_VERSION}" "openjdk17-jdk=${OPENJDK17_APK_VERSION}" && \
     test "$(node -p 'process.versions.node.split(".")[0]')" = "22" && \
     node --version && npm --version && \
+    java -version 2>&1 | grep -Eq 'version "17([.]|")' && \
+    javac -version 2>&1 | grep -Eq 'javac 17([.]|$)' && \
     python3 -m pip install --no-cache-dir --break-system-packages "uv==${UV_VERSION}" && \
     adduser -D mcpuser && \
     sed -i 's/^mcpuser:[^:]*:/mcpuser:NP:/' /etc/shadow && \
@@ -78,7 +84,9 @@ RUN chown -R mcpuser:mcpuser /home/mcpuser/.ssh && \
 
 ARG BUILD_SHA=unknown
 ARG BUILD_TIME=unknown
-ENV BUILD_SHA=${BUILD_SHA} BUILD_TIME=${BUILD_TIME}
+ENV BUILD_SHA=${BUILD_SHA} BUILD_TIME=${BUILD_TIME} \
+    JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
+    PATH="/usr/lib/jvm/java-17-openjdk/bin:${PATH}"
 EXPOSE 2222
 
 ENTRYPOINT ["/usr/local/bin/sshd-entrypoint"]

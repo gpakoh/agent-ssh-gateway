@@ -14,6 +14,15 @@ WORKFLOW = ROOT / ".github/workflows/ci.yml"
 SMOKE = ROOT / "scripts/ci-sshd-auth-smoke.sh"
 
 
+def test_executor_image_has_pinned_openjdk17_for_android_gradle_checks() -> None:
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    assert "ARG OPENJDK17_APK_VERSION=17.0.19_p10-r0" in dockerfile
+    assert '"openjdk17-jdk=${OPENJDK17_APK_VERSION}"' in dockerfile
+    assert """java -version 2>&1 | grep -Eq 'version "17([.]|")'""" in dockerfile
+    assert "javac -version 2>&1 | grep -Eq 'javac 17([.]|$)'" in dockerfile
+    assert "JAVA_HOME=/usr/lib/jvm/java-17-openjdk" in dockerfile
+
+
 def test_executor_image_has_no_password_auth_or_fixed_password() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
     assert 'echo "PasswordAuthentication no"' in dockerfile
