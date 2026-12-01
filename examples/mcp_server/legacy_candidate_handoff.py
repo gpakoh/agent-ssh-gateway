@@ -20,8 +20,9 @@ from typing import Any, NoReturn
 from examples.mcp_server import candidate_clone as clone
 from examples.mcp_server.project_registry_control import project_registry_mutation_lock
 
-_MAX_TOTAL_BYTES = 42_000
-_MAX_SINGLE_BYTES = 36_000
+_MAX_TOTAL_BYTES = 256 * 1024
+# Allow Base64 overhead and bounded metadata in the separate handoff archive.
+_MAX_ARCHIVE_BYTES = 352 * 1024
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -42,12 +43,12 @@ def _snapshot(fd: int, name: str) -> tuple[bytes, os.stat_result] | None:
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             _reject("legacy handoff evidence is not an owned regular file")
-        if before.st_size > _MAX_SINGLE_BYTES:
+        if before.st_size > _MAX_TOTAL_BYTES:
             _reject("legacy handoff evidence exceeds archive bound")
         parts: list[bytes] = []
         size = 0
-        while size <= _MAX_SINGLE_BYTES:
-            chunk = os.read(handle, min(65536, _MAX_SINGLE_BYTES + 1 - size))
+        while size <= _MAX_TOTAL_BYTES:
+            chunk = os.read(handle, min(65536, _MAX_TOTAL_BYTES + 1 - size))
             if not chunk:
                 break
             size += len(chunk)
@@ -55,7 +56,7 @@ def _snapshot(fd: int, name: str) -> tuple[bytes, os.stat_result] | None:
         after = os.fstat(handle)
         if (
             size != before.st_size
-            or size > _MAX_SINGLE_BYTES
+            or size > _MAX_TOTAL_BYTES
             or (
                 before.st_dev,
                 before.st_ino,
@@ -196,6 +197,7 @@ def archive_terminal_legacy_handoff(
     config_dir: Path,
     journal_root: Path,
     terminal_guard: Callable[[], None],
+    supersession: tuple[int, int, str] | None = None,
 ) -> dict[str, Any]:
     """Durably preserve two untracked or ignored files after terminal proof.
 
@@ -238,6 +240,13 @@ def archive_terminal_legacy_handoff(
         preserved_ref=preserved_ref,
         expected_plan_sha256=expected_plan_sha256,
     )
+    if supersession is not None:
+        obsolete_pull, successor_pull, successor_merge = supersession
+        identity.update(
+            superseded_pull_number=obsolete_pull,
+            superseding_pull_number=successor_pull,
+            superseding_merge_sha=successor_merge,
+        )
     tombstone, _ = clone._cleanup_tombstone_path(journal_root, project_id)
     archive = tombstone.with_name(tombstone.stem + ".legacy-handoff.json")
 
@@ -278,9 +287,11 @@ def archive_terminal_legacy_handoff(
                 _check_layout(bridge_fd)
                 plan = _snapshot(bridge_fd, "current-plan.md")
                 status = _snapshot(bridge_fd, "agent-status.md")
-                old = clone._read_cleanup_tombstone(archive)
+                old = clone._read_cleanup_tombstone(archive, max_bytes=_MAX_ARCHIVE_BYTES)
                 if old is not None:
-                    if any(old.get(k) != v for k, v in identity.items()):
+                    if any(old.get(k) != v for k, v in identity.items()) or (
+                        supersession is None and "superseding_pull_number" in old
+                    ):
                         _reject("legacy archive identity changed")
                     if old.get("version") != 1 or old.get("phase") != "archived":
                         _reject("legacy archive receipt is malformed")
@@ -332,7 +343,7 @@ def archive_terminal_legacy_handoff(
                         "status_base64": base64.b64encode(status_data).decode("ascii"),
                         "status_sha256": hashlib.sha256(status_data).hexdigest(),
                     }
-                    clone._write_cleanup_tombstone(archive, record)
+                    clone._write_cleanup_tombstone(archive, record, max_bytes=_MAX_ARCHIVE_BYTES)
                 else:
                     if old["plan_base64"] != base64.b64encode(plan_data).decode("ascii") or (
                         status is not None
@@ -347,7 +358,8 @@ def archive_terminal_legacy_handoff(
                 clone._require_delivery_branch_absent(
                     source, expected_branch, context="before handoff unlink"
                 )
-                if clone._read_cleanup_tombstone(archive) != (record if old is None else old):
+                persisted = clone._read_cleanup_tombstone(archive, max_bytes=_MAX_ARCHIVE_BYTES)
+                if persisted != (record if old is None else old):
                     _reject("durable legacy archive changed before unlink")
                 _require_archive_git_state(candidate, expected_branch, expected_head_sha)
                 _check_layout(bridge_fd)

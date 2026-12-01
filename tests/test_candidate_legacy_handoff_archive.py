@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 
 import pytest
 
@@ -239,3 +241,41 @@ def test_untracked_plan_only_archives_and_leaves_clean_candidate(
     assert result["outcome"] == "archived"
     assert result["archived_status_sha256"] == hashlib.sha256(b"").hexdigest()
     assert _git(clone, "status", "--porcelain=v1") == ""
+
+
+def test_large_legacy_status_is_saved_in_full_and_replays(registry_fixture, monkeypatch):
+    parts = _prepared(registry_fixture, monkeypatch)
+    status = parts[0] / ".ai-bridge" / "agent-status.md"
+    body = (b"Historical handoff record.\n" * 7_000)[:156_289]
+    status.write_bytes(body)
+    result = _archive(parts)
+    archived = parts[3] / "candidate-cleanup" / result["archive_name"]
+    record = json.loads(archived.read_bytes())
+    assert base64.b64decode(record["status_base64"], validate=True) == body
+    assert result["archived_status_sha256"] == hashlib.sha256(body).hexdigest()
+    assert not status.exists()
+    assert _archive(parts)["outcome"] == "already_archived"
+    with pytest.raises(CandidateCloneError, match="tombstone is invalid"):
+        core._read_cleanup_tombstone(archived)
+
+
+def test_archive_rejects_excessive_status_without_mutation(registry_fixture, monkeypatch):
+    parts = _prepared(registry_fixture, monkeypatch)
+    status = parts[0] / ".ai-bridge" / "agent-status.md"
+    body = b"x" * (256 * 1024 + 1)
+    status.write_bytes(body)
+    with pytest.raises(CandidateCloneError, match="exceeds archive bound"):
+        _archive(parts)
+    assert status.read_bytes() == body
+    assert not list((parts[3] / "candidate-cleanup").glob("*.legacy-handoff.json"))
+
+
+def test_archive_replay_keeps_exact_replacement_decision(registry_fixture, monkeypatch):
+    parts = _prepared(registry_fixture, monkeypatch)
+    proof = (13, 20, "d" * 40)
+    first = _archive(parts, supersession=proof)
+    assert _archive(parts, supersession=proof)["archive_name"] == first["archive_name"]
+    with pytest.raises(CandidateCloneError, match="archive identity changed"):
+        _archive(parts)
+    with pytest.raises(CandidateCloneError, match="archive identity changed"):
+        _archive(parts, supersession=(13, 21, "f" * 40))
