@@ -25,6 +25,14 @@ normally from the project checkout, for example:
 ./gradlew :app-legacy:assembleDebug :app-modern:assembleDebug
 ```
 
-The CI image smoke verifies Java, `adb`, Android 36's `android.jar`, Build
-Tools `aapt2`, and that the SDK bind mount rejects writes. A missing or
-incomplete host SDK fails this gate before release.
+The disposable verifier explicitly sets `GRADLE_USER_HOME` to `$HOME/.gradle`
+inside its private temporary root, overriding inherited paths. Wrapper
+distributions, lock files and Gradle caches can be written there without
+making the container root or host SDK writable. The directory is removed
+with the verifier; no shared Gradle cache or dependency mirror is provisioned.
+
+The CI image smoke runs as `mcpuser` with a read-only root and bounded writable
+tmpfs. It verifies Java, `adb`, Android 36's `android.jar`, Build Tools
+`aapt2`, creation of a representative wrapper lock file and the actual
+read-only SDK mount flags. It does not download Gradle or execute a project
+build. A missing or incomplete host SDK fails this gate before release.

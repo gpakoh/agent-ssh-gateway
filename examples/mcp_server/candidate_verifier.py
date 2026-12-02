@@ -820,7 +820,10 @@ def build_candidate_verifier_script(
         'export HOME="$VERIFY_ROOT/home"',
         'export XDG_CACHE_HOME="$VERIFY_ROOT/cache"',
         'export XDG_DATA_HOME="$VERIFY_ROOT/data"',
-        'mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" || exit 80',
+        # Gradle uses JVM user.home rather than the shell HOME by default.
+        # Override inherited cache paths; the root filesystem is read-only.
+        'export GRADLE_USER_HOME="$HOME/.gradle"',
+        'mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$GRADLE_USER_HOME" || exit 80',
         "cat >\"$VERIFY_ROOT/frame_builder.py\" <<'MCP_FRAME_BUILDER_EOF'",
         *_FRAME_BUILDER_SOURCE.splitlines(),
         "MCP_FRAME_BUILDER_EOF",
