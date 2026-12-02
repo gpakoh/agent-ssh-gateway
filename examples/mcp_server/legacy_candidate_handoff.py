@@ -310,9 +310,24 @@ def archive_terminal_legacy_handoff(
                     if old is None:
                         _reject("legacy plan is absent without a terminal archive receipt")
                     terminal_guard()
-                    if status is not None:
-                        _require_archive_git_state(candidate, expected_branch, expected_head_sha)
-                        _check_layout(bridge_fd)
+                    # Recovery must re-establish the same preservation proof
+                    # as first-time archival before removing the last source copy.
+                    clone._require_preserved_head(
+                        source, preserved_ref, expected_head_sha, context="before handoff replay"
+                    )
+                    clone._require_delivery_branch_absent(
+                        source, expected_branch, context="before handoff replay"
+                    )
+                    if clone._read_cleanup_tombstone(archive, max_bytes=_MAX_ARCHIVE_BYTES) != old:
+                        _reject("durable legacy archive changed before replay")
+                    _require_archive_git_state(candidate, expected_branch, expected_head_sha)
+                    _check_layout(bridge_fd)
+                    if _snapshot(bridge_fd, "current-plan.md") is not None:
+                        _reject("legacy plan reappeared during archival replay")
+                    if status is None:
+                        if _snapshot(bridge_fd, "agent-status.md") is not None:
+                            _reject("legacy status reappeared during archival replay")
+                    else:
                         dangling_data, dangling_stat = status
                         if old["status_base64"] != base64.b64encode(dangling_data).decode("ascii"):
                             _reject("legacy status differs from its durable archive")
