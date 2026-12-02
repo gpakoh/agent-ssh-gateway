@@ -66,11 +66,11 @@ def main() -> int:
         if not peers or server in peers:
             raise ValueError("MCP listener and trusted clients must be distinct")
         if (
-            os.environ.get("MCP_GATEWAY_TOOL_MODE", "mcp_client").strip().lower() != "mcp_client"
+            os.environ.get("MCP_GATEWAY_TOOL_MODE", "mcp_client").strip().lower() not in {"mcp_client", "mcp_client_write"}
             or os.environ.get("MCP_CLIENT_SAFE_MODE", "true").strip().lower() not in {"1", "true", "yes"}
             or os.environ.get("MCP_ACCESS_PROFILE", "mcp_client_safe") != "mcp_client_safe"
         ):
-            raise ValueError("private MCP network trust requires mcp_client safe mode and mcp_client_safe")
+            raise ValueError("private MCP network trust requires a supported private mode, safe flag and mcp_client_safe")
         result = subprocess.run(
             ["docker", "network", "inspect", name],
             capture_output=True,

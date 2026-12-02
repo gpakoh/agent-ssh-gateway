@@ -71,6 +71,7 @@ import ipaddress
 import logging
 import os
 import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,9 @@ from scripts.mcp_sse_serve import parse_allowed_origins as _parse_allowed_origin
 from scripts.mcp_sse_serve import require_bearer_token as _require_bearer_token  # noqa: E402
 from scripts.mcp_sse_serve import resolve_host as _resolve_host  # noqa: E402
 from scripts.mcp_sse_serve import resolve_port as _resolve_port  # noqa: E402
+from scripts.mcp_streamable_http_route_probe import (  # noqa: E402
+    build_private_streamable_http_apps,
+)
 from scripts.mcp_streamable_http_route_probe import (  # noqa: E402
     build_streamable_http_app as _build_streamable_http_app,
 )
@@ -157,10 +161,14 @@ def resolve_trusted_clients(host: str) -> tuple[frozenset[str], str]:
     server = _private_ipv4(raw_server, TRUSTED_SERVER_IP_ENV_VAR)
     if server in clients or host not in ("0.0.0.0", server) or not is_non_loopback_allowed():
         raise ConfigError("Trusted MCP clients require a distinct private non-loopback listener")
-    from tool_modes import get_tool_mode  # noqa: PLC0415
+    from tool_modes import get_tool_mode, is_mcp_client_safe_mode  # noqa: PLC0415
 
-    if get_tool_mode() != "mcp_client" or os.environ.get("MCP_ACCESS_PROFILE") != "mcp_client_safe":
-        raise ConfigError("Trusted MCP clients require mcp_client and mcp_client_safe")
+    if (
+        get_tool_mode() not in {"mcp_client", "mcp_client_write"}
+        or not is_mcp_client_safe_mode()
+        or os.environ.get("MCP_ACCESS_PROFILE") != "mcp_client_safe"
+    ):
+        raise ConfigError("Trusted MCP clients require a supported private mode and mcp_client_safe")
     return clients, server
 
 
@@ -177,12 +185,14 @@ class PrivateClientAuthMiddleware(BearerAuthMiddleware):
         app: Any,
         token: str,
         *,
+        private_app: Any,
         clients: frozenset[str],
         server: str,
         port: int,
         allowed_origins: frozenset[str],
     ) -> None:
         super().__init__(app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
+        self._private_app = private_app
         self._clients = clients
         self._server = (server, port)
         self._host = f"{server}:{port}".encode("ascii")
@@ -215,7 +225,7 @@ class PrivateClientAuthMiddleware(BearerAuthMiddleware):
                 scope["client"][0],
                 scope["method"],
             )
-            await self.app(scope, receive, send)
+            await self._private_app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
 
@@ -257,10 +267,31 @@ def build_app() -> tuple[Any, str, int]:
 
     clients, private_server = resolve_trusted_clients(host)
     if clients:
-        inner_app = build_inner_app(extra_allowed_origins, frozenset({f"{private_server}:{port}"}))
+        from starlette.applications import Starlette  # noqa: PLC0415
+
+        inner_app, private_app = build_private_streamable_http_apps(
+            extra_allowed_origins, frozenset({f"{private_server}:{port}"})
+        )
+
+        @asynccontextmanager
+        async def lifespan(_app: Any):
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(inner_app.router.lifespan_context(inner_app))
+                await stack.enter_async_context(private_app.router.lifespan_context(private_app))
+                yield
+
+        lifecycle = Starlette(lifespan=lifespan)
+
+        async def primary(scope: dict, receive: Any, send: Any) -> None:
+            if scope["type"] == "lifespan":
+                await lifecycle(scope, receive, send)
+            else:
+                await inner_app(scope, receive, send)
+
         app: Any = PrivateClientAuthMiddleware(
-            inner_app,
+            primary,
             token,
+            private_app=private_app,
             clients=clients,
             server=private_server,
             port=port,

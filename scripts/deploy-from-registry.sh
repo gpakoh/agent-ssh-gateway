@@ -770,10 +770,10 @@ if [ "$SITE_MEDIA_FIRST_ATTACHMENT" = "true" ]; then
   # First opt-in must not strand the OAuth endpoint on a failing new private
   # network. Preserve the old image and the old base-only Compose topology.
   COMPOSE="$BASE_COMPOSE"
-  if [ "$SSH_TARGETS_OVERLAY_ENABLED" = "true" ]; then
+  if [ "${SSH_TARGETS_OVERLAY_ENABLED:-false}" = "true" ]; then
     COMPOSE="$COMPOSE -f docker/compose.ssh-targets.example.yml"
   fi
-  if [ -n "$PRIVATE_MCP_NETWORK" ]; then
+  if [ -n "${PRIVATE_MCP_NETWORK:-}" ]; then
     COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
   fi
   SITE_MEDIA_OVERLAY_ENABLED=false

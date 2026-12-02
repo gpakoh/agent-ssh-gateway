@@ -93,5 +93,5 @@ def test_deploy_preflight_precedes_replacement_and_rollback_retains_overlay():
     assert source.index("private_mcp_network_preflight.py") < source.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
     assert source.count('-f docker/compose.private-mcp.example.yml') == 2
     rollback = source[source.index('if [ "$SITE_MEDIA_FIRST_ATTACHMENT" = "true" ]'): ]
-    assert 'if [ -n "$PRIVATE_MCP_NETWORK" ]' in rollback
-    assert 'if [ "$SSH_TARGETS_OVERLAY_ENABLED" = "true" ]' in rollback
+    assert 'if [ -n "${PRIVATE_MCP_NETWORK:-}" ]' in rollback
+    assert 'if [ "${SSH_TARGETS_OVERLAY_ENABLED:-false}" = "true" ]' in rollback

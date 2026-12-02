@@ -449,7 +449,7 @@ class TestPrivateNetworkAuthentication:
     @pytest.mark.parametrize(
         ("key", "value"),
         [
-            ("MCP_GATEWAY_TOOL_MODE", "mcp_client_write"),
+            ("MCP_GATEWAY_TOOL_MODE", "full"),
             ("MCP_ACCESS_PROFILE", "full"),
             ("MCP_CLIENT_SAFE_MODE", "false"),
         ],
@@ -470,7 +470,7 @@ class TestPrivateNetworkAuthentication:
             return PlainTextResponse("ok")
 
         inner = Starlette(routes=[Route("/mcp", ok, methods=["GET", "POST", "DELETE"]), Route("/other", ok)])
-        monkeypatch.setattr(private_env, "build_inner_app", lambda *args: inner)
+        monkeypatch.setattr(private_env, "build_private_streamable_http_apps", lambda *args: (inner, inner))
         return private_env.build_app()[0]
 
     @pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
@@ -514,6 +514,57 @@ class TestPrivateNetworkAuthentication:
         monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: observed.update(kwargs))
         assert private_env.main() == 0
         assert observed["proxy_headers"] is False
+
+    def test_write_mode_keeps_separate_inspection_catalog_and_sessions(self, private_env, monkeypatch):
+        import json
+
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        app, _, _ = private_env.build_app()
+        with _direct_client(app) as client:
+            def rpc(headers, method, params=None, request_id=1):
+                body = {"jsonrpc": "2.0", "method": method}
+                if request_id is not None:
+                    body["id"] = request_id
+                if params is not None:
+                    body["params"] = params
+                return client.post("/mcp", headers=headers, json=body)
+
+            def decode(response):
+                assert response.status_code == 200, response.text
+                return json.loads(next(
+                    line.removeprefix("data: ") for line in response.text.splitlines()
+                    if line.startswith("data: ")
+                ))
+
+            def initialize(auth):
+                headers = {"accept": "application/json, text/event-stream", "origin": EXTENSION_ORIGIN}
+                if auth:
+                    headers["authorization"] = "Bearer test-bearer"
+                response = rpc(headers, "initialize", {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "isolation-test", "version": "1"},
+                })
+                assert "result" in decode(response)
+                headers["mcp-session-id"] = response.headers["mcp-session-id"]
+                headers["mcp-protocol-version"] = "2025-06-18"
+                assert rpc(headers, "notifications/initialized", request_id=None).status_code == 202
+                return headers
+
+            direct = initialize(False)
+            bearer = initialize(True)
+            direct_tools = decode(rpc(direct, "tools/list"))["result"]["tools"]
+            bearer_tools = decode(rpc(bearer, "tools/list"))["result"]["tools"]
+            direct_names = {tool["name"] for tool in direct_tools}
+            bearer_names = {tool["name"] for tool in bearer_tools}
+            from scripts.mcp_streamable_http_route_probe import PRIVATE_INSPECTION_TOOLS
+            assert {"health", "read_file", "git_status"} <= direct_names
+            assert direct_names <= PRIVATE_INSPECTION_TOOLS
+            assert {"git_commit", "workspace_file_write", "execute_argv", "run_pytest"} <= bearer_names
+            assert not direct_names.intersection({"git_commit", "workspace_file_write", "execute_argv", "run_pytest"})
+            denied = decode(rpc(direct, "tools/call", {"name": "git_commit", "arguments": {}}))
+            assert denied.get("error") or denied["result"]["isError"]
+            assert rpc({**direct, "mcp-session-id": bearer["mcp-session-id"]}, "tools/list").status_code == 404
+            assert rpc({**bearer, "mcp-session-id": direct["mcp-session-id"]}, "tools/list").status_code == 404
 
     def test_real_mcp_initialize_on_private_host(self, private_env):
         app, _, _ = private_env.build_app()
