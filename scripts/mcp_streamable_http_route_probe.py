@@ -98,10 +98,7 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def build_streamable_http_app(
-    extra_allowed_origins: frozenset[str] = frozenset(),
-    extra_allowed_hosts: frozenset[str] = frozenset(),
-) -> Any:
+def _load_streamable_mcp() -> Any:
     """Build a bare Streamable HTTP Starlette app — no auth, no Origin
     validation middleware of this script's own. Mirrors
     mcp_sse_serve.py's build_inner_app() import/reload pattern,
@@ -129,11 +126,60 @@ def build_streamable_http_app(
         module = importlib.reload(sys.modules[module_name])
     else:
         module = importlib.import_module(module_name)
-    _extend_sdk_transport_security(module.mcp, extra_allowed_origins)
-    if extra_allowed_hosts:
-        settings = module.mcp.settings.transport_security
-        settings.allowed_hosts = list(settings.allowed_hosts) + sorted(extra_allowed_hosts)
+    return module
+
+
+def _configure_transport(mcp_instance: Any, origins: frozenset[str], hosts: frozenset[str]) -> None:
+    _extend_sdk_transport_security(mcp_instance, origins)
+    if hosts:
+        settings = mcp_instance.settings.transport_security
+        settings.allowed_hosts = list(settings.allowed_hosts) + sorted(hosts)
+
+
+def build_streamable_http_app(
+    extra_allowed_origins: frozenset[str] = frozenset(),
+    extra_allowed_hosts: frozenset[str] = frozenset(),
+) -> Any:
+    module = _load_streamable_mcp()
+    _configure_transport(module.mcp, extra_allowed_origins, extra_allowed_hosts)
     return module.mcp.streamable_http_app()
+
+
+# Positive allowlist, not the general safe-mode tool set: tests and probes
+# can execute project code or touch other services. IP trust only grants
+# inspection, never command execution, job/session access or mutation.
+PRIVATE_INSPECTION_TOOLS = frozenset({
+    "health", "project_list", "info", "read_file", "search_text", "find_files",
+    "list_files", "tree", "list_tree", "git_status", "git_diff", "git_diff_stat",
+    "git_diff_cached", "current_branch", "commit_head", "recent_commits",
+    "gitea_get_repo", "gitea_list_branches", "gitea_list_commits", "gitea_get_file",
+    "gitea_list_issues", "gitea_get_issue", "gitea_list_pull_requests",
+    "gitea_get_pull_request", "gitea_list_action_runs", "gitea_get_action_run",
+    "github_get_repo", "github_list_branches", "github_list_commits",
+    "github_get_file", "github_list_issues", "github_get_issue",
+    "github_list_pull_requests", "github_get_pull_request",
+})
+
+
+def build_private_streamable_http_apps(
+    origins: frozenset[str], hosts: frozenset[str]
+) -> tuple[Any, Any]:
+    """Two independent SDK tool registries and session managers, one process."""
+    from mcp.server.fastmcp import FastMCP
+
+    module = _load_streamable_mcp()
+    primary = module.mcp
+    private = FastMCP("agent-ssh-gateway-private-inspection", lifespan=module._mcp_lifespan)
+    # Reuse the registered audited callables, not arbitrary name dispatch.
+    for tool in primary._tool_manager.list_tools():
+        if tool.name in PRIVATE_INSPECTION_TOOLS:
+            private.add_tool(
+                tool.fn, name=tool.name, description=tool.description,
+                annotations=tool.annotations,
+            )
+    _configure_transport(primary, origins, hosts)
+    _configure_transport(private, origins, hosts)
+    return primary.streamable_http_app(), private.streamable_http_app()
 
 
 def discover_methods(app: Any) -> list[dict[str, Any]]:

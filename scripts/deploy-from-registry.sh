@@ -140,6 +140,20 @@ check("keys/lxc104", uid=1000, exact_mode=0o600)
     ;;
 esac
 
+# Persistent private MCP attachment, selected only by operator env.
+# Refuse partial configuration before replacing any production container.
+PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"
+if [ -n "$PRIVATE_MCP_NETWORK" ] ||
+   [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS:-}" ] ||
+   [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:-}" ]; then
+  python3 "$ROOT/scripts/private_mcp_network_preflight.py" || exit 1
+  COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
+  if ! $COMPOSE config -q >/dev/null 2>&1; then
+    echo "Private MCP network: NO-GO (invalid Compose configuration)" >&2
+    exit 1
+  fi
+fi
+
 GATEWAY_REPO="${WEB_SSH_GATEWAY_REPO:?set WEB_SSH_GATEWAY_REPO in docker/.env}"
 MCP_REPO="${MCP_SERVER_REPO:?set MCP_SERVER_REPO in docker/.env}"
 # CI publishes the executor next to the gateway artifact.
@@ -756,6 +770,12 @@ if [ "$SITE_MEDIA_FIRST_ATTACHMENT" = "true" ]; then
   # First opt-in must not strand the OAuth endpoint on a failing new private
   # network. Preserve the old image and the old base-only Compose topology.
   COMPOSE="$BASE_COMPOSE"
+  if [ "${SSH_TARGETS_OVERLAY_ENABLED:-false}" = "true" ]; then
+    COMPOSE="$COMPOSE -f docker/compose.ssh-targets.example.yml"
+  fi
+  if [ -n "${PRIVATE_MCP_NETWORK:-}" ]; then
+    COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
+  fi
   SITE_MEDIA_OVERLAY_ENABLED=false
   log "Rolling back the first Media attachment to the original Gateway network."
 fi

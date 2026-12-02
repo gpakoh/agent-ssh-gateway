@@ -102,8 +102,9 @@ proxy-header processing is disabled when the feature is configured.
 This is network-based access, not device or user identity. Before enabling,
 enforce anti-spoofing and restrict access to the private MCP endpoint in the
 hypervisor/network firewall. Do not route or publish it externally. Keep the
-existing bearer credential, `mcp_client` mode and `mcp_client_safe` profile.
-Do not enable write mode. Public OAuth and SSE are unaffected.
+existing bearer credential and `mcp_client_safe` profile. The bearer client
+may retain `mcp_client_write`; trusted clients use a separate inspection-only
+catalog and session manager. Public OAuth and SSE are unaffected.
 
 The generic Compose file does not create or attach a private macvlan.
 Assign the static IP through an operator-managed deployment overlay that is
@@ -111,8 +112,40 @@ also used during every redeploy and rollback. A manual `docker network connect`
 does not persist across container replacement. Verify the default route
 remains on the original internal network. A smoke check from the trusted VM
 must complete MCP initialize and tools/list; from another VM the same
-unauthenticated request must still return 401. Clear both trust variables and
+unauthenticated request must still return 401. Clear all three network settings and
 recreate the private transport to revert to bearer-only access.
+
+## Optional private MCP macvlan
+
+The registry deploy script selects the fixed `docker/compose.private-mcp.example.yml`
+overlay when private MCP network settings are provided. In the operator-owned
+`docker/.env`, configure all three settings:
+
+```dotenv
+MCP_STREAMABLE_HTTP_MACVLAN_NETWORK=<existing-private-macvlan-name>
+MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP=<reserved-private-mcp-ipv4>
+MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS=<exact-client-ipv4>
+```
+
+The existing external network is reused; no Docker network is created. Only
+`mcp-server` joins it, retaining `internal_net`. The same server address is used
+for the static attachment and the trusted destination check. Both deploy and
+rollback retain the overlay. With all three settings absent the base stack is
+unchanged. A partial or invalid configuration is rejected before replacement.
+The trusted-IP policy requires safe mode and the `mcp_client_safe` profile.
+The existing `mcp_client` or `mcp_client_write` bearer registry is unchanged.
+Trusted requests are routed to an independent MCP session manager with an
+explicit inspection-only tool allowlist (no commands, tests or mutations).
+The bearer token remains required for other peers. Keep public OAuth unchanged.
+
+Before enabling, reserve the address outside the dynamic allocation pool and
+verify the host/switch or hypervisor enforces client IP/MAC anti-spoofing and
+restricts access to this endpoint. Preflight checks Docker IPAM and known
+container conflicts only, not offline hosts or network-level identity.
+After rollout verify both interfaces, the default route, a real MCP initialize
+from the designated client, rejection from another client, and the bearer and
+OAuth smoke tests. For a browser Origin, allow only its exact trusted extension
+origin in `MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS`, if required.
 
 ## Adding a New Private Value
 
