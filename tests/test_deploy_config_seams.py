@@ -182,6 +182,20 @@ class TestAgentRuntimeIsolationWiring:
         assert "ANDROID_SDK_ROOT=/opt/android-sdk" in dockerfile
         assert "/opt/android-sdk/platform-tools:${PATH}" in dockerfile
 
+    def test_android_sdk_smoke_matches_nonroot_read_only_verifier(self):
+        workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        smoke = workflow.split('echo "Validating Android SDK mount', 1)[1]
+        smoke = smoke.split('echo "::error::Android SDK executor smoke failed"', 1)[0]
+        for required in (
+            "--user mcpuser", "--read-only", "--cap-drop ALL",
+            "--security-opt no-new-privileges:true", "--tmpfs",
+            "--memory 1g", "--pids-limit 256", "--entrypoint /bin/sh",
+            'export GRADLE_USER_HOME="$HOME/.gradle"',
+            'touch "$GRADLE_USER_HOME/wrapper/dists/probe.lck"',
+            "/proc/mounts", "readonly",
+        ):
+            assert required in smoke
+
     def test_images_prepare_shared_agent_source_directory(self):
         assert "/var/lib/mcp-agent/sources" in SSHD_DOCKERFILE.read_text(encoding="utf-8")
         assert "/var/lib/mcp-agent/sources" in MCP_SERVER_DOCKERFILE.read_text(encoding="utf-8")

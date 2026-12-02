@@ -1675,19 +1675,26 @@ jobs:
           ANDROID_SDK_HOST_PATH="${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
           echo "Validating Android SDK mount at ${ANDROID_SDK_HOST_PATH}..."
           if ! docker run --rm \
+            --user mcpuser --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --pids-limit 256 \
+            --memory 1g --cpus 2.0 --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m \
             --mount "type=bind,src=${ANDROID_SDK_HOST_PATH},dst=/opt/android-sdk,readonly" \
-            "$CI_SMOKE_SSHD_IMAGE_ID" /bin/sh -ec '
+            --entrypoint /bin/sh "$CI_SMOKE_SSHD_IMAGE_ID" -ec '
+              test "$(id -u)" -ne 0
+              VERIFY_ROOT=$(mktemp -d /tmp/mcp-candidate-verify.XXXXXX)
+              export HOME="$VERIFY_ROOT/home"
+              export GRADLE_USER_HOME="$HOME/.gradle"
+              mkdir -p "$GRADLE_USER_HOME/wrapper/dists"
+              touch "$GRADLE_USER_HOME/wrapper/dists/probe.lck"
               test "$ANDROID_HOME" = /opt/android-sdk
               test "$ANDROID_SDK_ROOT" = /opt/android-sdk
               java -version
               adb version
               /opt/android-sdk/build-tools/36.0.0/aapt2 version
               test -r /opt/android-sdk/platforms/android-36/android.jar
-              if touch /opt/android-sdk/.gateway-read-only-smoke 2>/dev/null; then
-                rm -f /opt/android-sdk/.gateway-read-only-smoke
-                echo "SDK mount unexpectedly permits writes" >&2
-                exit 1
-              fi
+              # Check actual mount flags, not merely nonroot file permissions.
+              # Do not attempt a write to the operator-owned SDK.
+              grep -Eq "^[^ ]+ /opt/android-sdk [^ ]+ ro(,| )" /proc/mounts
             '; then
             echo "::error::Android SDK executor smoke failed"
             fail=true

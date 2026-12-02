@@ -211,6 +211,35 @@ def test_verifier_script_clones_read_only_source_into_disposable_tmp() -> None:
     assert "MCP_FRAME_BUILDER_EOF" in script
 
 
+@pytest.mark.parametrize("inherited", [False, True])
+def test_verifier_gradle_home_is_private_writable_and_disposable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: bool,
+) -> None:
+    outside = tmp_path / "outside-gradle"
+    if inherited:
+        monkeypatch.setenv("GRADLE_USER_HOME", str(outside))
+    else:
+        monkeypatch.delenv("GRADLE_USER_HOME", raising=False)
+    marker = tmp_path / "observed-home"
+    check = (
+        'test "$GRADLE_USER_HOME" = "$HOME/.gradle" && '
+        'test -d "$GRADLE_USER_HOME" && '
+        'mkdir -p "$GRADLE_USER_HOME/wrapper/dists" && '
+        'touch "$GRADLE_USER_HOME/wrapper/dists/probe.lck" && '
+        f'printf "%s" "$GRADLE_USER_HOME" > {shlex.quote(str(marker))}'
+    )
+    rc, _, _ = _run_verifier_script_locally(
+        tmp_path, [check], run_id="a" * 32, verifier_image="test-image",
+    )
+    assert rc == 0
+    observed = Path(marker.read_text(encoding="utf-8"))
+    assert observed.name == ".gradle"
+    assert observed.parent.name == "home"
+    assert observed.parent.parent.name.startswith("mcp-candidate-verify.")
+    assert not observed.parent.parent.exists()
+    assert not outside.exists()
+
+
 def test_verifier_command_is_shell_quoted_as_data() -> None:
     command = "printf '%s\n' 'a; exit 99'"
     script = build_candidate_verifier_script(
