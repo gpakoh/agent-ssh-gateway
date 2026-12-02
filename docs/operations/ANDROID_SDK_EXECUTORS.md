@@ -30,9 +30,15 @@ inside its private temporary root, overriding inherited paths. Wrapper
 distributions, lock files and Gradle caches can be written there without
 making the container root or host SDK writable. The directory is removed
 with the verifier; no shared Gradle cache or dependency mirror is provisioned.
+It also sets `ANDROID_USER_HOME` to `$HOME/.android` and appends
+`-Duser.home=$HOME` to `JAVA_TOOL_OPTIONS` so Android tooling and child JVMs
+(including Gradle daemons) default to the same writable private home.
+Existing Java options are retained; explicit project JVM arguments can
+still override defaults, but cannot make the read-only root writable.
 
 The CI image smoke runs as `mcpuser` with a read-only root and bounded writable
 tmpfs. It verifies Java, `adb`, Android 36's `android.jar`, Build Tools
-`aapt2`, creation of a representative wrapper lock file and the actual
-read-only SDK mount flags. It does not download Gradle or execute a project
+`aapt2`, creation of representative wrapper lock and Android metrics files, the
+actual JVM `user.home` property, and the read-only SDK mount flags. It does
+not download Gradle or execute a project
 build. A missing or incomplete host SDK fails this gate before release.
