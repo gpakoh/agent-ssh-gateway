@@ -190,8 +190,9 @@ def test_push_exact_sha_bundle_bridge_failure_is_sanitized(
     assert "secret-token" not in str(excinfo.value)
 
 
-def test_push_exact_sha_timeout_after_remote_push_starts_is_ambiguous(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("kind", ["timeout", "os_error"])
+def test_push_exact_sha_transport_failure_after_dispatch_is_ambiguous(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
 ) -> None:
     monkeypatch.setattr(
         managed_git,
@@ -203,10 +204,12 @@ def test_push_exact_sha_timeout_after_remote_push_starts_is_ambiguous(
         if argv[1:3] == ["rev-parse", "--verify"]:
             return subprocess.CompletedProcess(argv, 0, stdout=f"{SHA}\n", stderr="")
         assert argv[1:3] == ["push", "--porcelain"]
-        raise subprocess.TimeoutExpired(argv, 60)
+        if kind == "timeout":
+            raise subprocess.TimeoutExpired(argv, 60)
+        raise OSError("private host path")
 
     monkeypatch.setattr(managed_git.subprocess, "run", fake_run)
-    with pytest.raises(managed_git.ManagedGitMutationError, match="did not complete"):
+    with pytest.raises(managed_git.ManagedGitMutationError, match="did not complete") as caught:
         managed_git.push_exact_sha(
             project_root=tmp_path,
             owner="gpakoh",
@@ -217,6 +220,8 @@ def test_push_exact_sha_timeout_after_remote_push_starts_is_ambiguous(
             token="secret",
             git_base="https://git.example.test",
         )
+    assert caught.value.transport_failure == {"kind": kind}
+    assert "private host path" not in str(caught.value)
 
 
 def test_push_exact_sha_rejects_protected_branch_before_git(
@@ -282,6 +287,7 @@ def test_push_failure_does_not_surface_remote_or_secret(
     assert token not in message
     assert "git.example.test" not in message
     assert message == "managed Git push failed with exit code 1"
+    assert exc_info.value.transport_failure == {"kind": "nonzero_exit", "exit_code": 1}
 
 
 class _Registry:
@@ -1332,7 +1338,9 @@ async def test_verified_push_unknown_is_audited_without_retry_lease(
         nonlocal pushes
         assert len(events) == 1
         pushes += 1
-        raise managed_git.ManagedGitMutationError("private source path")
+        raise managed_git.ManagedGitMutationError(
+            "private source path", transport_failure={"kind": "timeout"}
+        )
 
     _install_verified_push_reconciliation_mocks(
         monkeypatch, tmp_path, OldHeadClient, push
@@ -1355,6 +1363,9 @@ async def test_verified_push_unknown_is_audited_without_retry_lease(
     assert result["error"]["details"]["mutation_started"] is True
     assert len(events) == 2
     assert events[1].metadata["outcome"] == "remote_postcondition_unproven"
+    assert "transport_failure" not in events[0].metadata
+    assert events[1].metadata["transport_failure"] == {"kind": "timeout"}
+    assert result["error"]["details"]["transport_failure"] == {"kind": "timeout"}
     intent_id = events[0].metadata["correlation_id"]
     assert events[1].metadata["correlation_id"] == intent_id
     assert result["error"]["details"]["audit_intent_id"] == intent_id
@@ -2313,8 +2324,12 @@ async def test_keyed_push_unsafe_receipt_refused_without_running_verifier(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "diagnostic",
+    [None, {"kind": "timeout"}, {"kind": "os_error"}, {"kind": "nonzero_exit", "exit_code": 128}],
+)
 async def test_keyed_push_unknown_terminal_receipt_is_not_success_or_retry_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, diagnostic: dict[str, Any] | None
 ) -> None:
     pushes = 0
 
@@ -2325,7 +2340,7 @@ async def test_keyed_push_unknown_terminal_receipt_is_not_success_or_retry_lease
     def push(**_kwargs: Any) -> None:
         nonlocal pushes
         pushes += 1
-        raise managed_git.ManagedGitMutationError("ambiguous transport")
+        raise managed_git.ManagedGitMutationError("ambiguous transport", transport_failure=diagnostic)
 
     _install_verified_push_reconciliation_mocks(monkeypatch, tmp_path, OldHeadClient, push)
     monkeypatch.setenv("MCP_AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
@@ -2344,6 +2359,9 @@ async def test_keyed_push_unknown_terminal_receipt_is_not_success_or_retry_lease
     assert view["remote_observed_sha"] is None
     assert view["current_remote_state_verified"] is False
     assert view["replay_allowed"] is False
+    assert view["authorizes_mutation"] is False
+    assert view.get("transport_failure") == diagnostic
+    assert result["error"]["details"].get("transport_failure") == diagnostic
     assert (await remote.gitea_push_verified_commit(**args))["error"]["code"] == (
         "OPERATION_KEY_ALREADY_USED"
     )
