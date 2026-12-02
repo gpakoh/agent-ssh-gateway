@@ -165,6 +165,56 @@ def test_interrupted_unlink_preserves_archived_status_and_can_resume(registry_fi
     assert not (clone / ".ai-bridge" / "agent-status.md").exists()
 
 
+@pytest.mark.parametrize("fault", ["archive", "preserved_ref", "delivery_branch", "plan"])
+def test_interrupted_archive_rechecks_proof_before_status_unlink(
+    registry_fixture, monkeypatch, fault,
+):
+    parts = _prepared(registry_fixture, monkeypatch)
+    clone, _, _, journal_root, head, branch, preserved = parts
+    plan = clone / ".ai-bridge" / "current-plan.md"
+    status = clone / ".ai-bridge" / "agent-status.md"
+    plan_bytes, status_bytes = plan.read_bytes(), status.read_bytes()
+    receipt = _archive(parts)
+    archived = journal_root / "candidate-cleanup" / receipt["archive_name"]
+    # Reconstruct the durable-archive / interrupted-status-unlink state.
+    status.write_bytes(status_bytes)
+
+    def change_after_initial_proof():
+        if fault == "archive":
+            archived.unlink()
+        elif fault == "preserved_ref":
+            _mock_cleanup_remote_probe(
+                monkeypatch, core, preserved_ref=preserved, head=head,
+                delivery_branch=branch, preserved="absent",
+            )
+        elif fault == "delivery_branch":
+            _mock_cleanup_remote_probe(
+                monkeypatch, core, preserved_ref=preserved, head=head,
+                delivery_branch=branch, delivery="published",
+            )
+        else:
+            plan.write_bytes(plan_bytes)
+
+    with pytest.raises(CandidateCloneError):
+        _archive(parts, terminal_guard=change_after_initial_proof)
+    assert status.read_bytes() == status_bytes
+    if fault == "plan":
+        assert plan.read_bytes() == plan_bytes
+
+
+def test_completed_archive_replay_refuses_reappearing_status(registry_fixture, monkeypatch):
+    parts = _prepared(registry_fixture, monkeypatch)
+    status = parts[0] / ".ai-bridge" / "agent-status.md"
+    _archive(parts)
+
+    def new_status():
+        status.write_bytes(b"New handoff evidence")
+
+    with pytest.raises(CandidateCloneError):
+        _archive(parts, terminal_guard=new_status)
+    assert status.read_bytes() == b"New handoff evidence"
+
+
 def test_replay_after_missing_status_preserves_durable_status_digest(registry_fixture, monkeypatch):
     parts = _prepared(registry_fixture, monkeypatch)
     clone = parts[0]
