@@ -147,6 +147,9 @@ class TestAgentRuntimeIsolationWiring:
         assert env["MCP_VERIFIER_IMAGE"] == (
             "${SSH_GATEWAY_SSHD_IMAGE:-web-ssh-gateway-sshd:latest}"
         )
+        assert env["MCP_ANDROID_SDK_HOST_PATH"] == (
+            "${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
+        )
         assert env["MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS"] == (
             "${MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS:-1800}"
         )
@@ -166,6 +169,18 @@ class TestAgentRuntimeIsolationWiring:
     def test_sshd_image_installs_git_ssh_transport(self):
         text = SSHD_DOCKERFILE.read_text(encoding="utf-8")
         assert "openssh-client-default" in text
+
+    def test_android_sdk_is_mounted_read_only_for_executors(self):
+        compose = _load_compose()
+        expected_mount = "${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}:/opt/android-sdk:ro"
+        for service_name in ("sshd", "agent-sshd"):
+            assert expected_mount in compose["services"][service_name]["volumes"]
+
+        dockerfile = SSHD_DOCKERFILE.read_text(encoding="utf-8")
+        assert "gcompat" in dockerfile
+        assert "ANDROID_HOME=/opt/android-sdk" in dockerfile
+        assert "ANDROID_SDK_ROOT=/opt/android-sdk" in dockerfile
+        assert "/opt/android-sdk/platform-tools:${PATH}" in dockerfile
 
     def test_images_prepare_shared_agent_source_directory(self):
         assert "/var/lib/mcp-agent/sources" in SSHD_DOCKERFILE.read_text(encoding="utf-8")

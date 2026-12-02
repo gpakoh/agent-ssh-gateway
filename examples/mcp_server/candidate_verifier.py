@@ -961,6 +961,33 @@ def _validated_image() -> str:
     return value
 
 
+def _validated_android_sdk_host_path(value: str | None = None) -> str | None:
+    """Validate the operator-configured host SDK path used by Docker bind mount.
+
+    The path is interpreted by the Docker daemon on the host, not by this
+    container. Validate its lexical shape here; Docker fails closed if the
+    configured source is absent.
+    """
+    raw = os.environ.get("MCP_ANDROID_SDK_HOST_PATH", "") if value is None else value
+    raw = raw.strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if (
+        not path.is_absolute()
+        or path == Path("/")
+        or ".." in path.parts
+        or "," in raw
+        or any(ord(ch) < 32 for ch in raw)
+    ):
+        raise _cfg_failure(
+            "invalid Android SDK host bind path",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+        )
+    return raw
+
+
 def _candidate_store_root() -> Path:
     candidate_root_raw = _required_env("MCP_TASK_CANDIDATE_ROOT")
     candidate_root = Path(candidate_root_raw)
@@ -1024,10 +1051,20 @@ def build_ephemeral_verifier_argv(
     image: str,
     timeout_seconds: int,
     container_name: str | None = None,
+    android_sdk_host_path: str | None = None,
 ) -> list[str]:
     """Build the fixed-security docker argv for one disposable verifier."""
     volume_subpath = _validated_volume_subpath(staging_root)
     execution_container_name = container_name or _new_verifier_container_name()
+    validated_sdk_path = _validated_android_sdk_host_path(android_sdk_host_path)
+    sdk_mount_args = (
+        [
+            "--mount",
+            f"type=bind,src={validated_sdk_path},dst=/opt/android-sdk,readonly",
+        ]
+        if validated_sdk_path is not None
+        else []
+    )
     return [
         "docker",
         "run",
@@ -1053,6 +1090,7 @@ def build_ephemeral_verifier_argv(
         "/tmp:rw,nosuid,nodev,exec,size=8g",
         "--mount",
         f"type=volume,src={volume_name},dst={_CONTAINER_SOURCE},volume-subpath={volume_subpath},readonly",
+        *sdk_mount_args,
         "--user",
         "mcpuser",
         "--entrypoint",
@@ -1125,6 +1163,7 @@ def verify_candidate_via_docker(
         image=image,
         timeout_seconds=timeout,
         container_name=container_name,
+        android_sdk_host_path=_validated_android_sdk_host_path(),
     )
 
     try:

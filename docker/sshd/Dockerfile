@@ -31,7 +31,7 @@ ARG OPENJDK17_APK_VERSION=17.0.19_p10-r0
 # OpenSSH rejects a locked shadow account even if it has a valid authorized key.
 # Use a non-crypt NP shadow sentinel: account stays enabled for public-key auth
 # without provisioning an actual password or usable password hash.
-RUN apk add --no-cache openssh-server openssh-client-default git curl bash python3 py3-pip ripgrep \
+RUN apk add --no-cache openssh-server openssh-client-default git curl bash python3 py3-pip ripgrep gcompat \
         "nodejs=${NODEJS_APK_VERSION}" "npm=${NPM_APK_VERSION}" "openjdk17-jdk=${OPENJDK17_APK_VERSION}" && \
     test "$(node -p 'process.versions.node.split(".")[0]')" = "22" && \
     node --version && npm --version && \
@@ -86,7 +86,9 @@ ARG BUILD_SHA=unknown
 ARG BUILD_TIME=unknown
 ENV BUILD_SHA=${BUILD_SHA} BUILD_TIME=${BUILD_TIME} \
     JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
-    PATH="/usr/lib/jvm/java-17-openjdk/bin:${PATH}"
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    PATH="/usr/lib/jvm/java-17-openjdk/bin:/opt/android-sdk/platform-tools:${PATH}"
 EXPOSE 2222
 
 ENTRYPOINT ["/usr/local/bin/sshd-entrypoint"]

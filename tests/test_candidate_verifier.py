@@ -257,6 +257,44 @@ def test_ephemeral_docker_argv_has_narrow_security_boundary(
     assert "verifier_net" not in joined
 
 
+def test_ephemeral_verifier_mounts_configured_android_sdk_read_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staging = _configure(monkeypatch, tmp_path)
+    argv = build_ephemeral_verifier_argv(
+        staging_root=staging,
+        volume_name="ssh-gateway-mcp-candidates",
+        image="registry.invalid/ssh-gateway-sshd:deadbeef",
+        timeout_seconds=120,
+        android_sdk_host_path="/opt/android-sdk",
+    )
+    assert (
+        "type=bind,src=/opt/android-sdk,dst=/opt/android-sdk,readonly"
+        in argv
+    )
+    assert argv.index("--mount") < argv.index("registry.invalid/ssh-gateway-sshd:deadbeef")
+
+
+@pytest.mark.parametrize(
+    "unsafe_path",
+    ["relative/android-sdk", "/opt/sdk,ro", "/opt/../etc"],
+)
+def test_ephemeral_verifier_rejects_unsafe_android_sdk_bind_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsafe_path: str
+) -> None:
+    staging = _configure(monkeypatch, tmp_path)
+    with pytest.raises(CandidateVerificationError) as exc_info:
+        build_ephemeral_verifier_argv(
+            staging_root=staging,
+            volume_name="ssh-gateway-mcp-candidates",
+            image="registry.invalid/ssh-gateway-sshd:deadbeef",
+            timeout_seconds=120,
+            android_sdk_host_path=unsafe_path,
+        )
+    assert exc_info.value.code == "VERIFIER_ENV_UNAVAILABLE"
+    assert exc_info.value.details["mutation_occurred"] is False
+
+
 def test_each_verification_cleans_only_its_execution_container(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

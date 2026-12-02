@@ -1669,6 +1669,32 @@ jobs:
             fail=true
           fi
 
+          # Android Gradle checks run in this exact executor image. Exercise
+          # the same operator-installed, read-only host SDK mount used by
+          # Compose and the disposable candidate verifier.
+          ANDROID_SDK_HOST_PATH="${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
+          echo "Validating Android SDK mount at ${ANDROID_SDK_HOST_PATH}..."
+          if ! docker run --rm \
+            --mount "type=bind,src=${ANDROID_SDK_HOST_PATH},dst=/opt/android-sdk,readonly" \
+            "$CI_SMOKE_SSHD_IMAGE_ID" /bin/sh -ec '
+              test "$ANDROID_HOME" = /opt/android-sdk
+              test "$ANDROID_SDK_ROOT" = /opt/android-sdk
+              java -version
+              adb version
+              /opt/android-sdk/build-tools/36.0.0/aapt2 version
+              test -r /opt/android-sdk/platforms/android-36/android.jar
+              if touch /opt/android-sdk/.gateway-read-only-smoke 2>/dev/null; then
+                rm -f /opt/android-sdk/.gateway-read-only-smoke
+                echo "SDK mount unexpectedly permits writes" >&2
+                exit 1
+              fi
+            '; then
+            echo "::error::Android SDK executor smoke failed"
+            fail=true
+          else
+            echo "Android SDK executor OK"
+          fi
+
           if [ "$fail" = "true" ]; then
             exit 1
           fi

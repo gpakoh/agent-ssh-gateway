@@ -62,6 +62,8 @@ services:
       - OPENCODE_ADMISSION_POLL_SECONDS=${OPENCODE_ADMISSION_POLL_SECONDS:-2}
     volumes:
       - ${WORKSPACE_HOST_PATH:-..}:${WORKSPACE_CONTAINER_PATH:-/workspace}:rw
+      # Operator-installed Android SDK, exposed read-only to the executor.
+      - ${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}:/opt/android-sdk:ro
       - agent_runtime:/var/lib/mcp-agent
       - agent_sources:/var/lib/mcp-agent/sources:ro
       # Persistent SSH server host keys: the image no longer bakes private
@@ -117,6 +119,7 @@ services:
     volumes:
       - agent_runtime:/var/lib/mcp-agent
       - agent_sources:/var/lib/mcp-agent/sources:ro
+      - ${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}:/opt/android-sdk:ro
       - agent_sshd_host_keys:/etc/ssh/hostkeys
     restart: unless-stopped
     security_opt:
@@ -359,6 +362,8 @@ services:
       - MCP_TASK_CANDIDATE_ROOT=${MCP_TASK_CANDIDATE_ROOT:-/var/lib/mcp-candidates}
       - MCP_TASK_CANDIDATE_VOLUME_NAME=${MCP_TASK_CANDIDATE_VOLUME_NAME:-ssh-gateway-mcp-candidates}
       - MCP_VERIFIER_IMAGE=${SSH_GATEWAY_SSHD_IMAGE:-web-ssh-gateway-sshd:latest}
+      # The Docker daemon mounts the host SDK read-only into each one-shot verifier.
+      - MCP_ANDROID_SDK_HOST_PATH=${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}
       - MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS=${MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS:-1800}
       - MCP_AUTHORIZE_PASSWORD=${MCP_OAUTH_AUTHORIZE_PASSWORD:?set MCP_OAUTH_AUTHORIZE_PASSWORD}
       - MCP_TOKEN_STORE_FILE=/app/data/mcp_tokens.json
