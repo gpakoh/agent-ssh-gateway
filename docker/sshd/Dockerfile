@@ -80,6 +80,7 @@ RUN chown -R mcpuser:mcpuser /home/mcpuser/.ssh && \
     echo "PermitEmptyPasswords no" >> /etc/ssh/sshd_config && \
     echo "PubkeyAuthentication yes" >> /etc/ssh/sshd_config && \
     echo "AuthenticationMethods publickey" >> /etc/ssh/sshd_config && \
+    echo "SetEnv JAVA_HOME=/usr/lib/jvm/java-17-openjdk ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk PATH=/usr/lib/jvm/java-17-openjdk/bin:/opt/android-sdk/platform-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /etc/ssh/sshd_config && \
     git config --system safe.directory '*'
 
 ARG BUILD_SHA=unknown

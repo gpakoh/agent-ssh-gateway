@@ -21,6 +21,9 @@ def test_executor_image_has_pinned_openjdk17_for_android_gradle_checks() -> None
     assert """java -version 2>&1 | grep -Eq 'version "17([.]|")'""" in dockerfile
     assert "javac -version 2>&1 | grep -Eq 'javac 17([.]|$)'" in dockerfile
     assert "JAVA_HOME=/usr/lib/jvm/java-17-openjdk" in dockerfile
+    assert "ANDROID_HOME=/opt/android-sdk" in dockerfile
+    assert "ANDROID_SDK_ROOT=/opt/android-sdk" in dockerfile
+    assert "SetEnv JAVA_HOME=" in dockerfile
 
 
 def test_executor_image_has_no_password_auth_or_fixed_password() -> None:
@@ -49,7 +52,12 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
     assert "--network none" in script
     assert "--rm" in script
     assert "sha256:" in script
+    assert '"$#" -ne 2' in script
+    assert '--mount "type=bind,src=${sdk_host_path},dst=/opt/android-sdk,readonly"' in script
     assert "sshd -T -C user=mcpuser,host=localhost,addr=127.0.0.1" in script
+    assert "expect_remote_env ANDROID_HOME /opt/android-sdk" in script
+    assert "expect_remote_env ANDROID_SDK_ROOT /opt/android-sdk" in script
+    assert "ssh_executor adb version" in script
     assert "grep -Eq" in script and "/etc/shadow" in script
     assert 'chmod 600 /tmp/smoke_key' in script
     assert "PreferredAuthentications=publickey" in script
@@ -63,7 +71,7 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
 
 def test_premerge_ci_checks_exact_built_image_before_push() -> None:
     ci = WORKFLOW.read_text(encoding="utf-8")
-    smoke = 'bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID"'
+    smoke = 'bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$ANDROID_SDK_HOST_PATH"'
     assert smoke in ci
     assert ci.index(smoke) < ci.index("- name: Push web-ssh-gateway image")
     # Live validation is a separate script; the workflow only orchestrates it.

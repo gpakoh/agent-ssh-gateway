@@ -2,17 +2,28 @@
 # Offline isolated smoke of the EXACT built SSHD image: no host ports or live volumes.
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-  echo "::error::sshd smoke requires exactly one immutable image ID" >&2
+if [ "$#" -ne 2 ]; then
+  echo "::error::sshd smoke requires an immutable image ID and Android SDK host path" >&2
   exit 2
 fi
 image_id="$1"
+sdk_host_path="$2"
 if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "::error::sshd smoke requires an immutable local sha256 image ID" >&2
   exit 2
 fi
+if [[ ! "$sdk_host_path" =~ ^/[A-Za-z0-9._/-]+$ || ! -d "$sdk_host_path" || -L "$sdk_host_path" ]]; then
+  echo "::error::sshd smoke requires an existing absolute Android SDK directory without mount-option characters" >&2
+  exit 2
+fi
+if [ ! -r "$sdk_host_path/platforms/android-36/android.jar" ]; then
+  echo "::error::Android SDK host path is missing platforms/android-36/android.jar" >&2
+  exit 2
+fi
 
-docker run --rm --network none --entrypoint /usr/local/bin/sshd-entrypoint \
+docker run --rm --network none \
+  --mount "type=bind,src=${sdk_host_path},dst=/opt/android-sdk,readonly" \
+  --entrypoint /usr/local/bin/sshd-entrypoint \
   "$image_id" /bin/sh -ec '
   set -eu
   effective="$(sshd -T -C user=mcpuser,host=localhost,addr=127.0.0.1)"
@@ -80,6 +91,39 @@ docker run --rm --network none --entrypoint /usr/local/bin/sshd-entrypoint \
     exit 1
   fi
 
+  ssh_executor() {
+    ssh -F /dev/null -n \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o IdentityAgent=none -o IdentitiesOnly=yes \
+      -o ConnectTimeout=2 -o BatchMode=yes \
+      -o PreferredAuthentications=publickey \
+      -i /tmp/smoke_key -p 2222 mcpuser@127.0.0.1 "$@"
+  }
+  expect_remote_env() {
+    name="$1"
+    expected="$2"
+    actual="$(ssh_executor printenv "$name")" || {
+      echo "SSH command environment is missing $name" >&2
+      exit 1
+    }
+    if [ "$actual" != "$expected" ]; then
+      echo "SSH command environment $name='$actual', expected '$expected'" >&2
+      exit 1
+    fi
+  }
+  expect_remote_env JAVA_HOME /usr/lib/jvm/java-17-openjdk
+  expect_remote_env ANDROID_HOME /opt/android-sdk
+  expect_remote_env ANDROID_SDK_ROOT /opt/android-sdk
+  remote_path="$(ssh_executor printenv PATH)"
+  case ":$remote_path:" in
+    *:/usr/lib/jvm/java-17-openjdk/bin:*:/opt/android-sdk/platform-tools:*) ;;
+    *) echo "SSH command PATH is missing Java 17 or Android platform-tools: $remote_path" >&2; exit 1 ;;
+  esac
+  ssh_executor java -version >/tmp/ssh-java.log 2>&1 || { cat /tmp/ssh-java.log >&2; exit 1; }
+  ssh_executor adb version >/tmp/ssh-adb.log 2>&1 || { cat /tmp/ssh-adb.log >&2; exit 1; }
+  ssh_executor /opt/android-sdk/build-tools/36.0.0/aapt2 version >/tmp/ssh-aapt2.log 2>&1 || { cat /tmp/ssh-aapt2.log >&2; exit 1; }
+  ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar
+
   # Negative control: password-only login must never be accepted or offered.
   if ssh -F /dev/null -vv -n \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -99,5 +143,5 @@ docker run --rm --network none --entrypoint /usr/local/bin/sshd-entrypoint \
     echo "SSHD advertised disallowed password or interactive auth" >&2
     exit 1
   fi
-  echo "isolated SSHD config + publickey success + password denial: PASS"
+  echo "isolated SSHD config + publickey success + password denial + Android SDK SSH environment: PASS"
 '
