@@ -91,6 +91,37 @@ def test_apply_tree_rejects_bad_destination_before_registry_access() -> None:
         assert result["error"]["code"] == "INVALID_INPUT"
 
 
+def test_apply_tree_rejects_invalid_manifest_before_registry_access() -> None:
+    cases = [
+        ("bootstrap", {"../escape": "x"}, "files"),
+        ("bootstrap", {"src//a": "x"}, "files"),
+        ("bootstrap", {"src/.mcp-tree-probe/a": "x"}, "files"),
+        ("bootstrap", {"a": "x", "a/b": "y"}, "files"),
+        ("bootstrap", {"a": "x\x00"}, "files"),
+        ("bootstrap", {"a": "\ud800"}, "files"),
+        ("bootstrap", {"a": "é" * 500_001}, "files"),
+        ("bootstrap", {str(i): "x" * 1_000_000 for i in range(5)}, "files"),
+        (".mcp-tree-probe", {"a": "x"}, "destination"),
+        ("invalid name", {"a": "x"}, "destination"),
+    ]
+    for destination, files, field in cases:
+        with (
+            patch("app.config.settings.workspace_readonly", False),
+            patch.object(
+                workspace, "_server_workspace_registry",
+                side_effect=AssertionError("registry must not be accessed"),
+            ) as registry,
+        ):
+            result = workspace.gateway_workspace_apply_tree(
+                project_id="candidate", destination=destination, files=files,
+            )
+        registry.assert_not_called()
+        assert result["ok"] is False
+        assert result["error"]["code"] == "INVALID_INPUT"
+        assert result["error"]["details"] == {"field": field}
+        assert "registry must not be accessed" not in str(result)
+
+
 def test_apply_tree_readonly_mode_never_accesses_registry() -> None:
     with (
         patch("app.config.settings.workspace_readonly", True),
