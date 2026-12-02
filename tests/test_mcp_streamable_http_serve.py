@@ -393,3 +393,144 @@ class TestNoTokenOrOriginInOutput:
         assert resp.status_code == 403
         assert origin not in resp.text
         assert "should-not-be-echoed" not in resp.text
+
+# Network authentication is opt-in and limited to an exact direct peer and
+# private destination. The addresses below are test fixtures, not deployment IPs.
+PRIVATE_PEER = "192.168.56.10"
+PRIVATE_LISTENER = "192.168.56.20"
+PRIVATE_HOST = f"{PRIVATE_LISTENER}:8087"
+EXTENSION_ORIGIN = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+
+@pytest.fixture
+def private_env(monkeypatch):
+    from scripts import mcp_streamable_http_serve as serve
+
+    env = {
+        **SAFE_MODE_ENV,
+        HOST_ENV_VAR: "0.0.0.0",
+        ALLOW_NON_LOOPBACK_ENV_VAR: "true",
+        BEARER_TOKEN_ENV_VAR: "test-bearer",
+        serve.TRUSTED_CLIENT_IPS_ENV_VAR: PRIVATE_PEER,
+        serve.TRUSTED_SERVER_IP_ENV_VAR: PRIVATE_LISTENER,
+        ALLOWED_ORIGINS_ENV_VAR: EXTENSION_ORIGIN,
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return serve
+
+
+def _direct_client(app, peer=PRIVATE_PEER, destination=PRIVATE_LISTENER):
+    async def direct_scope(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": (peer, 45000), "server": (destination, 8087)}
+        await app(scope, receive, send)
+
+    return TestClient(direct_scope, base_url=f"http://{PRIVATE_HOST}")
+
+
+class TestPrivateNetworkAuthentication:
+    def test_disabled_by_default(self, private_env, monkeypatch):
+        monkeypatch.delenv(private_env.TRUSTED_CLIENT_IPS_ENV_VAR)
+        monkeypatch.delenv(private_env.TRUSTED_SERVER_IP_ENV_VAR)
+        assert private_env.resolve_trusted_clients("0.0.0.0") == (frozenset(), "")
+
+    @pytest.mark.parametrize("value", ["0.0.0.0", "127.0.0.1", "8.8.8.8", "192.168.56.0/24", "*", ""])
+    def test_invalid_or_partial_client_config_fails_closed(self, private_env, monkeypatch, value):
+        monkeypatch.setenv(private_env.TRUSTED_CLIENT_IPS_ENV_VAR, value)
+        with pytest.raises(ConfigError):
+            private_env.build_app()
+
+    def test_missing_server_fails_closed(self, private_env, monkeypatch):
+        monkeypatch.delenv(private_env.TRUSTED_SERVER_IP_ENV_VAR)
+        with pytest.raises(ConfigError):
+            private_env.build_app()
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("MCP_GATEWAY_TOOL_MODE", "mcp_client_write"),
+            ("MCP_ACCESS_PROFILE", "full"),
+            ("MCP_CLIENT_SAFE_MODE", "false"),
+        ],
+    )
+    def test_non_readonly_profile_rejected(self, private_env, monkeypatch, key, value):
+        monkeypatch.setenv(key, value)
+        with pytest.raises(ConfigError):
+            private_env.build_app()
+
+    def test_bearer_remains_required_at_startup(self, private_env, monkeypatch):
+        monkeypatch.delenv(BEARER_TOKEN_ENV_VAR)
+        with pytest.raises(ConfigError):
+            private_env.build_app()
+
+    @pytest.fixture
+    def app(self, private_env, monkeypatch):
+        async def ok(request):
+            return PlainTextResponse("ok")
+
+        inner = Starlette(routes=[Route("/mcp", ok, methods=["GET", "POST", "DELETE"]), Route("/other", ok)])
+        monkeypatch.setattr(private_env, "build_inner_app", lambda *args: inner)
+        return private_env.build_app()[0]
+
+    @pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+    def test_direct_peer_allowed(self, app, method):
+        response = _direct_client(app).request(method, "/mcp", headers={"origin": EXTENSION_ORIGIN})
+        assert response.status_code == 200
+
+    def test_no_origin_cli_allowed(self, app):
+        assert _direct_client(app).get("/mcp").status_code == 200
+
+    def test_other_peer_requires_bearer(self, app):
+        client = _direct_client(app, peer="192.168.56.11")
+        assert client.get("/mcp").status_code == 401
+        assert client.get("/mcp", headers={"authorization": "Bearer test-bearer"}).status_code == 200
+
+    def test_other_local_address_requires_bearer(self, app):
+        assert _direct_client(app, destination="172.20.0.10").get("/mcp").status_code == 401
+
+    def test_wrong_host_requires_bearer(self, app):
+        assert _direct_client(app).get("/mcp", headers={"host": "different.local"}).status_code == 401
+
+    def test_other_paths_not_trusted(self, app):
+        assert _direct_client(app).get("/other").status_code == 401
+        assert _direct_client(app).get("/healthz").status_code == 200
+
+    def test_wrong_token_not_ignored(self, app):
+        assert _direct_client(app).get("/mcp", headers={"authorization": "Bearer wrong"}).status_code == 401
+
+    @pytest.mark.parametrize("header", ["x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host"])
+    def test_proxy_headers_do_not_grant_trust(self, app, header):
+        headers = {header: PRIVATE_PEER}
+        assert _direct_client(app).get("/mcp", headers=headers).status_code == 401
+        assert _direct_client(app, peer="192.168.56.11").get("/mcp", headers=headers).status_code == 401
+
+    def test_origin_guard_preserved(self, app):
+        assert _direct_client(app).get("/mcp", headers={"origin": "https://evil.example"}).status_code == 403
+        assert _direct_client(app).get("/mcp", headers={"origin": "http://localhost:3000"}).status_code == 401
+
+    def test_proxy_headers_disabled_in_uvicorn(self, private_env, monkeypatch, app):
+        observed = {}
+        monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: observed.update(kwargs))
+        assert private_env.main() == 0
+        assert observed["proxy_headers"] is False
+
+    def test_real_mcp_initialize_on_private_host(self, private_env):
+        app, _, _ = private_env.build_app()
+        with _direct_client(app) as client:
+            response = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "private-network-test", "version": "1"},
+                    },
+                },
+                headers={"accept": "application/json, text/event-stream", "origin": EXTENSION_ORIGIN},
+            )
+            assert response.status_code == 200, response.text
+            assert "protocolVersion" in response.text

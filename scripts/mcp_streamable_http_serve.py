@@ -43,6 +43,9 @@ Env vars:
   MCP_STREAMABLE_HTTP_BEARER_TOKEN        required — protects /mcp
   MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS     optional comma-separated
                                            extra Origin allowlist
+  MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS  optional exact RFC1918 IPv4 peers
+  MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP   required with trusted peers;
+                                           exact local private IPv4 address
   MCP_CLIENT_SAFE_MODE                   must be "true"
   MCP_GATEWAY_TOOL_MODE                   must be "mcp_client"
 
@@ -64,6 +67,9 @@ is ever logged on rejection, never the full header value.
 
 from __future__ import annotations
 
+import ipaddress
+import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -98,6 +104,11 @@ DEFAULT_PORT = 8087
 ALLOW_NON_LOOPBACK_ENV_VAR = "MCP_STREAMABLE_HTTP_ALLOW_NON_LOOPBACK"
 BEARER_TOKEN_ENV_VAR = "MCP_STREAMABLE_HTTP_BEARER_TOKEN"
 ALLOWED_ORIGINS_ENV_VAR = "MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS"
+TRUSTED_CLIENT_IPS_ENV_VAR = "MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS"
+TRUSTED_SERVER_IP_ENV_VAR = "MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP"
+_PRIVATE_IPV4_NETWORKS = tuple(
+    ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 TRANSPORT_LABEL = "MCP Streamable HTTP"
 
 
@@ -121,7 +132,98 @@ def parse_allowed_origins() -> frozenset[str]:
     return _parse_allowed_origins(ALLOWED_ORIGINS_ENV_VAR)
 
 
-def build_inner_app(extra_allowed_origins: frozenset[str] = frozenset()) -> Any:
+def _private_ipv4(raw: str, env_var: str) -> str:
+    try:
+        address = ipaddress.IPv4Address(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{env_var} requires exact private IPv4 addresses") from exc
+    if not any(address in network for network in _PRIVATE_IPV4_NETWORKS):
+        raise ConfigError(f"{env_var} requires exact RFC1918 IPv4 addresses")
+    return str(address)
+
+
+def resolve_trusted_clients(host: str) -> tuple[frozenset[str], str]:
+    """Opt-in direct network authentication, never valid on public/proxied MCP."""
+    raw_clients = os.environ.get(TRUSTED_CLIENT_IPS_ENV_VAR, "").strip()
+    raw_server = os.environ.get(TRUSTED_SERVER_IP_ENV_VAR, "").strip()
+    if not raw_clients and not raw_server:
+        return frozenset(), ""
+    if not raw_clients or not raw_server:
+        raise ConfigError("Trusted MCP clients require both client and server IP settings")
+    clients = frozenset(
+        _private_ipv4(value.strip(), TRUSTED_CLIENT_IPS_ENV_VAR)
+        for value in raw_clients.split(",")
+    )
+    server = _private_ipv4(raw_server, TRUSTED_SERVER_IP_ENV_VAR)
+    if server in clients or host not in ("0.0.0.0", server) or not is_non_loopback_allowed():
+        raise ConfigError("Trusted MCP clients require a distinct private non-loopback listener")
+    from tool_modes import get_tool_mode  # noqa: PLC0415
+
+    if get_tool_mode() != "mcp_client" or os.environ.get("MCP_ACCESS_PROFILE") != "mcp_client_safe":
+        raise ConfigError("Trusted MCP clients require mcp_client and mcp_client_safe")
+    return clients, server
+
+
+class PrivateClientAuthMiddleware(BearerAuthMiddleware):
+    """Authenticate an explicitly configured direct peer on the private listener.
+
+    All other requests retain the original bearer policy. Never use forwarded
+    headers as identity; the entrypoint disables Uvicorn proxy-header handling.
+    This is network trust, not proof of device/user identity.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        token: str,
+        *,
+        clients: frozenset[str],
+        server: str,
+        port: int,
+        allowed_origins: frozenset[str],
+    ) -> None:
+        super().__init__(app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
+        self._clients = clients
+        self._server = (server, port)
+        self._host = f"{server}:{port}".encode("ascii")
+        self._origins = allowed_origins
+
+    def _trusted(self, scope: dict) -> bool:
+        if scope.get("type") != "http" or scope.get("path") != "/mcp":
+            return False
+        if scope.get("method") not in {"GET", "POST", "DELETE"}:
+            return False
+        peer = scope.get("client")
+        if not peer or peer[0] not in self._clients or scope.get("server") != self._server:
+            return False
+        headers = scope.get("headers") or []
+        if any(
+            key in {b"authorization", b"forwarded", b"x-real-ip"}
+            or key.startswith(b"x-forwarded-")
+            for key, _value in headers
+        ):
+            return False
+        if [value for key, value in headers if key == b"host"] != [self._host]:
+            return False
+        origins = [value.decode("latin-1") for key, value in headers if key == b"origin"]
+        return not origins or (len(origins) == 1 and origins[0] in self._origins)
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if self._trusted(scope):
+            logging.getLogger("uvicorn.error").info(
+                "Private MCP network authentication: peer=%s method=%s",
+                scope["client"][0],
+                scope["method"],
+            )
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+def build_inner_app(
+    extra_allowed_origins: frozenset[str] = frozenset(),
+    extra_allowed_hosts: frozenset[str] = frozenset(),
+) -> Any:
     """Build the bare (unauthenticated-at-our-layer) Streamable HTTP
     Starlette app. Thin wrapper over
     mcp_streamable_http_route_probe.build_streamable_http_app() —
@@ -129,7 +231,7 @@ def build_inner_app(extra_allowed_origins: frozenset[str] = frozenset()) -> Any:
     transport-security-extension logic backs both PR1's probe and this
     entrypoint.
     """
-    return _build_streamable_http_app(extra_allowed_origins)
+    return _build_streamable_http_app(extra_allowed_origins, extra_allowed_hosts)
 
 
 def build_app() -> tuple[Any, str, int]:
@@ -153,8 +255,20 @@ def build_app() -> tuple[Any, str, int]:
     )
     extra_allowed_origins = parse_allowed_origins()
 
-    inner_app = build_inner_app(extra_allowed_origins)
-    app: Any = BearerAuthMiddleware(inner_app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
+    clients, private_server = resolve_trusted_clients(host)
+    if clients:
+        inner_app = build_inner_app(extra_allowed_origins, frozenset({f"{private_server}:{port}"}))
+        app: Any = PrivateClientAuthMiddleware(
+            inner_app,
+            token,
+            clients=clients,
+            server=private_server,
+            port=port,
+            allowed_origins=extra_allowed_origins,
+        )
+    else:
+        inner_app = build_inner_app(extra_allowed_origins)
+        app = BearerAuthMiddleware(inner_app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
     app = OriginValidationMiddleware(app, extra_allowed_origins)
     return app, host, port
 
@@ -172,7 +286,10 @@ def main() -> int:
         f"mcp_streamable_http_serve: starting on {host}:{port} (bearer auth enabled)",
         file=sys.stderr,
     )
-    uvicorn.run(app, host=host, port=port)
+    if os.environ.get(TRUSTED_CLIENT_IPS_ENV_VAR, "").strip():
+        uvicorn.run(app, host=host, port=port, proxy_headers=False)
+    else:
+        uvicorn.run(app, host=host, port=port)
     return 0
 
 

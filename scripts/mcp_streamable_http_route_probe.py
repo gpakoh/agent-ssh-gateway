@@ -98,7 +98,10 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def build_streamable_http_app(extra_allowed_origins: frozenset[str] = frozenset()) -> Any:
+def build_streamable_http_app(
+    extra_allowed_origins: frozenset[str] = frozenset(),
+    extra_allowed_hosts: frozenset[str] = frozenset(),
+) -> Any:
     """Build a bare Streamable HTTP Starlette app — no auth, no Origin
     validation middleware of this script's own. Mirrors
     mcp_sse_serve.py's build_inner_app() import/reload pattern,
@@ -127,6 +130,9 @@ def build_streamable_http_app(extra_allowed_origins: frozenset[str] = frozenset(
     else:
         module = importlib.import_module(module_name)
     _extend_sdk_transport_security(module.mcp, extra_allowed_origins)
+    if extra_allowed_hosts:
+        settings = module.mcp.settings.transport_security
+        settings.allowed_hosts = list(settings.allowed_hosts) + sorted(extra_allowed_hosts)
     return module.mcp.streamable_http_app()
 
 
