@@ -1148,3 +1148,129 @@ def test_batch_generated_build_rejects_unproven_full_set(registry_fixture, monke
     assert not (root / ".git" / "index.lock").exists()
     if fault != "last-archive":
         assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
+@pytest.mark.parametrize("failure", ["none", "response_lost", "before_archive", "after_unlink"])
+def test_delivery_plan_receipt_only_after_unknown_outcome(registry_fixture, monkeypatch, failure):
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    original = plan.read_bytes()
+    archive = module._archive
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(args[1])
+        if failure == "before_archive" and len(calls) == 2:
+            raise TimeoutError("archive interrupted")
+        if failure == "after_unlink" and len(calls) == 3:
+            raise TimeoutError("completion receipt interrupted")
+        archive(*args, **kwargs)
+        if failure == "response_lost" and len(calls) == 3:
+            raise TimeoutError("response lost after durable receipt")
+
+    monkeypatch.setattr(module, "_archive", interrupted)
+    if failure == "none":
+        module.preserve_active_delivery_plan(**params)
+    else:
+        with pytest.raises(CandidateCloneError) as error:
+            module.preserve_active_delivery_plan(**params)
+        assert error.value.details["outcome"] == "partial_or_unknown"
+
+    # Simulate a later invocation with no retained operation-local state.
+    # A recreated original must not be removed by historical receipt reads.
+    if failure in {"none", "response_lost"}:
+        plan.write_bytes(original)
+    archives = params["journal_root"] / "candidate-file-archive"
+    before = {p.name: p.read_bytes() for p in archives.iterdir()}
+    plan_before = plan.read_bytes() if plan.exists() else None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("receipt_only must not dispatch preservation or create evidence")
+
+    monkeypatch.setattr(module, "_archive", forbidden)
+    params["reference_guard"] = forbidden
+    observed = module.preserve_active_delivery_plan(**params, receipt_only=True)
+    assert observed["receipt_only"] is True
+    assert observed["authorizes_mutation"] is False
+    assert observed["retry_safe"] is False
+    assert observed["historical_only"] is True
+    assert observed["outcome"] == (
+        "completed_receipt_observed" if failure in {"none", "response_lost"} else "partial_or_unknown"
+    )
+    assert observed["archive_verified"] is (failure != "before_archive")
+    assert {p.name: p.read_bytes() for p in archives.iterdir()} == before
+    assert (plan.read_bytes() if plan.exists() else None) == plan_before
+    assert not (root / ".git" / "index.lock").exists()
+
+
+@pytest.mark.parametrize("fault", ["record", "archive", "receipt", "symlink", "missing_record"])
+def test_delivery_plan_receipt_only_rejects_untrusted_evidence(registry_fixture, monkeypatch, fault):
+    from examples.mcp_server import candidate_file_discard as module
+
+    _, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    receipt = module.preserve_active_delivery_plan(**params)
+    archives = params["journal_root"] / "candidate-file-archive"
+    record = archives / (receipt["operation_id"] + ".blob")
+    data = archives / (receipt["archive_id"] + ".blob")
+    completed = archives / (hashlib.sha256((receipt["operation_id"] + ":completed").encode()).hexdigest() + ".blob")
+    if fault == "missing_record":
+        record.unlink()
+    elif fault == "symlink":
+        data.unlink()
+        data.symlink_to(record)
+    else:
+        {"record": record, "archive": data, "receipt": completed}[fault].write_bytes(b"tampered")
+    with pytest.raises(CandidateCloneError) as error:
+        module.preserve_active_delivery_plan(**params, receipt_only=True)
+    assert error.value.code == "AUDIT_UNAVAILABLE"
+    assert not plan.exists()
+
+
+def test_delivery_plan_receipt_only_missing_is_not_replay_authority(registry_fixture, monkeypatch):
+    from examples.mcp_server import candidate_file_discard as module
+
+    _, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    result = module.preserve_active_delivery_plan(**params, receipt_only=True)
+    assert result["outcome"] == "not_observed"
+    assert result["retry_safe"] is False
+    assert result["authorizes_mutation"] is False
+    assert not (params["journal_root"] / "candidate-file-archive").exists()
+    assert plan.read_bytes() == b"abandoned scratch\n"
+
+
+def test_delivery_plan_receipt_only_survives_fresh_process(registry_fixture, monkeypatch):
+    import json
+    import sys
+
+    from examples.mcp_server import candidate_file_discard as module
+
+    _, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    receipt = module.preserve_active_delivery_plan(**params)
+    # A new interpreter has no operation-local state or monkeypatches.
+    # It must be able to read the old receipt without a candidate registry.
+    payload = {key: value for key, value in params.items() if key != "reference_guard"}
+    payload["config_dir"] = str(params["config_dir"] / "missing")
+    payload["journal_root"] = str(params["journal_root"])
+    script = """
+import json
+import sys
+from pathlib import Path
+from examples.mcp_server.candidate_file_discard import preserve_active_delivery_plan
+
+params = json.loads(sys.stdin.read())
+params["config_dir"] = Path(params["config_dir"])
+params["journal_root"] = Path(params["journal_root"])
+
+def forbidden():
+    raise AssertionError("receipt observation dispatched a reference guard")
+
+print(json.dumps(preserve_active_delivery_plan(**params, reference_guard=forbidden, receipt_only=True)))
+"""
+    observed = json.loads(subprocess.check_output(
+        [sys.executable, "-c", script], input=json.dumps(payload).encode(), timeout=30,
+    ))
+    assert observed["operation_id"] == receipt["operation_id"]
+    assert observed["outcome"] == "completed_receipt_observed"
+    assert observed["authorizes_mutation"] is False
+    assert not plan.exists()

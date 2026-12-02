@@ -1366,6 +1366,40 @@ async def test_active_delivery_plan_adapter_proves_exact_pr_and_idle_fleet(
             assert not audit.required
 
 
+async def test_delivery_plan_receipt_only_skips_remote_fleet_and_mutation_audit(
+    tmp_path, immediate_run_tool_async, monkeypatch,
+):
+    client = _PullClient(pages={})
+    audit = _AuditLogger(fail_required=True)
+    _configure_cleanup_adapter(tmp_path, monkeypatch, client=client, audit=audit, guard_calls=[])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("historical observation must not prove remote state or write audit intent")
+
+    monkeypatch.setattr(supervisor, "_resolve_trusted_remote", forbidden)
+    monkeypatch.setattr(supervisor, "get_fleet_runtime", forbidden)
+    monkeypatch.setattr(supervisor, "server_attr", forbidden)
+
+    def observe(*args, reference_guard, receipt_only, **kwargs):
+        assert receipt_only is True
+        assert args == ("candidate-demo", "demo", "candidate/demo", "a" * 40,
+                        "d" * 64, "e" * 64, "f" * 64, 9, 176, "b" * 40, "c" * 40, "master")
+        return {"outcome": "partial_or_unknown", "receipt_only": True, "authorizes_mutation": False}
+
+    monkeypatch.setattr(supervisor, "_preserve_active_delivery_plan", observe)
+    result = await supervisor.candidate_preserve_delivery_plan(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+        "d" * 64, "e" * 64, "f" * 64, 9, 176, "b" * 40, "c" * 40, "master",
+        receipt_only=True,
+    )
+    assert result["ok"] is True
+    assert result["result"]["outcome"] == "partial_or_unknown"
+    assert result["result"]["authorizes_mutation"] is False
+    assert not client.calls
+    assert not audit.required
+    assert not audit.success
+
+
 def test_register_all_registers_exactly_fifteen_tools(monkeypatch):
     registered: list[str] = []
 

@@ -163,10 +163,28 @@ A durable completion receipt binds the operation and archive IDs; the PR,
 Git refs, commits, index and source files are not changed. No candidate
 cleanup or subsequent push is authorized by this receipt.
 
-On partial/unknown results, preserve all archive/quarantine evidence and
-reconcile the exact operation ID. Restoration never overwrites a newly
-created original. Do not retry an uncertain operation or delete its lock.
-Ordinary discard and terminal handoff archival retain their existing guards.
+On partial/unknown results, preserve all archive/quarantine evidence.
+Repeat the exact original input contract with `receipt_only=true` (no
+acknowledgement required) to observe the existing private journal without
+dispatching preservation, checking remote references, writing archives or
+taking candidate/index locks. The operation ID is derived from the exact
+original contract, including the original status hash, even if the current
+candidate is now clean or its plan has been recreated.
+
+The observation verifies bounded private regular archive entries, exact
+operation identity, plan size/hash and exact completion receipt. Outcomes:
+`completed_receipt_observed` (all three verified), `partial_or_unknown`
+(prepared record but incomplete evidence), or `not_observed` (no entries
+observed). Corrupt, inconsistent or unsafe evidence fails closed.
+No plan bytes are returned. This is historical evidence, not an atomic
+snapshot, current candidate/PR/lease proof, or a new durability guarantee.
+Every observation explicitly denies mutation and retry authority, including
+missing evidence. Re-observe current candidate/PR/lease state independently
+before deciding any next action. An incomplete operation still requires
+operator reconciliation; this mode never resumes or repairs it.
+Restoration never overwrites a newly created original. Do not retry an
+uncertain operation or delete its lock. Ordinary discard and terminal
+handoff archival retain their existing guards.
 
 These gates exclude concurrent registered MCP invocations within one process
 and participating file APIs across processes, not arbitrary REST endpoints,
