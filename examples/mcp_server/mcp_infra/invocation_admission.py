@@ -17,7 +17,7 @@ from tool_results import tool_error
 # This interlock covers every registered MCP invocation in this process,
 # including delivery and generic command tools. It is deliberately not a
 # claim about REST, other processes, detached jobs or host-side writers.
-_EXCLUSIVE_INVOCATION = "candidate_discard_untracked_files"
+_EXCLUSIVE_INVOCATIONS = frozenset({"candidate_discard_untracked_files", "candidate_preserve_delivery_plan"})
 _OBSERVATION_ONLY = frozenset({"health", "tools_manifest", "gateway_catalog", "gateway_skill"})
 
 
@@ -30,7 +30,7 @@ class _InvocationAdmission:
     def try_enter(self, name: str) -> Callable[[], None] | None:
         if name in _OBSERVATION_ONLY:
             return lambda: None
-        exclusive = name == _EXCLUSIVE_INVOCATION
+        exclusive = name in _EXCLUSIVE_INVOCATIONS
         with self._mutex:
             if self._exclusive or (exclusive and self._shared):
                 return None

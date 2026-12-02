@@ -101,11 +101,11 @@ def _require_idle_evidence(root: Path, path: str, expected_sha: str, expected_si
     clone._require_tracked_files_match_head(root)
 
 
-def _require_plan_only_layout(parent_fd: int) -> None:
+def _require_plan_only_layout(parent_fd: int, *, plan_name: str = "current-plan.md") -> None:
     # Check even ignored entries; empty task/archive directories are harmless.
     with os.scandir(parent_fd) as entries:
         for entry in entries:
-            if entry.name == "current-plan.md" and entry.is_file(follow_symlinks=False):
+            if entry.name == plan_name and entry.is_file(follow_symlinks=False):
                 continue
             if entry.name in {"tasks", "archive"} and entry.is_dir(follow_symlinks=False):
                 child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
@@ -586,6 +586,179 @@ def _batch_state(
         if hashlib.sha256(visible).hexdigest() != status_sha:
             _deny("candidate status fingerprint changed")
     clone._require_tracked_files_match_head(root)
+
+
+def preserve_active_delivery_plan(
+    project_id: str,
+    expected_source_project: str,
+    expected_branch: str,
+    expected_head_sha: str,
+    expected_index_sha256: str,
+    expected_status_sha256: str,
+    expected_sha256: str,
+    expected_size: int,
+    pull_number: int,
+    expected_pull_head_sha: str,
+    expected_pull_base_sha: str,
+    expected_pull_base_branch: str,
+    *,
+    config_dir: Path,
+    journal_root: Path,
+    reference_guard: Callable[[], None],
+) -> dict[str, Any]:
+    """Preserve only a sole inactive legacy plan for one exact open delivery PR.
+
+    The trusted adapter must prove the exact same-repository open PR, its
+    branch tips, absence of conflicting references, idle fleet and required
+    audit on each guard. This operation never updates Git refs or the PR.
+    The durable operation record and archive deny replay after uncertainty.
+    """
+    if not isinstance(project_id, str) or not clone._PROJECT_ID_RE.fullmatch(project_id):
+        _deny("invalid managed candidate project_id", code="INVALID_INPUT")
+    branch = clone._validate_branch(expected_branch)
+    # A delivery target may be a protected branch; this operation only reads it.
+    base_branch = (expected_pull_base_branch if isinstance(expected_pull_base_branch, str)
+                   and expected_pull_base_branch in clone._PROTECTED_BRANCHES
+                   else clone._validate_branch(expected_pull_base_branch))
+    if (
+        branch == base_branch
+        or not isinstance(expected_source_project, str)
+        or not expected_source_project.strip()
+        or type(pull_number) is not int or pull_number < 1
+        or any(not isinstance(value, str) or not _FULL_HEAD.fullmatch(value) for value in (
+            expected_head_sha, expected_pull_head_sha, expected_pull_base_sha,
+        ))
+        or any(not isinstance(value, str) or not _HEX_SHA256.fullmatch(value) for value in (
+            expected_index_sha256, expected_status_sha256, expected_sha256,
+        ))
+        or type(expected_size) is not int or not 0 <= expected_size <= _MAX_BYTES
+        or not callable(reference_guard)
+    ):
+        _deny("exact active delivery plan contract required", code="INVALID_INPUT")
+
+    config_dir, journal_root = config_dir.resolve(), journal_root.resolve()
+    workspace = clone._workspace_root(config_dir)
+    root = clone._candidate_clones_root(workspace) / project_id
+    identity = {
+        "version": 1, "kind": "active_delivery_plan", "project_id": project_id,
+        "source_project": expected_source_project, "branch": branch, "head": expected_head_sha,
+        "index_sha256": expected_index_sha256, "status_sha256": expected_status_sha256,
+        "path": _LEGACY_PLAN, "sha256": expected_sha256, "size": expected_size,
+        "pull_number": pull_number, "expected_pull_head_sha": expected_pull_head_sha,
+        "expected_pull_base_sha": expected_pull_base_sha, "expected_pull_base_branch": base_branch,
+    }
+    operation_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    archive_id = hashlib.sha256((operation_id + ":plan").encode()).hexdigest()
+    quarantine = ".mcp-discard-" + secrets.token_hex(16)
+    record = {**identity, "operation_id": operation_id, "archive_id": archive_id,
+              "quarantine": quarantine, "phase": "prepared"}
+    record_bytes = json.dumps(record, sort_keys=True).encode()
+
+    with clone._lineage_lock(workspace, expected_source_project, branch):
+        with project_registry_mutation_lock(journal_root), contextlib.ExitStack() as stack:
+            def verify_identity() -> None:
+                if not clone._registry_has_candidate(
+                    config_dir, project_id, expected_root=f".mcp-candidate-clones/{project_id}",
+                ):
+                    _deny("managed candidate is not registered")
+                clone._validate_candidate_root(root, root.parent)
+                clone._reject_symlinked_git_dir(root)
+                metadata = clone._read_metadata(root)
+                if any(metadata.get(k) != v for k, v in {
+                    "project_id": project_id, "source_project": expected_source_project,
+                    "branch": branch, "root": f".mcp-candidate-clones/{project_id}",
+                }.items()):
+                    _deny("candidate metadata identity mismatched")
+                clone._require_no_inbound_candidate_dependencies(root.parent, root)
+
+            verify_identity()
+            try:
+                stack.enter_context(candidate_directory_admission(root, exclusive=True))
+            except CandidateMaintenanceContended as exc:
+                raise clone.CandidateCloneError(
+                    "WORKSPACE_CONTENDED", "candidate maintenance admission unavailable", retryable=True,
+                ) from exc
+            assert_index_lock = stack.enter_context(_batch_git_index_lock(root, operation_id))
+            fd = _open_parent(root, (".ai-bridge", "current-plan.md"))
+            stack.callback(os.close, fd)
+            parent = os.fstat(fd)
+
+            def verify_state(name: str) -> None:
+                assert_index_lock()
+                verify_identity()
+                current = (root / ".ai-bridge").lstat()
+                if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (parent.st_dev, parent.st_ino):
+                    _deny("legacy handoff directory identity changed")
+                _batch_state(
+                    root, branch, expected_head_sha, expected_index_sha256,
+                    [".ai-bridge/" + name],
+                    status_sha=expected_status_sha256 if name == "current-plan.md" else None,
+                )
+                for ancestor in (expected_pull_head_sha, expected_pull_base_sha):
+                    _git_bytes(root, ["merge-base", "--is-ancestor", ancestor, expected_head_sha])
+                if name == "current-plan.md":
+                    _require_idle_evidence(root, _LEGACY_PLAN, expected_sha256, expected_size)
+                _require_plan_only_layout(fd, plan_name=name)
+
+            verify_state("current-plan.md")
+            reference_guard()
+            verify_state("current-plan.md")
+            data, original = _read_exact_file(fd, "current-plan.md", expected_sha256, expected_size)
+            moved = removed = False
+
+            def verify_archives() -> None:
+                _require_durable_archive(journal_root, operation_id, record_bytes)
+                _require_durable_archive(journal_root, archive_id, data)
+
+            def verify_entry(name: str) -> None:
+                _, observed = _read_exact_file(fd, name, expected_sha256, expected_size)
+                if (observed.st_dev, observed.st_ino, observed.st_mtime_ns) != (
+                    original.st_dev, original.st_ino, original.st_mtime_ns,
+                ):
+                    _deny("legacy plan changed during preservation")
+
+            try:
+                _archive(journal_root, operation_id, record_bytes)
+                _archive(journal_root, archive_id, data)
+                reference_guard()
+                verify_state("current-plan.md")
+                verify_entry("current-plan.md")
+                verify_archives()
+                assert_index_lock()
+                os.rename("current-plan.md", quarantine, src_dir_fd=fd, dst_dir_fd=fd)
+                moved = True
+                os.fsync(fd)
+                verify_entry(quarantine)
+                reference_guard()
+                verify_state(quarantine)
+                verify_entry(quarantine)
+                verify_archives()
+                assert_index_lock()
+                os.unlink(quarantine, dir_fd=fd)
+                removed = True
+                os.fsync(fd)
+                _batch_state(root, branch, expected_head_sha, expected_index_sha256, [])
+                receipt = {**identity, "operation_id": operation_id, "archive_id": archive_id,
+                           "preserved": True, "pr_mutated": False}
+                receipt_id = hashlib.sha256((operation_id + ":completed").encode()).hexdigest()
+                _archive(journal_root, receipt_id, json.dumps(receipt, sort_keys=True).encode())
+                return receipt
+            except Exception as exc:
+                if moved and not removed:
+                    try:
+                        verify_entry(quarantine)
+                        # No replacement of a newly created original pathname.
+                        os.link(quarantine, "current-plan.md", src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                        os.unlink(quarantine, dir_fd=fd)
+                        os.fsync(fd)
+                    except (OSError, clone.CandidateCloneError):
+                        pass
+                raise clone.CandidateCloneError(
+                    "WORKSPACE_CONTENDED",
+                    "delivery plan preservation incomplete; reconcile durable operation before retry",
+                    retryable=False, details={"operation_id": operation_id, "outcome": "partial_or_unknown",
+                                              "original_removed": removed},
+                ) from exc
 
 
 def _batch_specs(files: list[dict[str, Any]]) -> list[tuple[str, str, int, tuple[str, ...]]]:

@@ -1287,7 +1287,86 @@ async def test_candidate_discard_legacy_plan_requires_authoritative_idle_fleet(
         assert audit.success == []
 
 
-def test_register_all_registers_exactly_thirteen_tools(monkeypatch):
+@pytest.mark.parametrize("failure", [
+    None, "ack", "head", "base", "foreign", "closed", "duplicate", "missing",
+    "branch_tip", "fleet", "audit", "late",
+])
+async def test_active_delivery_plan_adapter_proves_exact_pr_and_idle_fleet(
+    tmp_path, immediate_run_tool_async, monkeypatch, failure,
+):
+    pr = _same_repo_pr(176, ref="candidate/demo", sha="b" * 40)
+    pr.update(state="open", merged=False, base={
+        "ref": "master", "sha": "c" * 40,
+        "repo": {"full_name": "gpakoh/agent-ssh-gateway"},
+    })
+    if failure == "head":
+        pr["head"]["sha"] = "d" * 40
+    if failure == "base":
+        pr["base"]["sha"] = "d" * 40
+    if failure == "foreign":
+        pr["head"]["repo"] = {"full_name": "other/fork"}
+    if failure == "closed":
+        pr["state"] = "closed"
+    rows = [] if failure == "missing" else [pr]
+    if failure == "duplicate":
+        rows.append(_same_repo_pr(177, ref="candidate/demo", sha="b" * 40))
+
+    class Client(_PullClient):
+        async def get_pull_request(self, owner, repo, pull_number):
+            assert (owner, repo, pull_number) == ("gpakoh", "agent-ssh-gateway", 176)
+            return pr
+
+        async def get_branch(self, owner, repo, branch):
+            assert (owner, repo) == ("gpakoh", "agent-ssh-gateway")
+            sha = "b" * 40 if branch == "candidate/demo" else "c" * 40
+            return {"name": branch, "commit": {"id": "d" * 40 if failure == "branch_tip" else sha}}
+
+    client = Client(pages={1: rows})
+    audit = _AuditLogger(fail_required=failure == "audit")
+    _configure_cleanup_adapter(tmp_path, monkeypatch, client=client, audit=audit, guard_calls=[])
+    owner_loop = asyncio.get_running_loop()
+    fleet_checks = []
+
+    class Fleet:
+        async def fleet_status(self, **kwargs):
+            assert asyncio.get_running_loop() is owner_loop
+            fleet_checks.append(True)
+            active = failure == "fleet" or (failure == "late" and len(fleet_checks) == 3)
+            return {"counts": {"live": int(active)}, "leases": []}
+
+    async def get_fleet():
+        return Fleet()
+
+    monkeypatch.setattr(supervisor, "get_fleet_runtime", get_fleet)
+
+    def preserve(*args, reference_guard, **kwargs):
+        assert args == ("candidate-demo", "demo", "candidate/demo", "a" * 40,
+                        "d" * 64, "e" * 64, "f" * 64, 9, 176, "b" * 40, "c" * 40, "master")
+        for _ in range(3):
+            reference_guard()
+        return {"preserved": True, "archive_id": "1" * 64, "operation_id": "2" * 64}
+
+    monkeypatch.setattr(supervisor, "_preserve_active_delivery_plan", preserve)
+    result = await supervisor.candidate_preserve_delivery_plan(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+        "d" * 64, "e" * 64, "f" * 64, 9, 176, "b" * 40, "c" * 40, "master",
+        acknowledge=failure != "ack",
+    )
+    if failure is None:
+        assert result["ok"] is True
+        assert result["result"]["preserved"] is True
+        assert client.calls == [1, 1, 1]
+        assert fleet_checks == [True, True, True]
+        assert len(audit.required) == len(audit.success) == 1
+        assert audit.required[0].metadata["pull_number"] == 176
+    else:
+        assert result["ok"] is False
+        assert not audit.success
+        if failure not in {"late", "audit"}:
+            assert not audit.required
+
+
+def test_register_all_registers_exactly_fifteen_tools(monkeypatch):
     registered: list[str] = []
 
     def _register(name):
@@ -1314,6 +1393,7 @@ def test_register_all_registers_exactly_thirteen_tools(monkeypatch):
         "candidate_archive_terminal_legacy_handoff",
         "candidate_cleanup",
         "candidate_discard_untracked_file",
+        "candidate_preserve_delivery_plan",
         "candidate_discard_untracked_files",
         "candidate_cleanup_abort_legacy_prepared",
         "candidate_orphan_finalize",
