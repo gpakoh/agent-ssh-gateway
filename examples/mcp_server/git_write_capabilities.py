@@ -14,7 +14,7 @@ import re
 import shlex
 from typing import Any
 
-_COMPONENTS = ("index", "objects", "refs", "head", "fetch_head")
+_COMPONENTS = ("index", "objects", "refs", "head", "fetch_head", "tracking_refs")
 _GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 # The wrapper used by GatewayClient.execute_project_script() creates and removes
@@ -42,6 +42,27 @@ lock_parent_writeable() {
     nearest_writeable_dir "$parent"
 }
 
+# A tracking ref uses a lock beside its loose ref; an existing reflog also
+# needs append permission. Reject non-file targets and obstructed parents.
+tracking_target_writeable() {
+    target="$1"
+    if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+        return 1
+    fi
+    directory=$(dirname "$target")
+    while [ ! -d "$directory" ]; do
+        if [ -e "$directory" ] || [ -L "$directory" ]; then
+            return 1
+        fi
+        ancestor=$(dirname "$directory")
+        if [ "$ancestor" = "$directory" ]; then
+            return 1
+        fi
+        directory="$ancestor"
+    done
+    [ ! -L "$directory" ] && [ -w "$directory" ] && [ -x "$directory" ]
+}
+
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
     printf 'available=0\nreason=not_git_repo\n'
     exit 0
@@ -66,6 +87,7 @@ objects_ok=0
 refs_ok=0
 head_ok=0
 fetch_head_ok=0
+tracking_refs_ok=0
 
 if lock_parent_writeable "$index_path"; then
     index_ok=1
@@ -107,6 +129,24 @@ elif lock_parent_writeable "$fetch_head_path"; then
     fetch_head_ok=1
 fi
 
+# Public probes inspect the current origin tracking ref; fetch preflights
+# bind the exact requested remote/branch, including when HEAD is detached.
+if [ -z "$tracking_ref" ] && [ "$branch" != "HEAD" ]; then
+    tracking_ref="refs/remotes/origin/$branch"
+fi
+if [ -z "$tracking_ref" ]; then
+    # No current tracking ref applies to a detached HEAD.
+    tracking_refs_ok=1
+else
+    tracking_path=$(git rev-parse --git-path "$tracking_ref")
+    reflog_path=$(git rev-parse --git-path "logs/$tracking_ref")
+    if tracking_target_writeable "$tracking_path" &&
+       tracking_target_writeable "$reflog_path" &&
+       { [ ! -e "$reflog_path" ] || [ -w "$reflog_path" ]; }; then
+        tracking_refs_ok=1
+    fi
+fi
+
 if [ "$branch" = "HEAD" ]; then
     detached=1
 else
@@ -119,6 +159,7 @@ printf 'objects=%s\n' "$objects_ok"
 printf 'refs=%s\n' "$refs_ok"
 printf 'head=%s\n' "$head_ok"
 printf 'fetch_head=%s\n' "$fetch_head_ok"
+printf 'tracking_refs=%s\n' "$tracking_refs_ok"
 printf 'detached=%s\n' "$detached"
 
 # An index/refs lock can be writable while the current local branch cannot
@@ -156,14 +197,20 @@ printf 'tracking_remote_only=%s\n' "$tracking_remote_only"
 """.strip()
 
 
-def _build_probe_script(branch: str | None = None) -> str:
+def _build_probe_script(branch: str | None = None, *, tracking_ref: str | None = None) -> str:
     """Bind an optional exact branch ref without exposing a shell-injection surface."""
     target_ref = ""
     if branch is not None:
         if not branch or not _GIT_BRANCH_RE.fullmatch(branch) or ".." in branch.split("/"):
             raise ValueError(f"INVALID_INPUT: branch {branch!r} is not valid for Git capability probing")
         target_ref = f"refs/heads/{branch}"
-    assignment = f"target_ref={shlex.quote(target_ref)}"
+    if tracking_ref is not None and (
+        not tracking_ref.startswith("refs/remotes/")
+        or not _GIT_BRANCH_RE.fullmatch(tracking_ref)
+        or any(part in {"", ".", ".."} for part in tracking_ref.split("/"))
+    ):
+        raise ValueError("INVALID_INPUT: invalid tracking ref for Git capability probing")
+    assignment = f"target_ref={shlex.quote(target_ref)}\ntracking_ref={shlex.quote(tracking_ref or '')}"
     return _GIT_WRITE_CAPABILITY_SCRIPT.replace("set -eu", f"set -eu\n{assignment}", 1)
 
 
@@ -242,6 +289,7 @@ def probe_git_write_capabilities(
     project: str,
     *,
     branch: str | None = None,
+    tracking_ref: str | None = None,
 ) -> dict[str, Any]:
     """Probe Git metadata write capabilities without mutating the repository.
 
@@ -249,9 +297,11 @@ def probe_git_write_capabilities(
     the same SSH user and filesystem namespace as project-level Git mutations.
     When ``branch`` is supplied, the refs capability is evaluated for that exact
     ``refs/heads/<branch>`` parent path; otherwise an attached worktree probes
-    its current branch ref. Returned data is intentionally host-path-free.
+    its current branch ref. The tracking_refs component checks the current
+    origin tracking ref/reflog or the exact tracking_ref supplied for fetch.
+    Returned data is intentionally host-path-free.
     """
-    script = _build_probe_script(branch)
+    script = _build_probe_script(branch, tracking_ref=tracking_ref)
     try:
         raw = client.execute_project_script(
             project,
@@ -314,6 +364,7 @@ def probe_git_write_capabilities(
         "note": (
             "Capability probe is an immediate read-only preflight, not an atomic lease; "
             "mutation tools re-run it immediately before Git and still classify runtime permission failures. "
+            "Tracking-ref permissions cover the current origin branch (if attached) or the exact fetch target. "
             "Cached origin alignment is not proof of the authoritative remote SHA or permission to update a branch."
         ),
     }
