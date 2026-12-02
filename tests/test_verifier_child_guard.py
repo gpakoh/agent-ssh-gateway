@@ -323,7 +323,6 @@ def test_async_verifier_uses_own_long_job_budget_not_sync_cap(monkeypatch):
 
     monkeypatch.setattr(tools, "_resolve_project", lambda _: Path("/work/proj"))
     monkeypatch.setattr(tools, "_project_has_uv_lock", lambda _: True)
-    monkeypatch.setattr(tools, "_venv_usable_on_target", lambda *args: True)
 
     class Client:
         async_job_timeout = 3600

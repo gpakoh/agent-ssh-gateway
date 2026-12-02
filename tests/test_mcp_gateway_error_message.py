@@ -573,7 +573,6 @@ class TestRunTestsAsyncSubmit:
 
         monkeypatch.setattr(mcp_client_tools, "_resolve_project", lambda _: Path("/project"))
         monkeypatch.setattr(mcp_client_tools, "_project_has_uv_lock", lambda _: True)
-        monkeypatch.setattr(mcp_client_tools, "_venv_usable_on_target", lambda *_: True)
 
         calls = {"n": 0}
 
