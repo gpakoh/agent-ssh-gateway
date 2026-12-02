@@ -177,6 +177,82 @@ def _open_parent(candidate_root: Path, segments: tuple[str, ...]) -> int:
         raise clone.CandidateCloneError("WORKSPACE_CONTENDED", "untracked file parent is unsafe") from exc
 
 
+def _require_archive_bytes_at(
+    archive_fd: int, name: str, data: bytes, *, max_bytes: int,
+) -> None:
+    """Verify the exact private archive entry without following links."""
+    directory_stat = os.fstat(archive_fd)
+    if directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077:
+        _deny("candidate archive permissions unsafe", code="AUDIT_UNAVAILABLE")
+    check_fd = os.open(
+        name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=archive_fd,
+    )
+    try:
+        found = os.fstat(check_fd)
+        if (
+            not stat.S_ISREG(found.st_mode)
+            or found.st_nlink != 1
+            or found.st_uid != os.geteuid()
+            or found.st_mode & 0o077
+            or found.st_size != len(data)
+            or found.st_size > max_bytes
+        ):
+            _deny("candidate archive identity mismatched", code="AUDIT_UNAVAILABLE")
+        actual = bytearray()
+        while len(actual) <= max_bytes:
+            part = os.read(check_fd, min(65536, max_bytes + 1 - len(actual)))
+            if not part:
+                break
+            actual.extend(part)
+        current = os.stat(name, dir_fd=archive_fd, follow_symlinks=False)
+        after = os.fstat(check_fd)
+
+        def identity(info: os.stat_result) -> tuple[int, ...]:
+            return (
+                info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid,
+                info.st_nlink, info.st_mtime_ns, info.st_ctime_ns,
+            )
+
+        if bytes(actual) != data or identity(found) != identity(after) or identity(found) != identity(current):
+            _deny("candidate archive content or identity mismatched", code="AUDIT_UNAVAILABLE")
+    finally:
+        os.close(check_fd)
+
+
+def _require_durable_archive(
+    journal_root: Path, archive_id: str, data: bytes, *, max_bytes: int = _MAX_BYTES,
+) -> None:
+    """Re-establish archive evidence after a slow reference check.
+
+    This is a bounded re-observation, not a fence against arbitrary external
+    writers. Never recreate a missing archive as authority to remove a file.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_fd = os.open(journal_root, flags)
+        try:
+            archive_fd = os.open("candidate-file-archive", flags, dir_fd=root_fd)
+            try:
+                _require_archive_bytes_at(archive_fd, archive_id + ".blob", data, max_bytes=max_bytes)
+                current = os.stat("candidate-file-archive", dir_fd=root_fd, follow_symlinks=False)
+                opened = os.fstat(archive_fd)
+                if (
+                    not stat.S_ISDIR(current.st_mode)
+                    or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+                    or current.st_uid != os.geteuid()
+                    or current.st_mode & 0o077
+                ):
+                    _deny("candidate archive directory changed", code="AUDIT_UNAVAILABLE")
+            finally:
+                os.close(archive_fd)
+        finally:
+            os.close(root_fd)
+    except OSError as exc:
+        raise clone.CandidateCloneError(
+            "AUDIT_UNAVAILABLE", "durable candidate archive unavailable", retryable=False,
+        ) from exc
+
+
 def _archive(
     journal_root: Path, archive_id: str, data: bytes, *, max_bytes: int = _MAX_BYTES,
 ) -> None:
@@ -223,24 +299,7 @@ def _archive(
             finally:
                 os.close(fd)
             os.fsync(archive_fd)
-            # Verify the exact archive; do not block on an unexpected FIFO.
-            check_fd = os.open(
-                name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=archive_fd,
-            )
-            try:
-                found = os.fstat(check_fd)
-                if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or found.st_uid != os.geteuid() or found.st_mode & 0o077 or found.st_size != len(data):
-                    _deny("candidate archive identity mismatched", code="AUDIT_UNAVAILABLE")
-                actual = bytearray()
-                while len(actual) <= max_bytes:
-                    part = os.read(check_fd, min(65536, max_bytes + 1 - len(actual)))
-                    if not part:
-                        break
-                    actual.extend(part)
-                if bytes(actual) != data:
-                    _deny("candidate archive content mismatched", code="AUDIT_UNAVAILABLE")
-            finally:
-                os.close(check_fd)
+            _require_archive_bytes_at(archive_fd, name, data, max_bytes=max_bytes)
             # fsync of the child directory does not persist its own entry in
             # the parent. Always sync the parent, including a pre-existing
             # archive directory left by a previous interrupted operation.
@@ -332,6 +391,7 @@ def discard_untracked_candidate_file(
                 if relative_path == _LEGACY_PLAN:
                     _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
                     _require_plan_only_layout(parent_fd)
+                _require_durable_archive(journal_root, archive_id, data)
                 # Rename is atomic in the same directory; never unlink the
                 # original pathname (which could have been swapped after CAS).
                 quarantine = ".mcp-discard-" + secrets.token_hex(16)
@@ -354,6 +414,7 @@ def discard_untracked_candidate_file(
                     # compare mtime and exact bytes instead.
                     if checked.st_mtime_ns != file_stat.st_mtime_ns:
                         _deny("untracked file changed before final removal")
+                    _require_durable_archive(journal_root, archive_id, data)
                     os.unlink(quarantine, dir_fd=parent_fd)
                     removed = True
                     os.fsync(parent_fd)
@@ -637,15 +698,24 @@ def discard_untracked_candidate_files(
                 }
                 # Exclusive persistent plan denies replay even if a file has
                 # been recreated byte-identically after a partial operation.
-                _archive(journal_root, operation_id, json.dumps(plan, sort_keys=True).encode())
+                plan_bytes = json.dumps(plan, sort_keys=True).encode()
+                _archive(journal_root, operation_id, plan_bytes)
                 planned = True
                 for r in records:
                     _archive(journal_root, r["archive_id"], r["data"], max_bytes=_BATCH_MAX_FILE_BYTES)
+                def verify_archives() -> None:
+                    _require_durable_archive(journal_root, operation_id, plan_bytes)
+                    for r in records:
+                        _require_durable_archive(
+                            journal_root, r["archive_id"], r["data"], max_bytes=_BATCH_MAX_FILE_BYTES,
+                        )
+
                 # No original entry has been moved or removed before here.
                 verify_identity()
                 reference_guard()
                 assert_index_lock()
                 verify_identity()
+                verify_archives()
                 for r in records:
                     assert_index_lock()
                     data, st = _read_exact_file(r["fd"], r["name"], r["sha256"], r["size"], max_bytes=_BATCH_MAX_FILE_BYTES)
@@ -675,9 +745,14 @@ def discard_untracked_candidate_files(
                 assert_index_lock()
                 quarantined_paths = [str(Path(r["path"]).with_name(r["quarantine"])) for r in moved]
                 _batch_state(root, branch, expected_head_sha, expected_index_sha256, quarantined_paths)
+                verify_archives()
                 for r in moved:
                     assert_index_lock()
                     verify_quarantine(r)
+                    _require_durable_archive(journal_root, operation_id, plan_bytes)
+                    _require_durable_archive(
+                        journal_root, r["archive_id"], r["data"], max_bytes=_BATCH_MAX_FILE_BYTES,
+                    )
                     os.unlink(r["quarantine"], dir_fd=r["fd"])
                     removed.append(r["path"])
                     os.fsync(r["fd"])
