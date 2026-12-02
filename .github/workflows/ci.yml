@@ -1684,10 +1684,15 @@ jobs:
               VERIFY_ROOT=$(mktemp -d /tmp/mcp-candidate-verify.XXXXXX)
               export HOME="$VERIFY_ROOT/home"
               export GRADLE_USER_HOME="$HOME/.gradle"
-              mkdir -p "$GRADLE_USER_HOME/wrapper/dists"
+              export ANDROID_USER_HOME="$HOME/.android"
+              export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Duser.home=$HOME"
+              mkdir -p "$GRADLE_USER_HOME/wrapper/dists" "$ANDROID_USER_HOME"
               touch "$GRADLE_USER_HOME/wrapper/dists/probe.lck"
+              touch "$ANDROID_USER_HOME/metrics-probe"
               test "$ANDROID_HOME" = /opt/android-sdk
               test "$ANDROID_SDK_ROOT" = /opt/android-sdk
+              JAVA_SETTINGS=$(java -XshowSettings:properties -version 2>&1)
+              printf "%s\n" "$JAVA_SETTINGS" | grep -Fx "    user.home = $HOME"
               java -version
               adb version
               /opt/android-sdk/build-tools/36.0.0/aapt2 version

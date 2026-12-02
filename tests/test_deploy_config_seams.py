@@ -192,6 +192,11 @@ class TestAgentRuntimeIsolationWiring:
             "--memory 1g", "--pids-limit 256", "--entrypoint /bin/sh",
             'export GRADLE_USER_HOME="$HOME/.gradle"',
             'touch "$GRADLE_USER_HOME/wrapper/dists/probe.lck"',
+            'export ANDROID_USER_HOME="$HOME/.android"',
+            'export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-Duser.home=$HOME"',
+            'touch "$ANDROID_USER_HOME/metrics-probe"',
+            'java -XshowSettings:properties -version',
+            'grep -Fx "    user.home = $HOME"',
             "/proc/mounts", "readonly",
         ):
             assert required in smoke

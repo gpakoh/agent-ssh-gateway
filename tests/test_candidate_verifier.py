@@ -240,6 +240,39 @@ def test_verifier_gradle_home_is_private_writable_and_disposable(
     assert not outside.exists()
 
 
+@pytest.mark.parametrize("inherited", [False, True])
+def test_verifier_android_and_jvm_home_are_disposable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: bool,
+) -> None:
+    outside = tmp_path / "outside-android"
+    inherited_options = "-Dgateway.test=kept -Duser.home=/outside" if inherited else ""
+    if inherited:
+        monkeypatch.setenv("ANDROID_USER_HOME", str(outside))
+        monkeypatch.setenv("JAVA_TOOL_OPTIONS", inherited_options)
+    else:
+        monkeypatch.delenv("ANDROID_USER_HOME", raising=False)
+        monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    marker = tmp_path / "observed-android-home"
+    expected_options = f"{inherited_options} " if inherited else ""
+    check = (
+        'test "$ANDROID_USER_HOME" = "$HOME/.android" && '
+        'test -d "$ANDROID_USER_HOME" && '
+        f'test "$JAVA_TOOL_OPTIONS" = "{expected_options}-Duser.home=$HOME" && '
+        'touch "$ANDROID_USER_HOME/metrics-probe" && '
+        f'printf "%s" "$ANDROID_USER_HOME" > {shlex.quote(str(marker))}'
+    )
+    rc, _, _ = _run_verifier_script_locally(
+        tmp_path, [check], run_id="a" * 32, verifier_image="test-image",
+    )
+    assert rc == 0
+    observed = Path(marker.read_text(encoding="utf-8"))
+    assert observed.name == ".android"
+    assert observed.parent.name == "home"
+    assert observed.parent.parent.name.startswith("mcp-candidate-verify.")
+    assert not observed.parent.parent.exists()
+    assert not outside.exists()
+
+
 def test_verifier_command_is_shell_quoted_as_data() -> None:
     command = "printf '%s\n' 'a; exit 99'"
     script = build_candidate_verifier_script(
