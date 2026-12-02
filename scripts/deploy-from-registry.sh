@@ -143,12 +143,37 @@ esac
 # Persistent private MCP attachment, selected only by operator env.
 # Refuse partial configuration before replacing any production container.
 PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"
+PRIVATE_MCP_BASE_COMPOSE="$COMPOSE"
+PRIVATE_MCP_PREVIOUS_ATTACHMENT=""
+PRIVATE_MCP_TARGET_OWNER=""
+PRIVATE_MCP_ROLLBACK_OVERLAY=""
+PRIVATE_MCP_ROLLBACK_OWNER=""
 if [ -n "$PRIVATE_MCP_NETWORK" ] ||
    [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS:-}" ] ||
    [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:-}" ] ||
    [ "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE:-readonly}" != "readonly" ]; then
-  python3 "$ROOT/scripts/private_mcp_network_preflight.py" || exit 1
-  COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
+  PRIVATE_MCP_PLAN=$(python3 "$ROOT/scripts/private_mcp_network_preflight.py" --attachment-plan) || exit 1
+  read -r PRIVATE_MCP_PREVIOUS_ATTACHMENT PRIVATE_MCP_TARGET_OWNER <<< "$PRIVATE_MCP_PLAN"
+  case "$PRIVATE_MCP_TARGET_OWNER" in
+    mcp-server) COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml" ;;
+    mcp-oauth) COMPOSE="$COMPOSE -f docker/compose.private-mcp-shared.example.yml" ;;
+    *) echo "Private MCP network: NO-GO (invalid target)" >&2; exit 1 ;;
+  esac
+  PRIVATE_MCP_ROLLBACK_OWNER="$PRIVATE_MCP_PREVIOUS_ATTACHMENT"
+  case "$PRIVATE_MCP_PREVIOUS_ATTACHMENT" in
+    mcp-server) PRIVATE_MCP_ROLLBACK_OVERLAY="docker/compose.private-mcp.example.yml" ;;
+    mcp-oauth)
+      if [ "$PRIVATE_MCP_TARGET_OWNER" = "mcp-oauth" ]; then
+        PRIVATE_MCP_ROLLBACK_OVERLAY="docker/compose.private-mcp-shared.example.yml"
+      else
+        # A requested privilege reduction must never be undone by rollback.
+        # Restore the authenticated base stack, not the former elevated listener.
+        PRIVATE_MCP_ROLLBACK_OWNER="none"
+      fi
+      ;;
+    none) ;;
+    *) echo "Private MCP network: NO-GO (invalid previous attachment)" >&2; exit 1 ;;
+  esac
   if ! $COMPOSE config -q >/dev/null 2>&1; then
     echo "Private MCP network: NO-GO (invalid Compose configuration)" >&2
     exit 1
@@ -382,6 +407,18 @@ smoke() {
       ok=false
     fi
     verify_provenance "$expected_sha" || ok=false
+    if $ok && [ "$expected_sha" = "$DEPLOY_TAG" ] && [ "${PRIVATE_MCP_TARGET_OWNER:-}" = "mcp-oauth" ]; then
+      echo -n "  private MCP (shared executor listener): "
+      local observed_private_plan
+      if observed_private_plan=$(python3 "$ROOT/scripts/private_mcp_network_preflight.py" --attachment-plan) &&
+         [ "$observed_private_plan" = "mcp-oauth mcp-oauth" ] &&
+         docker exec mcp-oauth python3 scripts/private_mcp_shared_smoke.py; then
+        echo "OK"
+      else
+        echo "FAIL"
+        ok=false
+      fi
+    fi
     if $ok && [ "${SITE_MEDIA_OVERLAY_ENABLED:-false}" = "true" ]; then
       echo -n "  mcp-oauth (Media API authenticated): "
       if docker exec mcp-oauth python3 scripts/site_media_runtime_smoke.py; then
@@ -505,8 +542,16 @@ deploy_services() {
   local gateway_image="$1" mcp_image="$2" sshd_image="$3"
   SSH_GATEWAY_SSHD_IMAGE="$sshd_image" WEB_SSH_GATEWAY_IMAGE="$gateway_image" run_compose_up $COMPOSE up -d --no-deps --no-build sshd web-ssh-gateway || return $?
   SSH_GATEWAY_SSHD_IMAGE="$sshd_image" run_compose_up $COMPOSE up -d --no-deps --no-build agent-sshd || return $?
-  MCP_SERVER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build mcp-server || return $?
-  SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build mcp-oauth || return $?
+  # Release the old static address before recreating its new owner. This
+  # order also applies to rollback, which restores the observed old topology.
+  local service
+  local mcp_services=(mcp-server mcp-oauth)
+  if [ "${PRIVATE_MCP_TARGET_OWNER:-}" = "mcp-server" ]; then
+    mcp_services=(mcp-oauth mcp-server)
+  fi
+  for service in "${mcp_services[@]}"; do
+    SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
+  done
 }
 
 # Independently reconstruct a produced source bundle exactly as a consuming
@@ -774,12 +819,15 @@ if [ "$SITE_MEDIA_FIRST_ATTACHMENT" = "true" ]; then
   if [ "${SSH_TARGETS_OVERLAY_ENABLED:-false}" = "true" ]; then
     COMPOSE="$COMPOSE -f docker/compose.ssh-targets.example.yml"
   fi
-  if [ -n "${PRIVATE_MCP_NETWORK:-}" ]; then
-    COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
-  fi
   SITE_MEDIA_OVERLAY_ENABLED=false
   log "Rolling back the first Media attachment to the original Gateway network."
+else
+  COMPOSE="${PRIVATE_MCP_BASE_COMPOSE:-$COMPOSE}"
 fi
+if [ -n "${PRIVATE_MCP_ROLLBACK_OVERLAY:-}" ]; then
+  COMPOSE="$COMPOSE -f $PRIVATE_MCP_ROLLBACK_OVERLAY"
+fi
+PRIVATE_MCP_TARGET_OWNER="${PRIVATE_MCP_ROLLBACK_OWNER:-}"
 log "Rolling back to $PREVIOUS_GATEWAY_IMAGE / $PREVIOUS_MCP_IMAGE / $PREVIOUS_SSHD_IMAGE"
 if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_IMAGE"; then
   log "Rollback deployment FAILED — manual investigation required."

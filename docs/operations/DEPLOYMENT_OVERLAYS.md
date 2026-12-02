@@ -118,9 +118,8 @@ recreate the private transport to revert to bearer-only access.
 
 ## Optional private MCP macvlan
 
-The registry deploy script selects the fixed `docker/compose.private-mcp.example.yml`
-overlay when private MCP network settings are provided. In the operator-owned
-`docker/.env`, configure all three settings:
+The registry deploy script selects a fixed private MCP overlay based on the
+operator's profile. In the operator-owned `docker/.env`, configure all three settings:
 
 ```dotenv
 MCP_STREAMABLE_HTTP_MACVLAN_NETWORK=<existing-private-macvlan-name>
@@ -128,21 +127,32 @@ MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP=<reserved-private-mcp-ipv4>
 MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS=<exact-client-ipv4>
 ```
 
-The existing external network is reused; no Docker network is created. Only
-`mcp-server` joins it, retaining `internal_net`. The same server address is used
-for the static attachment and the trusted destination check. Both deploy and
-rollback retain the overlay. With all three settings absent the base stack is
-unchanged. A partial or invalid configuration is rejected before replacement.
-The trusted-IP policy requires safe mode and the `mcp_client_safe` profile.
-The existing `mcp_client` or `mcp_client_write` bearer registry is unchanged.
-Trusted requests are routed to an independent MCP session manager. Set
+The existing external network is reused; no Docker network is created.
+With all three settings absent the base stack is unchanged. The loopback
+bearer server retains its existing configuration and privileges. Set
 `MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE` to choose the tool surface:
 
-- `readonly` (default): explicit inspection allowlist, no tests or mutations.
-- `developer`: bounded project engineering, candidate management, Git,
-  testing, PRs and CI tools; not arbitrary SSH or Docker administration.
-- `full`: exactly the currently registered bearer tool surface, not additional
-  permissions; all underlying tool policies and confirmation requirements remain.
+- `readonly` (default): the original `compose.private-mcp.example.yml` overlay
+  attaches the bearer server, with an explicit inspection allowlist.
+- `developer`: `compose.private-mcp-shared.example.yml` attaches the existing
+  OAuth executor instead; the private registry is limited to the project,
+  Git, tests, PR/CI and coordination allowlist and corresponding scopes.
+- `full`: the same shared executor with the existing full scope bundle and
+  registered tool catalog. This grants real project, repository and
+  infrastructure access, not merely visibility. Tool policies, leases,
+  audit and confirmation requirements remain in force.
+
+Elevated registry deployments serve the same private IP and port 8087
+directly in `mcp-oauth`, with a separate SDK session manager and a
+private-provider-only ephemeral credential inserted after the direct-peer
+gate. The public OAuth provider does not recognize this credential. No
+OAuth token, key, workspace mount, candidate store or executor is copied
+into the bearer container. The private listener binds only the selected
+address and has no public port mapping. The existing bearer service remains
+on its loopback-published port. During migration, release the old attachment
+before attaching the new owner; rollback restores the observed topology
+on the selected network. If the operator requests a privilege reduction
+from the shared listener, rollback does not restore elevated private access.
 
 Both elevated profiles require `mcp_client_write`, exactly one trusted client,
 one exact Chromium extension Origin in `MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS`,
@@ -155,12 +165,18 @@ are not cryptographic device authentication; a malicious process on a trusted
 machine can forge the Origin. Prefer bearer authentication for privileged
 access if isolation or client integrity cannot be established. Incomplete or
 invalid elevated configuration is rejected before container replacement.
-The bearer token remains required for other peers. Keep public OAuth unchanged.
+The private shared listener rejects other peers, forwarded headers, incoming
+Authorization headers, and all non-MCP routes. Public OAuth remains unchanged.
 
-Before enabling, reserve the address outside the dynamic allocation pool and
-verify the host/switch or hypervisor enforces client IP/MAC anti-spoofing and
-restricts access to this endpoint. Preflight checks Docker IPAM and known
-container conflicts only, not offline hosts or network-level identity.
+For elevated profiles, preflight also requires an internal macvlan without
+a gateway, reserved client IPs in Docker IPAM, and no attached endpoint other
+than the exact old/new MCP owner. Before enabling, verify the host/switch or
+hypervisor enforces client IP/MAC anti-spoofing and restricts access to this
+endpoint. Docker preflight does not prove offline-host absence or device
+identity. Deploy smoke checks the actual private socket denies the local
+non-client, and checks real workspace/SSH inventories and configured Gitea
+authentication through the existing executor. Final client acceptance still
+requires real calls from the trusted client.
 After rollout verify both interfaces, the default route, a real MCP initialize
 from the designated client, rejection from another client, and the bearer and
 OAuth smoke tests. For a browser Origin, allow only its exact trusted extension

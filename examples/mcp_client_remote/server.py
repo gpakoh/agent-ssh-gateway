@@ -18,6 +18,7 @@ import importlib.util
 import logging
 import os
 import secrets
+import socket
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
@@ -899,11 +900,30 @@ def run():
     mcp.settings.host = internal_host
     mcp.settings.port = internal_port
 
-    t = threading.Thread(
-        target=mcp.run,
-        kwargs={"transport": "streamable-http"},
-        daemon=True,
+    from examples.mcp_client_remote.private_listener import (  # noqa: PLC0415
+        load_private_listener_config,
+        prepare_shared_server,
     )
+
+    private_config = load_private_listener_config()
+    shared_server = None
+    sockets: list[socket.socket] = []
+    if private_config is None:
+        t = threading.Thread(
+            target=mcp.run,
+            kwargs={"transport": "streamable-http"},
+            daemon=True,
+        )
+    else:
+        shared_server, sockets = prepare_shared_server(
+            _mcp_mod, private_config, internal_host, internal_port,
+        )
+        t = threading.Thread(
+            target=shared_server.run,
+            kwargs={"sockets": sockets},
+            daemon=True,
+        )
+        print(f"  MCP private  : {private_config.server}:{private_config.port}", file=sys.stderr)
     t.start()
 
     print(f"  MCP internal : {internal_host}:{internal_port}", file=sys.stderr)
@@ -915,7 +935,14 @@ def run():
     tok_display = MCP_PUBLIC_TOKEN[:8] + "..." if MCP_PUBLIC_TOKEN else "(not set)"
     print(f"  mcp_token    : {tok_display}", file=sys.stderr)
 
-    uvicorn.run(proxy_app, host=public_host, port=public_port)
+    try:
+        uvicorn.run(proxy_app, host=public_host, port=public_port)
+    finally:
+        if shared_server is not None:
+            shared_server.should_exit = True
+            t.join(timeout=10)
+            for sock in sockets:
+                sock.close()
 
 
 if __name__ == "__main__":

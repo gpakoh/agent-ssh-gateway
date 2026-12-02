@@ -1,0 +1,25 @@
+# Elevated private MCP clients use the existing OAuth executor. No extra
+# container, duplicate workspace mount, shared OAuth token or public port.
+services:
+  mcp-server:
+    environment:
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS: ""
+      MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP: ""
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE: readonly
+      MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED: "false"
+  mcp-oauth:
+    environment:
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS: ${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS:?set private MCP peer}
+      MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP: ${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:?set private MCP address}
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE: ${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE:?set elevated profile}
+      MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED: ${MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED:?verify private network}
+      MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS: ${MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS:?set exact extension Origin}
+    networks:
+      internal_net: {}
+      private_mcp_macvlan:
+        ipv4_address: ${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:?set private MCP address}
+
+networks:
+  private_mcp_macvlan:
+    external: true
+    name: ${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:?set existing private macvlan name}

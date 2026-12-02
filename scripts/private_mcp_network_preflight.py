@@ -51,10 +51,13 @@ def private_address(value: str) -> ipaddress.IPv4Address:
 
 
 def validate_network(
-    network: dict[str, Any], name: str, server: ipaddress.IPv4Address, peers: set[ipaddress.IPv4Address]
-) -> None:
+    network: dict[str, Any], name: str, server: ipaddress.IPv4Address, peers: set[ipaddress.IPv4Address],
+    *, shared: bool = False,
+) -> str:
     if network.get("Name") != name or network.get("Driver") != "macvlan":
         raise ValueError("configured network is not the exact existing macvlan")
+    if shared and network.get("Internal") is not True:
+        raise ValueError("elevated private MCP requires a dedicated internal macvlan")
     subnets = []
     for item in network.get("IPAM", {}).get("Config", []):
         subnet = ipaddress.ip_network(item["Subnet"])
@@ -67,21 +70,43 @@ def validate_network(
                 raise ValueError("trusted peers must be usable addresses on the private macvlan")
             if item.get("Gateway") and ipaddress.ip_address(item["Gateway"]) in peers:
                 raise ValueError("network gateway cannot be a trusted client")
+            if shared:
+                if item.get("Gateway"):
+                    raise ValueError("elevated private MCP network must have no gateway")
+                reserved = {
+                    ipaddress.ip_address(value)
+                    for value in (item.get("AuxiliaryAddresses") or {}).values()
+                }
+                if not peers <= reserved:
+                    raise ValueError("elevated private MCP peers must be reserved in IPAM")
             subnets.append(subnet)
     if len(subnets) != 1:
         raise ValueError("MCP address must match exactly one macvlan IPv4 subnet")
+    owner = "none"
     for endpoint in (network.get("Containers") or {}).values():
         raw = endpoint.get("IPv4Address")
+        endpoint_name = endpoint.get("Name")
         if not raw:
+            if shared:
+                raise ValueError("unexpected endpoint in dedicated private MCP network")
             continue
         address = ipaddress.ip_interface(raw).ip
-        if address == server and endpoint.get("Name") != "mcp-server":
-            raise ValueError("MCP address is already assigned to another container")
         if address in peers:
             raise ValueError("trusted client address is assigned to a Docker container")
+        if address == server:
+            if endpoint_name not in {"mcp-server", "mcp-oauth"} or owner != "none":
+                raise ValueError("MCP address is already assigned to another container")
+            owner = endpoint_name
+        elif shared:
+            raise ValueError("unexpected endpoint in dedicated private MCP network")
+    return owner
 
 
 def main() -> int:
+    attachment_plan = sys.argv[1:] == ["--attachment-plan"]
+    if sys.argv[1:] and not attachment_plan:
+        print("Private MCP network preflight: NO-GO (invalid arguments)", file=sys.stderr)
+        return 1
     try:
         name = os.environ.get("MCP_STREAMABLE_HTTP_MACVLAN_NETWORK", "").strip()
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
@@ -117,7 +142,7 @@ def main() -> int:
         networks = json.loads(result.stdout)
         if len(networks) != 1:
             raise ValueError("expected exactly one network")
-        validate_network(networks[0], name, server, peers)
+        owner = validate_network(networks[0], name, server, peers, shared=profile != "readonly")
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError) as exc:
         # Docker stderr/config payloads may contain unrelated internal details.
         if isinstance(exc, ValueError) and not isinstance(exc, (json.JSONDecodeError, ipaddress.AddressValueError)):
@@ -125,7 +150,14 @@ def main() -> int:
         else:
             print("Private MCP network preflight: NO-GO (invalid or unavailable configuration)", file=sys.stderr)
         return 1
-    print(f"Private MCP network preflight: OK (profile={profile}; operator anti-spoofing required)")
+    target = "mcp-server" if profile == "readonly" else "mcp-oauth"
+    print(
+        f"Private MCP network preflight: OK (profile={profile}; owner={owner}; target={target}; "
+        "operator anti-spoofing required)",
+        file=sys.stderr if attachment_plan else sys.stdout,
+    )
+    if attachment_plan:
+        print(f"{owner} {target}")
     return 0
 
 
