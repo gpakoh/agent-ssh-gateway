@@ -131,6 +131,95 @@ def test_single_discard_rejects_hidden_tracked_drift(registry_fixture, monkeypat
         assert not archives
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_single_discard_refuses_shared_directory_writer(registry_fixture, monkeypatch, legacy):
+    from app.workspace.maintenance import candidate_directory_admission
+
+    setup = _setup_legacy_plan if legacy else _setup
+    root, path, params = setup(registry_fixture, monkeypatch)
+    with candidate_directory_admission(root, exclusive=False):
+        with pytest.raises(CandidateCloneError, match="candidate maintenance"):
+            discard_untracked_candidate_file(**params)
+        assert path.read_bytes() == b"abandoned scratch\n"
+        assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+    assert discard_untracked_candidate_file(**params)["discarded"] is True
+
+
+def test_single_discard_preserves_existing_index_lock(registry_fixture, monkeypatch):
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    lock = root / ".git" / "index.lock"
+    lock.write_bytes(b"other writer")
+    with pytest.raises(CandidateCloneError, match="index lock"):
+        discard_untracked_candidate_file(**params)
+    assert lock.read_bytes() == b"other writer"
+    assert path.read_bytes() == b"abandoned scratch\n"
+    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
+def test_single_discard_excludes_real_git_writers_during_reference_checks(registry_fixture, monkeypatch):
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    lock = root / ".git" / "index.lock"
+    before = (root / ".git" / "index").read_bytes()
+    checks = []
+
+    def guard():
+        result = subprocess.run(
+            ["git", "add", "-A"], cwd=root, capture_output=True, timeout=10, check=False,
+        )
+        assert result.returncode != 0, "concurrent Git add was not excluded"
+        assert b"index.lock" in result.stderr
+        assert lock.is_file()
+        checks.append(True)
+
+    params["reference_guard"] = guard
+    assert discard_untracked_candidate_file(**params)["discarded"] is True
+    assert checks == [True, True]
+    assert not path.exists()
+    assert not lock.exists()
+    assert (root / ".git" / "index").read_bytes() == before
+
+
+@pytest.mark.parametrize("guard_number", [1, 2])
+def test_single_discard_rejects_same_tree_head_drift(registry_fixture, monkeypatch, guard_number):
+    from tests.test_candidate_clone import _git
+
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    tree = _git(root, "rev-parse", "HEAD^{tree}")
+    new_head = _git(root, "commit-tree", tree, "-p", params["expected_head_sha"], "-m", "other head")
+    checks = []
+
+    def guard():
+        checks.append(True)
+        if len(checks) == guard_number:
+            _git(root, "update-ref", "HEAD", new_head, params["expected_head_sha"])
+
+    params["reference_guard"] = guard
+    with pytest.raises(CandidateCloneError, match="HEAD changed"):
+        discard_untracked_candidate_file(**params)
+    assert path.read_bytes() == b"abandoned scratch\n"
+    assert _git(root, "rev-parse", "HEAD") == new_head
+    assert not (root / ".git" / "index.lock").exists()
+
+
+def test_single_discard_refuses_lost_index_lock(registry_fixture, monkeypatch):
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    lock = root / ".git" / "index.lock"
+    calls = []
+
+    def guard():
+        calls.append(True)
+        if len(calls) == 2:
+            lock.unlink()
+            lock.write_bytes(b"replacement")
+
+    params["reference_guard"] = guard
+    with pytest.raises(CandidateCloneError, match="lock ownership lost") as error:
+        discard_untracked_candidate_file(**params)
+    assert error.value.retryable is False
+    assert lock.read_bytes() == b"replacement"
+    assert path.read_bytes() == b"abandoned scratch\n"
+
+
 def test_discard_exact_python_cache_file(registry_fixture, monkeypatch):
     from tests.test_candidate_clone import _git
 

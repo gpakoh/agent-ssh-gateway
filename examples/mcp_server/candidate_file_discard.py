@@ -68,6 +68,7 @@ def _exact_status(root: Path, relative_path: str) -> None:
         result = subprocess.run(
             clone._git_command(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]),
             cwd=root, capture_output=True, timeout=30, check=False,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise clone.CandidateCloneError("TOOL_EXECUTION_FAILED", "candidate Git status is unavailable") from exc
@@ -350,7 +351,7 @@ def discard_untracked_candidate_file(
     ).hexdigest()
 
     with clone._lineage_lock(workspace_root, expected_source_project, expected_branch):
-        with project_registry_mutation_lock(journal_root):
+        with project_registry_mutation_lock(journal_root), contextlib.ExitStack() as stack:
             if not clone._registry_has_candidate(
                 config_dir, project_id,
                 expected_root=f".mcp-candidate-clones/{project_id}",
@@ -366,35 +367,50 @@ def discard_untracked_candidate_file(
                 "root": f".mcp-candidate-clones/{project_id}",
             }.items()):
                 _deny("candidate metadata identity mismatched")
-            if clone._run_git(candidate_root, ["rev-parse", "--abbrev-ref", "HEAD"], operation="candidate branch") != expected_branch:
-                _deny("candidate branch changed")
-            if clone._run_git(candidate_root, ["rev-parse", "HEAD"], operation="candidate HEAD") != expected_head_sha:
-                _deny("candidate HEAD changed")
-            _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
-            clone._require_no_inbound_candidate_dependencies(candidate_root.parent, candidate_root)
-            _exact_status(candidate_root, relative_path)
-            clone._require_tracked_files_match_head(candidate_root)
+            # Use the same real Git index interlock and cooperative workspace
+            # admission as batch discard. Do not rely on status alone while
+            # a reference check is running.
+            try:
+                stack.enter_context(candidate_directory_admission(candidate_root, exclusive=True))
+            except CandidateMaintenanceContended as exc:
+                raise clone.CandidateCloneError(
+                    "WORKSPACE_CONTENDED", "candidate maintenance admission unavailable", retryable=True,
+                ) from exc
+            assert_index_lock = stack.enter_context(_batch_git_index_lock(candidate_root, archive_id))
+            index_before = _git_bytes(candidate_root, ["ls-files", "--stage", "-z"])
+
+            def verify_state() -> None:
+                assert_index_lock()
+                if clone._run_git(candidate_root, ["rev-parse", "--abbrev-ref", "HEAD"], operation="candidate branch") != expected_branch:
+                    _deny("candidate branch changed")
+                if clone._run_git(candidate_root, ["rev-parse", "HEAD"], operation="candidate HEAD") != expected_head_sha:
+                    _deny("candidate HEAD changed")
+                if _git_bytes(candidate_root, ["ls-files", "--stage", "-z"]) != index_before:
+                    _deny("candidate index changed")
+                _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
+                clone._require_no_inbound_candidate_dependencies(candidate_root.parent, candidate_root)
+                _exact_status(candidate_root, relative_path)
+                clone._require_tracked_files_match_head(candidate_root)
+
+            verify_state()
             reference_guard()  # Must verify external active PR/agent refs and durable audit.
-            # The reference check can take time; re-prove tracked content before archival.
-            _exact_status(candidate_root, relative_path)
-            clone._require_tracked_files_match_head(candidate_root)
+            verify_state()
             parent_fd = _open_parent(candidate_root, parts)
             try:
                 if relative_path == _LEGACY_PLAN:
                     _require_plan_only_layout(parent_fd)
                 data, file_stat = _read_exact_file(parent_fd, parts[-1], expected_sha256, expected_size)
                 _archive(journal_root, archive_id, data)
-                _exact_status(candidate_root, relative_path)
+                verify_state()
                 reference_guard()
-                _exact_status(candidate_root, relative_path)
-                clone._require_tracked_files_match_head(candidate_root)
+                verify_state()
                 if relative_path == _LEGACY_PLAN:
-                    _require_idle_evidence(candidate_root, relative_path, expected_sha256, expected_size)
                     _require_plan_only_layout(parent_fd)
                 _require_durable_archive(journal_root, archive_id, data)
                 # Rename is atomic in the same directory; never unlink the
                 # original pathname (which could have been swapped after CAS).
                 quarantine = ".mcp-discard-" + secrets.token_hex(16)
+                assert_index_lock()
                 os.rename(parts[-1], quarantine, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 removed = False
                 try:
@@ -415,6 +431,7 @@ def discard_untracked_candidate_file(
                     if checked.st_mtime_ns != file_stat.st_mtime_ns:
                         _deny("untracked file changed before final removal")
                     _require_durable_archive(journal_root, archive_id, data)
+                    assert_index_lock()
                     os.unlink(quarantine, dir_fd=parent_fd)
                     removed = True
                     os.fsync(parent_fd)
