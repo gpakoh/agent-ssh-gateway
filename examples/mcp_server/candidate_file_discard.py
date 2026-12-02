@@ -178,10 +178,10 @@ def _open_parent(candidate_root: Path, segments: tuple[str, ...]) -> int:
         raise clone.CandidateCloneError("WORKSPACE_CONTENDED", "untracked file parent is unsafe") from exc
 
 
-def _require_archive_bytes_at(
-    archive_fd: int, name: str, data: bytes, *, max_bytes: int,
-) -> None:
-    """Verify the exact private archive entry without following links."""
+def _read_archive_bytes_at(
+    archive_fd: int, name: str, *, max_bytes: int,
+) -> bytes:
+    """Read one bounded, stable private archive entry without following links."""
     directory_stat = os.fstat(archive_fd)
     if directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077:
         _deny("candidate archive permissions unsafe", code="AUDIT_UNAVAILABLE")
@@ -195,7 +195,6 @@ def _require_archive_bytes_at(
             or found.st_nlink != 1
             or found.st_uid != os.geteuid()
             or found.st_mode & 0o077
-            or found.st_size != len(data)
             or found.st_size > max_bytes
         ):
             _deny("candidate archive identity mismatched", code="AUDIT_UNAVAILABLE")
@@ -214,10 +213,18 @@ def _require_archive_bytes_at(
                 info.st_nlink, info.st_mtime_ns, info.st_ctime_ns,
             )
 
-        if bytes(actual) != data or identity(found) != identity(after) or identity(found) != identity(current):
+        if len(actual) != found.st_size or identity(found) != identity(after) or identity(found) != identity(current):
             _deny("candidate archive content or identity mismatched", code="AUDIT_UNAVAILABLE")
+        return bytes(actual)
     finally:
         os.close(check_fd)
+
+
+def _require_archive_bytes_at(
+    archive_fd: int, name: str, data: bytes, *, max_bytes: int,
+) -> None:
+    if _read_archive_bytes_at(archive_fd, name, max_bytes=max_bytes) != data:
+        _deny("candidate archive content or identity mismatched", code="AUDIT_UNAVAILABLE")
 
 
 def _require_durable_archive(
@@ -588,6 +595,87 @@ def _batch_state(
     clone._require_tracked_files_match_head(root)
 
 
+def _observe_delivery_plan_receipt(
+    journal_root: Path, identity: dict[str, Any], operation_id: str, archive_id: str,
+) -> dict[str, Any]:
+    """Read exact historical evidence only; never resume or authorize a write."""
+    result = {
+        "operation_id": operation_id, "archive_id": archive_id,
+        "receipt_only": True, "historical_only": True, "atomic_snapshot": False,
+        "authorizes_mutation": False, "retry_safe": False,
+        "outcome": "not_observed", "archive_verified": False,
+    }
+    receipt_id = hashlib.sha256((operation_id + ":completed").encode()).hexdigest()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        with contextlib.ExitStack() as stack:
+            try:
+                root_fd = os.open(journal_root, flags)
+                stack.callback(os.close, root_fd)
+                fd = os.open("candidate-file-archive", flags, dir_fd=root_fd)
+                stack.callback(os.close, fd)
+            except FileNotFoundError:
+                return result
+            directory = os.fstat(fd)
+            if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+                _deny("candidate archive permissions unsafe", code="AUDIT_UNAVAILABLE")
+
+            def observe(archive_key: str) -> bytes | None:
+                try:
+                    return _read_archive_bytes_at(fd, archive_key + ".blob", max_bytes=_MAX_BYTES)
+                except FileNotFoundError:
+                    return None
+
+            record_bytes = observe(operation_id)
+            data = observe(archive_id)
+            completed = observe(receipt_id)
+            if record_bytes is None:
+                if data is not None or completed is not None:
+                    _deny("delivery plan operation record missing", code="AUDIT_UNAVAILABLE")
+            else:
+                try:
+                    record = json.loads(record_bytes)
+                except (ValueError, RecursionError) as exc:
+                    raise clone.CandidateCloneError(
+                        "AUDIT_UNAVAILABLE", "delivery plan operation record invalid",
+                    ) from exc
+                quarantine = record.get("quarantine") if isinstance(record, dict) else None
+                if not isinstance(quarantine, str) or not re.fullmatch(r"\.mcp-discard-[a-f0-9]{32}", quarantine):
+                    _deny("delivery plan operation record invalid", code="AUDIT_UNAVAILABLE")
+                expected_record = {**identity, "operation_id": operation_id, "archive_id": archive_id,
+                                   "quarantine": quarantine, "phase": "prepared"}
+                if record_bytes != json.dumps(expected_record, sort_keys=True).encode():
+                    _deny("delivery plan operation identity mismatched", code="AUDIT_UNAVAILABLE")
+                if data is not None:
+                    if len(data) != identity["size"] or hashlib.sha256(data).hexdigest() != identity["sha256"]:
+                        _deny("delivery plan archive mismatched", code="AUDIT_UNAVAILABLE")
+                    result["archive_verified"] = True
+                result["outcome"] = "partial_or_unknown"
+                if completed is not None:
+                    expected_receipt = {**identity, "operation_id": operation_id, "archive_id": archive_id,
+                                        "preserved": True, "pr_mutated": False}
+                    if data is None or completed != json.dumps(expected_receipt, sort_keys=True).encode():
+                        _deny("delivery plan completion evidence mismatched", code="AUDIT_UNAVAILABLE")
+                    result["outcome"] = "completed_receipt_observed"
+
+            # Re-observe every present entry; absence is never a replay lease.
+            for key, observed in ((operation_id, record_bytes), (archive_id, data), (receipt_id, completed)):
+                if observed is not None:
+                    _require_archive_bytes_at(fd, key + ".blob", observed, max_bytes=_MAX_BYTES)
+            current = os.stat("candidate-file-archive", dir_fd=root_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(current.st_mode)
+                or (current.st_dev, current.st_ino) != (directory.st_dev, directory.st_ino)
+                or current.st_uid != os.geteuid() or current.st_mode & 0o077
+            ):
+                _deny("candidate archive directory changed", code="AUDIT_UNAVAILABLE")
+            return result
+    except OSError as exc:
+        raise clone.CandidateCloneError(
+            "AUDIT_UNAVAILABLE", "delivery plan receipt evidence unavailable", retryable=False,
+        ) from exc
+
+
 def preserve_active_delivery_plan(
     project_id: str,
     expected_source_project: str,
@@ -605,6 +693,7 @@ def preserve_active_delivery_plan(
     config_dir: Path,
     journal_root: Path,
     reference_guard: Callable[[], None],
+    receipt_only: bool = False,
 ) -> dict[str, Any]:
     """Preserve only a sole inactive legacy plan for one exact open delivery PR.
 
@@ -637,8 +726,6 @@ def preserve_active_delivery_plan(
         _deny("exact active delivery plan contract required", code="INVALID_INPUT")
 
     config_dir, journal_root = config_dir.resolve(), journal_root.resolve()
-    workspace = clone._workspace_root(config_dir)
-    root = clone._candidate_clones_root(workspace) / project_id
     identity = {
         "version": 1, "kind": "active_delivery_plan", "project_id": project_id,
         "source_project": expected_source_project, "branch": branch, "head": expected_head_sha,
@@ -649,6 +736,10 @@ def preserve_active_delivery_plan(
     }
     operation_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     archive_id = hashlib.sha256((operation_id + ":plan").encode()).hexdigest()
+    if receipt_only is True:
+        return _observe_delivery_plan_receipt(journal_root, identity, operation_id, archive_id)
+    workspace = clone._workspace_root(config_dir)
+    root = clone._candidate_clones_root(workspace) / project_id
     quarantine = ".mcp-discard-" + secrets.token_hex(16)
     record = {**identity, "operation_id": operation_id, "archive_id": archive_id,
               "quarantine": quarantine, "phase": "prepared"}

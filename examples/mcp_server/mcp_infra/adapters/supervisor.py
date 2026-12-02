@@ -1833,6 +1833,7 @@ async def candidate_preserve_delivery_plan(
     expected_pull_base_sha: str,
     expected_pull_base_branch: str,
     acknowledge: bool = False,
+    receipt_only: bool = False,
 ) -> dict[str, Any]:
     """Archive a sole inactive legacy plan while preserving its exact open PR.
 
@@ -1840,11 +1841,13 @@ async def candidate_preserve_delivery_plan(
     exact candidate/index/status/plan and same-repo PR head/base identities. The remote head and base must be local
     ancestors. No arbitrary path, PR/ref mutation, or candidate deletion.
     A partial/unknown receipt requires reconciliation, never blind retry.
+    receipt_only=True reads exact historical archive evidence without dispatch,
+    acknowledgement or remote proof. It never authorizes replay or delivery.
     """
     tool = "candidate_preserve_delivery_plan"
 
     async def _run() -> dict[str, Any]:
-        if acknowledge is not True:
+        if receipt_only is not True and acknowledge is not True:
             return tool_error(tool=tool, code="POLICY_DENIED",
                               message="Explicit acknowledge=true required for delivery plan preservation.")
         try:
@@ -1901,6 +1904,8 @@ async def candidate_preserve_delivery_plan(
 
         def guard() -> None:
             nonlocal audit_written
+            if receipt_only is True:
+                raise CandidateCloneError("POLICY_DENIED", "receipt observation cannot dispatch preservation")
             proof = asyncio.run_coroutine_threadsafe(prove(), owner_loop)
             try:
                 proof.result(timeout=60)
@@ -1933,10 +1938,13 @@ async def candidate_preserve_delivery_plan(
                     expected_index_sha256, expected_status_sha256, expected_sha256, expected_size,
                     pull_number, expected_pull_head_sha, expected_pull_base_sha, expected_pull_base_branch,
                     config_dir=config_dir, journal_root=journal_root, reference_guard=guard,
+                    receipt_only=receipt_only,
                 )
         except CandidateCloneError as exc:
             return tool_error(tool=tool, code=exc.code, message=exc.message,
                               retryable=exc.retryable, details=exc.details)
+        if receipt_only is True:
+            return tool_success(tool=tool, result=receipt, success_text="Observed historical preservation evidence.")
         try:
             server_attr("get_audit_logger")().append(McpAuditEvent(
                 event_type="mcp.candidate_delivery_plan_preservation_success",
@@ -1947,8 +1955,11 @@ async def candidate_preserve_delivery_plan(
             pass
         return tool_success(tool=tool, result=receipt, success_text="Preserved legacy delivery plan.")
 
-    return await run_tool_async(tool=tool, title="Preserve active delivery plan", fn=_run,
-                                success_text="Preserved legacy delivery plan.")
+    return await run_tool_async(
+        tool=tool, title="Observe delivery plan receipt" if receipt_only is True else "Preserve active delivery plan",
+        fn=_run, success_text="Observed historical preservation evidence." if receipt_only is True
+        else "Preserved legacy delivery plan.",
+    )
 
 
 async def candidate_discard_untracked_files(
