@@ -2000,8 +2000,11 @@ def show_handoff_status(
 
     The handoff writer uses this same host namespace, not the SSH session
     filesystem. Presence and timestamps do not establish revision freshness.
+    The bounded legacy inventory is a read observation, not an archive lease.
     """
     import stat
+
+    from examples.mcp_server.legacy_candidate_handoff import observe_legacy_handoff_inventory
 
     _ = client
     root = _resolve_project(_validate_project(project))
@@ -2012,14 +2015,21 @@ def show_handoff_status(
         "authorizes_mutation": False,
         "freshness": "unknown",
         "files": {},
-        "note": "Metadata only; no contents or task revision verified. "
-                "Use read_handoff and exact Issue/PR evidence before acting.",
+        "legacy_inventory": {
+            "state": "unavailable",
+            "files": [],
+            "atomic_snapshot": False,
+            "authorizes_mutation": False,
+        },
+        "note": "No contents returned; no task revision or lease verified. "
+                "Use exact Issue/PR evidence before acting.",
     }
 
     def result(state: str) -> dict[str, Any]:
         status["state"] = state
         if state == "absent":
             status["freshness"] = "not_applicable"
+            status["legacy_inventory"]["state"] = "absent"
             stdout = "(no .ai-bridge directory)"
         elif state == "unavailable":
             stdout = "Handoff directory status unavailable"
@@ -2037,7 +2047,7 @@ def show_handoff_status(
             "handoff_status": status,
         }
 
-    # Never follow a symlinked handoff directory or enumerate arbitrary entries.
+    # Never follow a symlinked handoff directory or expose arbitrary entries.
     # Only a missing child of an opened, registered root is evidence of absence.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
@@ -2074,6 +2084,7 @@ def show_handoff_status(
                             "mtime_ns": observed.st_mtime_ns,
                         }
             status["files"] = files
+            status["legacy_inventory"] = observe_legacy_handoff_inventory(root_fd, bridge_fd)
             plan_state = files["current_plan"]["state"]
             if plan_state == "present":
                 status["freshness"] = "unbound"

@@ -168,11 +168,13 @@ class TestProjectHandoffStatus:
         assert result["stdout"] == "(no .ai-bridge directory)"
         assert result["handoff_status"]["state"] == "absent"
         assert result["handoff_status"]["authorizes_mutation"] is False
+        assert result["handoff_status"]["legacy_inventory"]["state"] == "absent"
 
         monkeypatch.setattr(tools, "_resolve_project", lambda _project: tmp_path / "gone")
         result = tools.show_handoff_status(None, "example")
         assert result["exit_code"] != 0
         assert result["handoff_status"]["state"] == "unavailable"
+        assert result["handoff_status"]["legacy_inventory"]["state"] == "unavailable"
         assert "no .ai-bridge" not in result["stdout"]
 
     def test_fixed_metadata_only_and_freshness_unbound(self, tmp_path, monkeypatch):
@@ -195,6 +197,109 @@ class TestProjectHandoffStatus:
         assert "PRIVATE" not in str(result)
         assert "other-private-file" not in str(result)
         assert str(tmp_path) not in str(result)
+
+    @pytest.mark.parametrize("with_status", [False, True])
+    def test_legacy_inventory_reports_exact_bounded_bytes(self, tmp_path, monkeypatch, with_status):
+        import hashlib
+
+        tools = self._tools(monkeypatch, tmp_path)
+        bridge = tmp_path / ".ai-bridge"
+        bridge.mkdir()
+        (bridge / "tasks").mkdir()
+        (bridge / "archive").mkdir()
+        raw = b"PRIVATE_PLAN\x00\xff"
+        (bridge / "current-plan.md").write_bytes(raw)
+        expected = [{
+            "path": ".ai-bridge/current-plan.md",
+            "size_bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }]
+        if with_status:
+            status_raw = b"PRIVATE_STATUS"
+            (bridge / "agent-status.md").write_bytes(status_raw)
+            expected.append({
+                "path": ".ai-bridge/agent-status.md",
+                "size_bytes": len(status_raw),
+                "sha256": hashlib.sha256(status_raw).hexdigest(),
+            })
+        result = tools.show_handoff_status(None, "example")
+        inventory = result["handoff_status"]["legacy_inventory"]
+        assert inventory["state"] == "observed"
+        assert inventory["files"] == expected
+        assert inventory["atomic_snapshot"] is False
+        assert inventory["authorizes_mutation"] is False
+        assert "PRIVATE" not in str(result)
+        assert str(tmp_path) not in str(result)
+        assert (bridge / "current-plan.md").read_bytes() == raw
+
+    @pytest.mark.parametrize("fault", [
+        "unknown", "task", "archive", "symlink", "hardlink", "oversize", "combined", "fifo",
+    ])
+    def test_legacy_inventory_fails_closed_without_partial_fingerprints(
+        self, tmp_path, monkeypatch, fault,
+    ):
+        import os
+
+        tools = self._tools(monkeypatch, tmp_path)
+        bridge = tmp_path / ".ai-bridge"
+        bridge.mkdir()
+        plan = bridge / "current-plan.md"
+        plan.write_bytes(b"PRIVATE_PLAN")
+        status = bridge / "agent-status.md"
+        if fault == "unknown":
+            (bridge / "PRIVATE_OTHER").write_bytes(b"secret")
+        elif fault in {"task", "archive"}:
+            (bridge / ("tasks" if fault == "task" else "archive") / "PRIVATE_TASK").mkdir(parents=True)
+        elif fault == "symlink":
+            status.symlink_to(plan)
+        elif fault == "hardlink":
+            status.hardlink_to(plan)
+        elif fault == "oversize":
+            status.write_bytes(b"x" * (256 * 1024 + 1))
+        elif fault == "combined":
+            status.write_bytes(b"x" * (256 * 1024))
+        else:
+            os.mkfifo(status)
+        result = tools.show_handoff_status(None, "example")
+        inventory = result["handoff_status"]["legacy_inventory"]
+        assert inventory["state"] == "blocked"
+        assert inventory["files"] == []
+        assert inventory["authorizes_mutation"] is False
+        assert "PRIVATE" not in str(result)
+        assert plan.read_bytes() == b"PRIVATE_PLAN"
+
+    @pytest.mark.parametrize("fault", ["replace_plan", "new_status", "replace_bridge"])
+    def test_legacy_inventory_refuses_changed_layout(self, tmp_path, monkeypatch, fault):
+        tools = self._tools(monkeypatch, tmp_path)
+        bridge = tmp_path / ".ai-bridge"
+        bridge.mkdir()
+        plan = bridge / "current-plan.md"
+        plan.write_bytes(b"PRIVATE_PLAN")
+        original_read = tools.os.read
+        changed = False
+
+        def change_after_read(fd, count):
+            nonlocal changed
+            chunk = original_read(fd, count)
+            if chunk == b"PRIVATE_PLAN" and not changed:
+                changed = True
+                if fault == "replace_plan":
+                    plan.unlink()
+                    plan.write_bytes(b"PRIVATE_REPLACEMENT")
+                elif fault == "new_status":
+                    (bridge / "agent-status.md").write_bytes(b"PRIVATE_STATUS")
+                else:
+                    bridge.rename(tmp_path / "old-bridge")
+                    bridge.mkdir()
+            return chunk
+
+        monkeypatch.setattr(tools.os, "read", change_after_read)
+        result = tools.show_handoff_status(None, "example")
+        inventory = result["handoff_status"]["legacy_inventory"]
+        assert changed
+        assert inventory["state"] == "blocked"
+        assert inventory["files"] == []
+        assert "PRIVATE" not in str(result)
 
     def test_symlink_directory_and_file_are_not_followed(self, tmp_path, monkeypatch):
         tools = self._tools(monkeypatch, tmp_path)
