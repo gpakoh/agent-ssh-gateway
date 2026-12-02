@@ -114,6 +114,36 @@ must complete MCP initialize and tools/list; from another VM the same
 unauthenticated request must still return 401. Clear both trust variables and
 recreate the private transport to revert to bearer-only access.
 
+## Optional private MCP macvlan
+
+The registry deploy script selects the fixed `docker/compose.private-mcp.example.yml`
+overlay when private MCP network settings are provided. In the operator-owned
+`docker/.env`, configure all three settings:
+
+```dotenv
+MCP_STREAMABLE_HTTP_MACVLAN_NETWORK=<existing-private-macvlan-name>
+MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP=<reserved-private-mcp-ipv4>
+MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS=<exact-client-ipv4>
+```
+
+The existing external network is reused; no Docker network is created. Only
+`mcp-server` joins it, retaining `internal_net`. The same server address is used
+for the static attachment and the trusted destination check. Both deploy and
+rollback retain the overlay. With all three settings absent the base stack is
+unchanged. A partial or invalid configuration is rejected before replacement.
+The trusted-IP policy requires the existing read-only `mcp_client` mode and
+`mcp_client_safe` profile; do not silently downgrade an existing write client.
+The bearer token remains required for other peers. Keep public OAuth unchanged.
+
+Before enabling, reserve the address outside the dynamic allocation pool and
+verify the host/switch or hypervisor enforces client IP/MAC anti-spoofing and
+restricts access to this endpoint. Preflight checks Docker IPAM and known
+container conflicts only, not offline hosts or network-level identity.
+After rollout verify both interfaces, the default route, a real MCP initialize
+from the designated client, rejection from another client, and the bearer and
+OAuth smoke tests. For a browser Origin, allow only its exact trusted extension
+origin in `MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS`, if required.
+
 ## Adding a New Private Value
 
 1. Add placeholder to `docker/.env.example` with descriptive comment

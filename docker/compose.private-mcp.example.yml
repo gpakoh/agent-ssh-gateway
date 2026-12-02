@@ -1,0 +1,13 @@
+# Opt-in existing private macvlan; never creates a network.
+# Reuses the exact destination address from the private auth policy.
+services:
+  mcp-server:
+    networks:
+      internal_net: {}
+      private_mcp_macvlan:
+        ipv4_address: ${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:?set private MCP address}
+
+networks:
+  private_mcp_macvlan:
+    external: true
+    name: ${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:?set existing private macvlan name}
