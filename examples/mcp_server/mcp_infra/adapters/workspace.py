@@ -645,7 +645,8 @@ def gateway_workspace_verify(
 
     Returns:
         Contract v1 dict with project_id, path, matches, current_hash,
-        file_exists.
+        file_exists and size_bytes (hashed byte count, null if unavailable).
+        Observation only; does not authorize mutation.
     """
     invalid_path = _workspace_relative_path_error("workspace_verify", relative_path)
     if invalid_path is not None:

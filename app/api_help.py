@@ -1916,7 +1916,7 @@ def build_api_help(request: Request) -> dict[str, Any]:
                         {
                             "endpoint": "POST /api/workspace/projects/{project_id}/files/verify",
                             "scope": "project:read",
-                            "description": "Check if a file's current SHA-256 matches an expected hash. Returns matches (bool, plural), current_hash, file_exists. No content returned.",
+                            "description": "Check if a file's current SHA-256 matches an expected hash. Returns matches (bool, plural), current_hash, file_exists, size_bytes (hashed byte count or null). No content returned. Not a mutation lease.",
                         },
                     ],
                 },
@@ -2013,7 +2013,7 @@ def build_api_help(request: Request) -> dict[str, Any]:
                     "notes": [
                         "Preview returns: before_hash, after_hash, diff, changed, size_before, size_after. No write occurs.",
                         "safe=True returns a receipt with: receipt_id, snapshot_id (null), operation, before_hash, after_hash, size_before, size_after, changed, verified, diff_summary.",
-                        "Verify returns: matches (plural, bool), current_hash, file_exists. Field is 'matches' not 'match'.",
+                        "Verify returns: matches (plural, bool), current_hash, file_exists, size_bytes (hashed byte count or null). Field is 'matches' not 'match'.",
                         "Rollback is NOT part of this workflow. Use SnapshotStore directly if rollback is needed.",
                     ],
                 },

@@ -553,6 +553,7 @@ def test_verify_match():
         "matches": True,
         "current_hash": "sha256:abc123",
         "file_exists": True,
+        "size_bytes": 17,
     }
     with patch(
         "examples.mcp_server.server._get_workspace_registry"
@@ -571,6 +572,7 @@ def test_verify_match():
     assert result["result"]["matches"] is True
     assert result["result"]["current_hash"] == "sha256:abc123"
     assert result["result"]["file_exists"] is True
+    assert result["result"]["size_bytes"] == 17
 
 
 @requires_server

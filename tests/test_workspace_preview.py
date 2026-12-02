@@ -306,6 +306,48 @@ class TestPreviewPatch:
 
 
 class TestVerify:
+    @pytest.mark.parametrize("raw", [b"", b"\x00\xff\x80\r\n", "тест".encode()])
+    @pytest.mark.parametrize("matching", [True, False])
+    def test_verify_size_binds_to_hashed_bytes(self, preview_workspace, raw, matching):
+        import hashlib
+
+        path = preview_workspace["project"] / "artifact.tgz"
+        path.write_bytes(raw)
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        result = project_file_verify(
+            "preview-project", "artifact.tgz",
+            digest if matching else "sha256:" + "0" * 64,
+            registry=preview_workspace["registry"],
+        )
+        assert result["current_hash"] == digest
+        assert result["size_bytes"] == len(raw)
+        assert result["matches"] is matching
+        assert path.read_bytes() == raw
+
+    def test_verify_unreadable_size_is_unknown(self, preview_workspace, monkeypatch):
+        from pathlib import Path
+
+        def denied(_path):
+            raise PermissionError("fixture")
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+        result = project_file_verify(
+            "preview-project", "README.md", "sha256:" + "0" * 64,
+            registry=preview_workspace["registry"],
+        )
+        assert result["file_exists"] is True
+        assert result["current_hash"] is None
+        assert result["size_bytes"] is None
+        assert result["verified"] is False
+
+    def test_verify_missing_size_is_unknown(self, preview_workspace):
+        result = project_file_verify(
+            "preview-project", "absent.tgz", "sha256:" + "0" * 64,
+            registry=preview_workspace["registry"],
+        )
+        assert result["file_exists"] is False
+        assert result["size_bytes"] is None
+
     def test_verify_matching_hash(self, preview_workspace):
         path = preview_workspace["project"] / "README.md"
         import hashlib
