@@ -2,6 +2,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,16 +63,37 @@ def test_first_rollout_raw_image_id_is_bound_to_the_actual_running_executor() ->
     assert 'validate_sshd_image_ref "$PREVIOUS_SSHD_IMAGE" "$RUNNING_SSHD_ID"' in text
     assert 'python3 "$ROOT/scripts/deploy_state.py" write "$STATE_DIR" "$1" "$2" "$3" "$DEPLOY_TAG"' in text
 
-def test_deploy_services_fail_closed_on_each_compose_up() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    deploy_fn = text.split("deploy_services() {", 1)[1].split("\n}", 1)[0]
-    compose_lines = [
-        line.strip()
-        for line in deploy_fn.splitlines()
-        if "run_compose_up $COMPOSE up -d --no-deps --no-build" in line
-    ]
-    assert len(compose_lines) == 4
-    assert all(line.endswith("|| return $?") for line in compose_lines)
+@pytest.mark.parametrize("target", ["mcp-server", "mcp-oauth", ""])
+@pytest.mark.parametrize("fail_at", [1, 2, 3, 4])
+def test_deploy_services_fail_closed_on_each_compose_up(target, fail_at) -> None:
+    deploy_fn = _extract_bash_function(DEPLOY.read_text(encoding="utf-8"), "deploy_services")
+    script = """
+set -euo pipefail
+COMPOSE=fake-compose
+PRIVATE_MCP_TARGET_OWNER="$1"
+FAIL_AT="$2"
+calls=0
+run_compose_up() {
+    calls=$((calls + 1))
+    printf '%s\\n' "${@: -1}"
+    if [ "$calls" -eq "$FAIL_AT" ]; then
+        return 37
+    fi
+}
+""" + deploy_fn + """
+rc=0
+deploy_services gateway mcp sshd || rc=$?
+exit "$rc"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "--", target, str(fail_at)],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    order = ["web-ssh-gateway", "agent-sshd", "mcp-server", "mcp-oauth"]
+    if target == "mcp-server":
+        order[-2:] = ["mcp-oauth", "mcp-server"]
+    assert result.returncode == 37
+    assert result.stdout.splitlines() == order[:fail_at]
 
 
 def test_compose_retry_is_bounded_to_exact_stop_exit_event_failure() -> None:

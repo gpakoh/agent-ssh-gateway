@@ -644,16 +644,35 @@ class TestMcpOauthIsPartOfTheDeployPipeline:
     the audit observed as "MCP runtime build_sha: unknown".
     """
 
-    def test_deploy_services_recreates_mcp_oauth(self):
-        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-        deploy_fn = text.split("deploy_services() {", 1)[1].split("\n}\n", 1)[0]
-        assert "up -d --no-deps --no-build mcp-oauth" in deploy_fn
-        # Must reuse the same MCP_SERVER_IMAGE as mcp-server, not a
-        # separate/undefined image var -- they share one image by design.
-        mcp_oauth_line = next(
-            line for line in deploy_fn.splitlines() if "up -d --no-deps --no-build mcp-oauth" in line
+    @staticmethod
+    def _observed_deploy(target):
+        source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        deploy_fn = "deploy_services() {" + source.split(
+            "deploy_services() {", 1
+        )[1].split("\n}\n", 1)[0] + "\n}\n"
+        script = """
+set -euo pipefail
+COMPOSE=fake-compose
+PRIVATE_MCP_TARGET_OWNER="$1"
+run_compose_up() {
+    printf '%s|%s|%s|%s\\n' "${@: -1}" "${MCP_SERVER_IMAGE:-}" "${SSH_GATEWAY_SSHD_IMAGE:-}" "${MCP_COMPOSE_RUNNER_IMAGE:-}"
+}
+""" + deploy_fn + 'deploy_services gateway-pinned mcp-pinned sshd-pinned\n'
+        result = subprocess.run(
+            ["bash", "-c", script, "--", target],
+            capture_output=True, text=True, check=True, timeout=10,
         )
-        assert "MCP_SERVER_IMAGE=" in mcp_oauth_line
+        return [line.split("|") for line in result.stdout.splitlines()]
+
+    @pytest.mark.parametrize("target", ["mcp-server", "mcp-oauth", ""])
+    def test_deploy_services_recreates_mcp_oauth(self, target):
+        rows = self._observed_deploy(target)
+        assert sorted(row[0] for row in rows) == [
+            "agent-sshd", "mcp-oauth", "mcp-server", "web-ssh-gateway",
+        ]
+        for row in rows:
+            if row[0] in {"mcp-oauth", "mcp-server"}:
+                assert row[1] == "mcp-pinned"
 
     def test_smoke_waits_for_mcp_oauth_health(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -664,14 +683,10 @@ class TestMcpOauthIsPartOfTheDeployPipeline:
         assert "verifier-sshd" not in text
         assert "MCP_VERIFIER_SSH_HOST" not in text
 
-    def test_deploy_pins_verifier_image_into_mcp_oauth_environment(self):
-        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-        deploy_fn = text.split("deploy_services() {", 1)[1].split("\n}", 1)[0]
-        oauth_line = next(
-            line for line in deploy_fn.splitlines() if "--no-build mcp-oauth" in line
-        )
-        assert 'SSH_GATEWAY_SSHD_IMAGE="$sshd_image"' in oauth_line
-        assert 'MCP_SERVER_IMAGE="$mcp_image"' in oauth_line
+    @pytest.mark.parametrize("target", ["mcp-server", "mcp-oauth", ""])
+    def test_deploy_pins_verifier_image_into_mcp_oauth_environment(self, target):
+        oauth = next(row for row in self._observed_deploy(target) if row[0] == "mcp-oauth")
+        assert oauth == ["mcp-oauth", "mcp-pinned", "sshd-pinned", "mcp-pinned"]
 
 
 class TestDeployVerifiesRunningProvenance:
