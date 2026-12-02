@@ -1428,6 +1428,7 @@ class TestVerifyFileEndpoint:
         assert data["matches"] is True
         assert data["current_hash"] == expected_hash
         assert data["file_exists"] is True
+        assert data["size_bytes"] == len(content)
 
     def test_verify_mismatch(self, write_ws):
         registry = _mock_registry(write_ws["project"])
@@ -1463,6 +1464,7 @@ class TestVerifyFileEndpoint:
         assert data["matches"] is False
         assert data["current_hash"] is None
         assert data["file_exists"] is False
+        assert data["size_bytes"] is None
 
     def test_verify_traversal(self, write_ws):
         registry = _mock_registry(write_ws["project"])

@@ -318,7 +318,9 @@ def project_file_verify(
         registry: optional WorkspaceRegistry instance.
 
     Returns:
-        Dict with project_id, path, matches, current_hash, file_exists.
+        Dict with project_id, path, matches, current_hash, file_exists and
+        size_bytes (length of the hashed bytes, or None if unavailable).
+        This is a read observation, not a mutation lease.
     """
     r = registry or get_registry()
     full = r._policy.validate_read(project_id, relative_path)
@@ -332,6 +334,7 @@ def project_file_verify(
             "matches": False,
             "verified": False,
             "current_hash": None,
+            "size_bytes": None,
             "expected_hash": expected_hash,
             "file_exists": False,
         }
@@ -347,6 +350,7 @@ def project_file_verify(
             "matches": False,
             "verified": False,
             "current_hash": None,
+            "size_bytes": None,
             "expected_hash": expected_hash,
             "file_exists": True,
         }
@@ -359,6 +363,7 @@ def project_file_verify(
         "matches": matches,
         "verified": matches,
         "current_hash": current_hash,
+        "size_bytes": len(raw),
         "expected_hash": expected_hash,
         "file_exists": True,
     }

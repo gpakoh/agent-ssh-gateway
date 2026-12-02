@@ -504,7 +504,8 @@ class SSHGatewayClient:
     ) -> dict:
         """Verify a file's current hash matches expected hash.
 
-        Returns matches, current_hash, file_exists.
+        Returns matches, current_hash, file_exists and size_bytes
+        (hashed byte count, None if unavailable). Not a mutation lease.
         """
         client = SSHGatewayClient(base_url)
         if api_key:
