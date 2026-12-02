@@ -77,6 +77,43 @@ Verifies:
   The control plane uses this only to recognize the repository identity; authenticated
   fetches are re-resolved through the Gitea API and do not reuse checkout credentials.
 
+## Private Streamable HTTP network authentication
+
+The private `mcp-server` transport retains its required bearer credential by
+default. A reviewed isolated network may optionally authorize exact direct
+clients without a bearer header. Configure **both** variables in the
+operator-owned `docker/.env` (never in tracked source):
+
+```dotenv
+MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS=
+MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP=
+MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS=
+```
+
+Supply a comma-separated list of exact RFC1918 IPv4 client addresses, the exact
+private IP assigned to the MCP container, and any exact browser-extension
+origin needed by the client. No CIDRs, wildcards, public IPs, or loopback
+addresses are accepted for network authentication. Requests must arrive on
+that destination and use its IP:port Host value. An explicit invalid bearer
+header, a forwarded-header request, or a request from another source still
+requires bearer authentication; Origin validation remains enabled. Uvicorn
+proxy-header processing is disabled when the feature is configured.
+
+This is network-based access, not device or user identity. Before enabling,
+enforce anti-spoofing and restrict access to the private MCP endpoint in the
+hypervisor/network firewall. Do not route or publish it externally. Keep the
+existing bearer credential, `mcp_client` mode and `mcp_client_safe` profile.
+Do not enable write mode. Public OAuth and SSE are unaffected.
+
+The generic Compose file does not create or attach a private macvlan.
+Assign the static IP through an operator-managed deployment overlay that is
+also used during every redeploy and rollback. A manual `docker network connect`
+does not persist across container replacement. Verify the default route
+remains on the original internal network. A smoke check from the trusted VM
+must complete MCP initialize and tools/list; from another VM the same
+unauthenticated request must still return 401. Clear both trust variables and
+recreate the private transport to revert to bearer-only access.
+
 ## Adding a New Private Value
 
 1. Add placeholder to `docker/.env.example` with descriptive comment
