@@ -125,6 +125,57 @@ def _check_layout(fd: int) -> None:
                 _reject("legacy handoff has unclassified evidence")
 
 
+def observe_legacy_handoff_inventory(root_fd: int, bridge_fd: int) -> dict[str, Any]:
+    """Observe the bounded legacy-only layout without exposing bytes or names of other work.
+
+    Reuse the archive's nofollow, owned-file and empty-task-root checks.
+    This is not a Git/PR/lease proof and never authorizes archival.
+    """
+    result: dict[str, Any] = {
+        "state": "blocked",
+        "files": [],
+        "atomic_snapshot": False,
+        "authorizes_mutation": False,
+    }
+
+    def identity(info: os.stat_result) -> tuple[int, int, int, int]:
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+    try:
+        before = os.fstat(bridge_fd)
+        _check_layout(bridge_fd)
+        names = ("current-plan.md", "agent-status.md")
+        snapshots = [(name, _snapshot(bridge_fd, name)) for name in names]
+        total = sum(len(item[0]) for _, item in snapshots if item is not None)
+        if total > _MAX_TOTAL_BYTES:
+            return result
+        files = []
+        for name, item in snapshots:
+            if item is None:
+                if _snapshot(bridge_fd, name) is not None:
+                    return result
+                continue
+            data, original = item
+            _require_exact_entry(bridge_fd, name, data, original)
+            files.append({
+                "path": f".ai-bridge/{name}",
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+        _check_layout(bridge_fd)
+        current = os.stat(".ai-bridge", dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or identity(current) != identity(before)
+            or identity(os.fstat(bridge_fd)) != identity(before)
+        ):
+            return result
+    except (clone.CandidateCloneError, OSError):
+        # No partial inventory, exception text, arbitrary entry names or paths.
+        return result
+    return {**result, "state": "observed", "files": files}
+
+
 def _require_archive_git_state(
     candidate: Path, expected_branch: str, expected_head_sha: str,
 ) -> None:

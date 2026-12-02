@@ -1661,7 +1661,12 @@ def gateway_write_handoff_plan(
 
 
 def gateway_show_handoff_status(project: str) -> dict[str, Any]:
-    """Observe fixed handoff metadata in the registered host workspace."""
+    """Observe fixed handoff metadata and bounded legacy file fingerprints.
+
+    legacy_inventory is read-only, non-atomic and not a mutation lease.
+    Unknown entries, nonempty task roots and unsafe files block inventory.
+    No file contents or arbitrary entry names are returned.
+    """
     return run_tool(
         tool="show_handoff_status",
         title="handoff status",
