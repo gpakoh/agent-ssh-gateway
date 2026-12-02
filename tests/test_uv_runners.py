@@ -2064,73 +2064,112 @@ class TestExecutionDurationMsConversion:
         assert result["result"]["execution_duration_ms"] == 1250
 
 
-class TestAsyncRunTestsReadonlyFallback:
-    """Regression (run_tests exit 2): async run_tests on a read-only
-    workspace must detect the broken venv upfront and submit the writable
-    temp-project script asynchronously instead of returning the job_id of a
-    plain `uv run --frozen` that dies before pytest (failed to remove
-    .venv/.lock on a read-only FS).
-    """
+@pytest.mark.parametrize("source_venv", ["absent", "dangling", "healthy"])
+@pytest.mark.parametrize("readonly", [False, True])
+def test_async_locked_suite_uses_primary_external_environment(
+    tmp_path, monkeypatch, trusted_verifier_root, source_venv, readonly,
+):
+    """Exercise the submitted shell, not a source-local venv heuristic."""
+    import subprocess
 
-    def _client(self, venv_ok: bool, fallback_job: str = "j-fallback"):
-        calls: list[tuple[str, str]] = []
+    from mcp_client_tools import _run_uv_tool
 
-        class FakeClient:
-            async_job_timeout = 3600
+    project = tmp_path / "locked-project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.0.0"\n', encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    if source_venv == "dangling":
+        (project / ".venv").symlink_to(tmp_path / "missing-venv")
+    elif source_venv == "healthy":
+        interpreter = project / ".venv/bin/python3"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        interpreter.chmod(0o755)
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project)
 
-            def execute_raw(self, cmd, **kw):
-                calls.append(("execute_raw", cmd))
-                if cmd == "command -v uv":
-                    return {"job_id": "j-check"}
-                if cmd.startswith("test -x "):
-                    return {"job_id": "j-probe"}
-                return {"job_id": "j-run"}
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    log = tmp_path / "uv.log"
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        "printf '%s|%s\\n' \"$UV_PROJECT_ENVIRONMENT\" \"$*\" >> \"$UV_LOG\"\n"
+        "if [ \"$1\" = sync ]; then\n"
+        "  mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "  touch \"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    captured = {}
+    calls = []
 
-            def wait_job(self, job_id, **kw):
-                if job_id == "j-check":
-                    return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
-                if job_id == "j-probe":
-                    return {
-                        "exit_code": 0 if venv_ok else 1,
-                        "stdout": "",
-                        "stderr": "",
-                    }
-                return {"exit_code": 0, "stdout": "", "stderr": ""}
+    class Client:
+        async_job_timeout = 3600
 
-            def execute_project_script_async(self, project, script):
-                calls.append(("execute_project_script_async", project))
-                return {"job_id": fallback_job}
+        def execute_raw(self, cmd, **kw):
+            calls.append(cmd)
+            if cmd == "command -v uv":
+                return {"job_id": "j-check"}
+            if cmd.startswith("test -x "):
+                return {"job_id": "j-probe"}
+            captured.update(kw)
+            return {"job_id": "j-run"}
 
-        return FakeClient(), calls
+        def wait_job(self, job_id, **kw):
+            if job_id == "j-check":
+                return {"exit_code": 0}
+            if job_id == "j-probe":
+                return {"exit_code": 1}
+            raise AssertionError("full suite must not be waited on")
 
-    def test_broken_venv_submits_fallback_script_async(self, monkeypatch):
-        from mcp_client_tools import _run_uv_tool
+        def execute_project_script_async(self, project, script):
+            return {"job_id": "j-fallback"}
 
-        monkeypatch.setattr(
-            "mcp_client_tools._resolve_project",
-            lambda _: Path("/project"),
-        )
-        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
-        client, calls = self._client(venv_ok=False)
+    if readonly:
+        project.chmod(0o555)
+    try:
+        if readonly and os.access(project, os.W_OK):
+            pytest.skip("read-only fixture requires nonroot")
         result = _run_uv_tool(
-            client,
-            "proj",
-            "pytest",
-            "run_tests",
-            target=["."],
-            async_submit=True,
+            Client(), "proj", "pytest", "run_tests", ["."], async_submit=True,
         )
+        assert result["result"]["job_id"] == "j-run"
+        assert calls == ["command -v uv", "sh"]
+        assert captured["timeout_s"] == Client.async_job_timeout
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["UV_LOG"] = str(log)
+        completed = subprocess.run(
+            ["sh"], input=captured["stdin"], env=env, text=True,
+            capture_output=True, timeout=20, check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        sync, run = log.read_text(encoding="utf-8").splitlines()
+        assert sync.startswith(str(trusted_verifier_root) + "/")
+        assert "fallback-u" not in sync
+        assert "|sync --frozen --all-extras" in sync
+        assert ("--no-install-project" in sync) == readonly
+        assert "|run --frozen --all-extras --no-sync" in run
+        assert "pytest" in run
+        assert (project / ".venv").is_symlink() == (source_venv == "dangling")
+        assert (project / ".venv").exists() == (source_venv == "healthy")
+        if source_venv == "healthy":
+            assert interpreter.read_text(encoding="utf-8") == "#!/bin/sh\nexit 0\n"
+            assert {entry.name for entry in interpreter.parent.iterdir()} == {"python3"}
+        assert {entry.name for entry in project.iterdir()} == (
+            {"pyproject.toml", "uv.lock", ".venv"} if source_venv != "absent"
+            else {"pyproject.toml", "uv.lock"}
+        )
+    finally:
+        project.chmod(0o755)
 
-        assert result["ok"] is True
-        assert result["result"]["status"] == "running"
-        assert result["result"]["job_id"] == "j-fallback"
-        assert any(
-            kind == "execute_project_script_async" for kind, _ in calls
-        ), "broken venv must submit the fallback script"
-        assert any(
-            "Read-only or unusable project venv detected" in w
-            for w in result["meta"].get("warnings", [])
-        )
+
+class TestAsyncRunTestsReadonlyFallback:
+    """No-lock fallback and async receipt/redaction contracts."""
 
     def test_missing_uv_lock_submits_fallback_script_async(self, monkeypatch, tmp_path):
         from mcp_client_tools import _run_uv_tool
@@ -2180,75 +2219,6 @@ class TestAsyncRunTestsReadonlyFallback:
         assert '--project "$SYNC_PROJECT" --no-sync' in captured["script"]
         assert any(kind == "execute_project_script_async" for kind, _ in calls)
         assert not any(cmd.startswith("test -x ") for kind, cmd in calls if kind == "execute_raw")
-
-    def test_broken_venv_fallback_script_contains_pytest(self, monkeypatch):
-        from mcp_client_tools import _run_uv_tool
-
-        monkeypatch.setattr(
-            "mcp_client_tools._resolve_project",
-            lambda _: Path("/project"),
-        )
-        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
-        captured: dict[str, str] = {}
-
-        class CapturingClient:
-            async_job_timeout = 3600
-
-            def execute_raw(self, cmd, **kw):
-                if cmd == "command -v uv":
-                    return {"job_id": "j-check"}
-                if cmd.startswith("test -x "):
-                    return {"job_id": "j-probe"}
-                return {"job_id": "j-run"}
-
-            def wait_job(self, job_id, **kw):
-                if job_id == "j-check":
-                    return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
-                if job_id == "j-probe":
-                    return {"exit_code": 1, "stdout": "", "stderr": ""}
-                return {"exit_code": 0, "stdout": "", "stderr": ""}
-
-            def execute_project_script_async(self, project, script):
-                captured["script"] = script
-                return {"job_id": "j-fallback"}
-
-        result = _run_uv_tool(
-            CapturingClient(),
-            "proj",
-            "pytest",
-            "run_tests",
-            target=["."],
-            async_submit=True,
-        )
-
-        assert result["result"]["job_id"] == "j-fallback"
-        assert "pytest" in captured["script"] and "uv run" in captured["script"]
-        assert '--project "$SYNC_PROJECT" --no-sync' in captured["script"]
-        assert "/var/lib/mcp-agent/verifier/" in captured["script"]
-        assert "/tmp/.mcp-test" not in captured["script"]
-
-    def test_healthy_venv_still_returns_plain_job_id(self, monkeypatch):
-        from mcp_client_tools import _run_uv_tool
-
-        monkeypatch.setattr(
-            "mcp_client_tools._resolve_project",
-            lambda _: Path("/project"),
-        )
-        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
-        client, calls = self._client(venv_ok=True)
-        result = _run_uv_tool(
-            client,
-            "proj",
-            "pytest",
-            "run_tests",
-            target=["."],
-            async_submit=True,
-        )
-
-        assert result["result"]["job_id"] == "j-run"
-        assert not any(
-            kind == "execute_project_script_async" for kind, _ in calls
-        ), "healthy venv must keep the plain uv run path"
 
     def test_async_submit_passes_redact_path_prefix(self, monkeypatch):
         """Regression (M8): an async_submit=True job only ever returns a

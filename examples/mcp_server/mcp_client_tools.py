@@ -1250,24 +1250,6 @@ def _build_readonly_fallback_script(
     return "\n".join(lines)
 
 
-def _venv_usable_on_target(client: Any, project_dir: str) -> bool:
-    """Probe whether the project venv is executable on the SSH target.
-
-    On read-only workspaces (e.g. the sshd container mounts the project
-    root ro while the venv points at a non-mounted base interpreter) the
-    venv is a dangling symlink: ``uv run --frozen`` would try to recreate
-    it, fail to remove ``.venv/.lock`` on the read-only FS and exit 2
-    before the tool ever runs. Detect that upfront so async runners can
-    fall back to the writable temp project instead.
-    """
-    probe = client.execute_raw(
-        f"test -x {shlex.quote(project_dir)}/.venv/bin/python3",
-        redact_path_prefix=project_dir,
-    )
-    raw = client.wait_job(probe["job_id"])
-    return raw.get("exit_code", 1) == 0
-
-
 def _project_has_uv_lock(project_dir: str | Path) -> bool:
     """Return True only when the project has a uv lockfile for --frozen runs."""
     return (Path(project_dir) / "uv.lock").is_file()
@@ -1473,41 +1455,31 @@ def _run_uv_tool(
         )
 
     if async_submit:
-        # Audit: run_tests over a full suite must not block on a sync wait
-        # that the gateway can outlive; return the job_id immediately and
-        # let the caller poll job_status/job_result.
-        # Regression: on read-only workspaces the project venv can be a
-        # dangling symlink (base interpreter not mounted). Plain
-        # `uv run --frozen` then dies with exit 2 (failed to remove
-        # .venv/.lock on a read-only FS) before the tool ever runs.
-        # Detect that upfront (before queuing the doomed job) and submit
-        # the writable temp-project script asynchronously so the async
-        # contract (job_id now, result later) still holds.
-        if tool_key == "pytest":
-            fallback_reason = None
-            if not _project_has_uv_lock(project_dir):
-                fallback_reason = "Project has no uv.lock for a frozen uv run"
-            elif not _venv_usable_on_target(client, str(project_dir)):
-                fallback_reason = "Read-only or unusable project venv detected"
-            if fallback_reason is not None:
-                script = _build_readonly_fallback_script(
-                    tool_key, str(project_dir), targets, timeout_seconds=deadline_s,
-                )
-                r2 = client.execute_project_script_async(project, script)
-                return tool_success(
-                    tool=tool_name,
-                    result={
-                        "job_id": r2.get("job_id"),
-                        "status": "running",
-                        "outcome": "started",
-                    },
-                    source="gateway",
-                    warnings=[
-                        f"{fallback_reason}: tests run in the writable "
-                        "server-owned verifier root; poll with "
-                        "gateway_job_status then gateway_job_result"
-                    ],
-                )
+        # Locked projects use the same primary external environment as
+        # run_pytest. A missing or dangling source-local .venv says nothing
+        # about that environment. The primary script decides whether to
+        # install the project under its existing lock and read-only checks.
+        # Keep the no-lock fallback: async callers cannot wait for a failed
+        # frozen sync and submit another job.
+        if tool_key == "pytest" and not _project_has_uv_lock(project_dir):
+            script = _build_readonly_fallback_script(
+                tool_key, str(project_dir), targets, timeout_seconds=deadline_s,
+            )
+            r2 = client.execute_project_script_async(project, script)
+            return tool_success(
+                tool=tool_name,
+                result={
+                    "job_id": r2.get("job_id"),
+                    "status": "running",
+                    "outcome": "started",
+                },
+                source="gateway",
+                warnings=[
+                    "Project has no uv.lock for a frozen uv run: tests run in the writable "
+                    "server-owned verifier root; poll with "
+                    "gateway_job_status then gateway_job_result"
+                ],
+            )
 
     result = client.execute_raw(
         "sh",
