@@ -145,9 +145,7 @@ def build_streamable_http_app(
     return module.mcp.streamable_http_app()
 
 
-# Positive allowlist, not the general safe-mode tool set: tests and probes
-# can execute project code or touch other services. IP trust only grants
-# inspection, never command execution, job/session access or mutation.
+# Positive default inspection allowlist, independent of the bearer registry.
 PRIVATE_INSPECTION_TOOLS = frozenset({
     "health", "project_list", "info", "read_file", "search_text", "find_files",
     "list_files", "tree", "list_tree", "git_status", "git_diff", "git_diff_stat",
@@ -161,18 +159,44 @@ PRIVATE_INSPECTION_TOOLS = frozenset({
 })
 
 
+# Developer is a bounded engineering tool surface, not unrestricted shell or
+# infrastructure administration. Existing tool-level policy still applies.
+PRIVATE_DEVELOPER_TOOLS = PRIVATE_INSPECTION_TOOLS | frozenset({
+    "git_write_capabilities", "working_directory", "remotes", "show_changes",
+    "show_file_diff", "prepare_candidate_clone", "git_add", "git_commit",
+    "git_create_branch", "git_fetch_ref", "git_refresh_branch_to_head",
+    "git_switch_existing_branch", "git_update_branch_by_merge", "git_push",
+    "workspace_file_write", "workspace_file_edit", "workspace_apply_patch",
+    "workspace_apply_tree", "apply_patch", "workspace_verify",
+    "run_tests", "run_lint", "run_compileall", "run_pytest", "run_ruff", "run_mypy",
+    "gitea_list_commit_statuses", "gitea_get_branch_protection",
+    "gitea_list_action_run_jobs", "gitea_list_action_jobs", "gitea_get_action_job_logs",
+    "gitea_list_workflows", "gitea_create_pull_request", "gitea_merge_pull_request",
+    "gitea_push_verified_commit", "gitea_rerun_action_run", "gitea_rerun_action_job",
+    "gitea_dispatch_workflow", "gitea_workflow_dispatch_status",
+    "gitea_close_pull_request", "gitea_delete_branch",
+    "coord_inbox", "coord_board", "coord_open", "coord_create", "coord_reply",
+    "coord_accept", "coord_update", "read_handoff", "write_handoff_plan",
+    "show_handoff_status", "todo_backlog_upsert",
+})
+
+
 def build_private_streamable_http_apps(
-    origins: frozenset[str], hosts: frozenset[str]
+    origins: frozenset[str], hosts: frozenset[str], profile: str = "readonly"
 ) -> tuple[Any, Any]:
     """Two independent SDK tool registries and session managers, one process."""
     from mcp.server.fastmcp import FastMCP
 
     module = _load_streamable_mcp()
     primary = module.mcp
-    private = FastMCP("agent-ssh-gateway-private-inspection", lifespan=module._mcp_lifespan)
-    # Reuse the registered audited callables, not arbitrary name dispatch.
+    if profile not in {"readonly", "developer", "full"}:
+        raise ConfigError("invalid private MCP client profile")
+    private = FastMCP(f"agent-ssh-gateway-private-{profile}", lifespan=module._mcp_lifespan)
+    allowed = PRIVATE_DEVELOPER_TOOLS if profile == "developer" else PRIVATE_INSPECTION_TOOLS
+    # Reuse only the live registered audited callables. Full never adds a
+    # tool unavailable to the bearer registry or disables its runtime gates.
     for tool in primary._tool_manager.list_tools():
-        if tool.name in PRIVATE_INSPECTION_TOOLS:
+        if profile == "full" or tool.name in allowed:
             private.add_tool(
                 tool.fn, name=tool.name, description=tool.description,
                 annotations=tool.annotations,

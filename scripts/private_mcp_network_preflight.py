@@ -15,6 +15,34 @@ PRIVATE_NETWORKS = tuple(
 )
 
 
+PROFILE_ENV = "MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE"
+NETWORK_VERIFIED_ENV = "MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED"
+PROFILE_NAMES = frozenset({"readonly", "developer", "full"})
+
+
+def resolve_private_client_profile(
+    peer_count: int, origins: frozenset[str], tool_mode: str
+) -> tuple[str, frozenset[str]]:
+    """Shared runtime/deploy validation; an operator assertion is not an identity proof."""
+    profile = os.environ.get(PROFILE_ENV, "readonly").strip()
+    if profile not in PROFILE_NAMES:
+        raise ValueError("invalid private MCP client profile")
+    if profile == "readonly":
+        return profile, origins
+    if tool_mode != "mcp_client_write":
+        raise ValueError("elevated private MCP profiles require mcp_client_write")
+    if peer_count != 1:
+        raise ValueError("elevated private MCP profiles require exactly one trusted client")
+    extension_origins = frozenset(
+        origin for origin in origins if re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
+    )
+    if len(extension_origins) != 1:
+        raise ValueError("elevated private MCP profiles require exactly one explicit Chromium extension Origin")
+    if os.environ.get(NETWORK_VERIFIED_ENV) != "true":
+        raise ValueError("elevated private MCP profile requires operator-verified network isolation and anti-spoofing")
+    return profile, extension_origins
+
+
 def private_address(value: str) -> ipaddress.IPv4Address:
     address = ipaddress.IPv4Address(value.strip())
     if not any(address in network for network in PRIVATE_NETWORKS):
@@ -71,6 +99,14 @@ def main() -> int:
             or os.environ.get("MCP_ACCESS_PROFILE", "mcp_client_safe") != "mcp_client_safe"
         ):
             raise ValueError("private MCP network trust requires a supported private mode, safe flag and mcp_client_safe")
+        origins = frozenset(
+            value.strip()
+            for value in os.environ.get("MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS", "").split(",")
+            if value.strip()
+        )
+        profile, _ = resolve_private_client_profile(
+            len(peers), origins, os.environ.get("MCP_GATEWAY_TOOL_MODE", "mcp_client").strip().lower()
+        )
         result = subprocess.run(
             ["docker", "network", "inspect", name],
             capture_output=True,
@@ -89,7 +125,7 @@ def main() -> int:
         else:
             print("Private MCP network preflight: NO-GO (invalid or unavailable configuration)", file=sys.stderr)
         return 1
-    print("Private MCP network preflight: OK (configuration only; operator anti-spoofing required)")
+    print(f"Private MCP network preflight: OK (profile={profile}; operator anti-spoofing required)")
     return 0
 
 

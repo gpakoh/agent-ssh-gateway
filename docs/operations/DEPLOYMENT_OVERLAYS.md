@@ -103,8 +103,9 @@ This is network-based access, not device or user identity. Before enabling,
 enforce anti-spoofing and restrict access to the private MCP endpoint in the
 hypervisor/network firewall. Do not route or publish it externally. Keep the
 existing bearer credential and `mcp_client_safe` profile. The bearer client
-may retain `mcp_client_write`; trusted clients use a separate inspection-only
-catalog and session manager. Public OAuth and SSE are unaffected.
+may retain `mcp_client_write`; trusted clients use a separate catalog and
+session manager. The default trusted profile is inspection-only. Public OAuth
+and SSE are unaffected.
 
 The generic Compose file does not create or attach a private macvlan.
 Assign the static IP through an operator-managed deployment overlay that is
@@ -134,8 +135,26 @@ rollback retain the overlay. With all three settings absent the base stack is
 unchanged. A partial or invalid configuration is rejected before replacement.
 The trusted-IP policy requires safe mode and the `mcp_client_safe` profile.
 The existing `mcp_client` or `mcp_client_write` bearer registry is unchanged.
-Trusted requests are routed to an independent MCP session manager with an
-explicit inspection-only tool allowlist (no commands, tests or mutations).
+Trusted requests are routed to an independent MCP session manager. Set
+`MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE` to choose the tool surface:
+
+- `readonly` (default): explicit inspection allowlist, no tests or mutations.
+- `developer`: bounded project engineering, candidate management, Git,
+  testing, PRs and CI tools; not arbitrary SSH or Docker administration.
+- `full`: exactly the currently registered bearer tool surface, not additional
+  permissions; all underlying tool policies and confirmation requirements remain.
+
+Both elevated profiles require `mcp_client_write`, exactly one trusted client,
+one exact Chromium extension Origin in `MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS`,
+and `MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED=true`. The latter is an
+operator assertion, not a measured network security property. Set it only after
+verifying anti-spoofing and endpoint access restrictions on the actual network,
+including other hosts and containers sharing the layer-2 segment. The elevated
+transport refuses requests without the exact extension Origin. Origin and IP
+are not cryptographic device authentication; a malicious process on a trusted
+machine can forge the Origin. Prefer bearer authentication for privileged
+access if isolation or client integrity cannot be established. Incomplete or
+invalid elevated configuration is rejected before container replacement.
 The bearer token remains required for other peers. Keep public OAuth unchanged.
 
 Before enabling, reserve the address outside the dynamic allocation pool and

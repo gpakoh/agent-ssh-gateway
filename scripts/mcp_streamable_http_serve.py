@@ -46,8 +46,10 @@ Env vars:
   MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS  optional exact RFC1918 IPv4 peers
   MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP   required with trusted peers;
                                            exact local private IPv4 address
+  MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE  readonly (default), developer, full
+  MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED  explicit operator assertion for elevated profiles
   MCP_CLIENT_SAFE_MODE                   must be "true"
-  MCP_GATEWAY_TOOL_MODE                   must be "mcp_client"
+  MCP_GATEWAY_TOOL_MODE                   mcp_client or mcp_client_write
 
 MCP_STREAMABLE_HTTP_BEARER_TOKEN is never logged or echoed back in
 responses.
@@ -100,6 +102,7 @@ from scripts.mcp_streamable_http_route_probe import (  # noqa: E402
 from scripts.mcp_streamable_http_route_probe import (  # noqa: E402
     build_streamable_http_app as _build_streamable_http_app,
 )
+from scripts.private_mcp_network_preflight import resolve_private_client_profile  # noqa: E402
 
 HEALTH_CHECK_PATH = "/healthz"
 HOST_ENV_VAR = "MCP_STREAMABLE_HTTP_HOST"
@@ -190,6 +193,7 @@ class PrivateClientAuthMiddleware(BearerAuthMiddleware):
         server: str,
         port: int,
         allowed_origins: frozenset[str],
+        profile: str = "readonly",
     ) -> None:
         super().__init__(app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
         self._private_app = private_app
@@ -197,6 +201,7 @@ class PrivateClientAuthMiddleware(BearerAuthMiddleware):
         self._server = (server, port)
         self._host = f"{server}:{port}".encode("ascii")
         self._origins = allowed_origins
+        self._profile = profile
 
     def _trusted(self, scope: dict) -> bool:
         if scope.get("type") != "http" or scope.get("path") != "/mcp":
@@ -216,14 +221,17 @@ class PrivateClientAuthMiddleware(BearerAuthMiddleware):
         if [value for key, value in headers if key == b"host"] != [self._host]:
             return False
         origins = [value.decode("latin-1") for key, value in headers if key == b"origin"]
-        return not origins or (len(origins) == 1 and origins[0] in self._origins)
+        return (not origins and self._profile == "readonly") or (
+            len(origins) == 1 and origins[0] in self._origins
+        )
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if self._trusted(scope):
             logging.getLogger("uvicorn.error").info(
-                "Private MCP network authentication: peer=%s method=%s",
+                "Private MCP network authentication: peer=%s method=%s profile=%s",
                 scope["client"][0],
                 scope["method"],
+                self._profile,
             )
             await self._private_app(scope, receive, send)
             return
@@ -266,11 +274,17 @@ def build_app() -> tuple[Any, str, int]:
     extra_allowed_origins = parse_allowed_origins()
 
     clients, private_server = resolve_trusted_clients(host)
+    try:
+        profile, private_origins = resolve_private_client_profile(
+            len(clients), extra_allowed_origins, os.environ.get("MCP_GATEWAY_TOOL_MODE", "").strip().lower()
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     if clients:
         from starlette.applications import Starlette  # noqa: PLC0415
 
         inner_app, private_app = build_private_streamable_http_apps(
-            extra_allowed_origins, frozenset({f"{private_server}:{port}"})
+            extra_allowed_origins, frozenset({f"{private_server}:{port}"}), profile
         )
 
         @asynccontextmanager
@@ -295,7 +309,8 @@ def build_app() -> tuple[Any, str, int]:
             clients=clients,
             server=private_server,
             port=port,
-            allowed_origins=extra_allowed_origins,
+            allowed_origins=private_origins,
+            profile=profile,
         )
     else:
         inner_app = build_inner_app(extra_allowed_origins)

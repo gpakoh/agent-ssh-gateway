@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.private_mcp_network_preflight import private_address, validate_network
+from scripts.private_mcp_network_preflight import (
+    NETWORK_VERIFIED_ENV,
+    PROFILE_ENV,
+    private_address,
+    resolve_private_client_profile,
+    validate_network,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ipaddress.IPv4Address("192.168.56.20")
@@ -72,6 +78,44 @@ def test_trusted_client_cannot_be_a_docker_endpoint(network):
     network["Containers"]["id"] = {"Name": "other", "IPv4Address": "192.168.56.10/24"}
     with pytest.raises(ValueError, match="trusted client"):
         validate_network(network, "existing-private", SERVER, PEERS)
+
+
+EXTENSION = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+
+def test_readonly_is_default(monkeypatch):
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    assert resolve_private_client_profile(2, frozenset(), "mcp_client") == ("readonly", frozenset())
+
+
+@pytest.mark.parametrize("profile", ["developer", "full"])
+def test_elevated_profile_requires_explicit_controls(monkeypatch, profile):
+    monkeypatch.setenv(PROFILE_ENV, profile)
+    monkeypatch.delenv(NETWORK_VERIFIED_ENV, raising=False)
+    origins = frozenset({EXTENSION, "http://localhost:3000"})
+    with pytest.raises(ValueError, match="network isolation"):
+        resolve_private_client_profile(1, origins, "mcp_client_write")
+    monkeypatch.setenv(NETWORK_VERIFIED_ENV, "true")
+    assert resolve_private_client_profile(1, origins, "mcp_client_write") == (
+        profile, frozenset({EXTENSION}),
+    )
+    for count, values, mode in [
+        (0, origins, "mcp_client_write"),
+        (2, origins, "mcp_client_write"),
+        (1, origins, "mcp_client"),
+        (1, frozenset(), "mcp_client_write"),
+        (1, frozenset({"chrome-extension://*"}), "mcp_client_write"),
+        (1, frozenset({EXTENSION, "chrome-extension://" + "b" * 32}), "mcp_client_write"),
+    ]:
+        with pytest.raises(ValueError):
+            resolve_private_client_profile(count, values, mode)
+
+
+@pytest.mark.parametrize("value", ["", "FULL", "admin", "*"])
+def test_unknown_profile_rejected(monkeypatch, value):
+    monkeypatch.setenv(PROFILE_ENV, value)
+    with pytest.raises(ValueError, match="invalid private MCP client profile"):
+        resolve_private_client_profile(1, frozenset({EXTENSION}), "mcp_client_write")
 
 
 def test_compose_uses_existing_network_and_env_address():
