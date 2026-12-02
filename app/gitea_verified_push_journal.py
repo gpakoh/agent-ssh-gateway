@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from app.gitea_operation_lock_observation import observe_operation_lock
+from app.gitea_push_diagnostics import safe_transport_failure
 from app.gitea_workflow_dispatch import (
     HASH,
     KEY,
@@ -114,7 +115,17 @@ def _read(root: Path, key: str) -> dict[str, Any] | None:
         if record["phase"] == "terminal":
             if (
                 not isinstance(terminal, dict)
-                or set(terminal) != _TERMINAL_FIELDS
+                or set(terminal) not in (_TERMINAL_FIELDS, _TERMINAL_FIELDS | {"transport_failure"})
+                or (
+                    "transport_failure" in terminal
+                    and (
+                        safe_transport_failure(terminal["transport_failure"]) is None
+                        or terminal["ok"] is not False
+                        or terminal["error_code"] != "MUTATION_OUTCOME_UNKNOWN"
+                        or terminal["mutation_started"] is not True
+                        or terminal["mutation_occurred"] is not None
+                    )
+                )
                 or type(terminal["ok"]) is not bool
                 or (
                     terminal["error_code"] is not None
@@ -177,7 +188,16 @@ def _terminal(result: dict[str, Any], head: str) -> dict[str, Any]:
     started = details.get("mutation_started")
     if ok and outcome in {"completed", "completed_after_ambiguous_response"}:
         started = True
+    transport_failure = safe_transport_failure(details.get("transport_failure"))
+    transport_details = (
+        {"transport_failure": transport_failure}
+        if not ok and error_code == "MUTATION_OUTCOME_UNKNOWN"
+        and started is True and details.get("mutation_occurred") is None
+        and transport_failure is not None
+        else {}
+    )
     return {
+        **transport_details,
         "ok": ok,
         "error_code": error_code,
         "outcome": outcome,

@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from app.gitea_push_diagnostics import safe_transport_failure
 from examples.mcp_client_remote.fleet.shared import validate_repo_owner_or_name
 from examples.mcp_server.registered_source_clone import (
     RegisteredSourceCloneError,
@@ -40,6 +41,10 @@ class ManagedGitMutationError(ManagedGitError):
     process times out or exits non-zero, so callers must reconcile the remote
     postcondition before deciding whether a retry is safe.
     """
+
+    def __init__(self, message: str, *, transport_failure: object = None) -> None:
+        super().__init__(message)
+        self.transport_failure = safe_transport_failure(transport_failure)
 
 
 def validate_feature_branch(branch: str) -> str:
@@ -218,12 +223,16 @@ def push_exact_sha(
                 env=auth_env,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ManagedGitMutationError("managed Git push did not complete") from exc
+            kind = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "os_error"
+            raise ManagedGitMutationError(
+                "managed Git push did not complete", transport_failure={"kind": kind}
+            ) from exc
         if pushed.returncode != 0:
             # Never surface raw stdout/stderr: Git can echo remote URLs and auth
             # diagnostics. The caller gets only a stable, credential-free error.
             raise ManagedGitMutationError(
-                f"managed Git push failed with exit code {pushed.returncode}"
+                f"managed Git push failed with exit code {pushed.returncode}",
+                transport_failure={"kind": "nonzero_exit", "exit_code": pushed.returncode},
             )
 
 

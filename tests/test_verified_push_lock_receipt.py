@@ -169,3 +169,63 @@ def test_missing_receipt_does_not_create_lock_or_journal(tmp_path):
     assert "operation_lock_observation" not in view
     _no_authority(view)
     assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        {"kind": "private-token"},
+        {"kind": "timeout", "stderr": "private-token"},
+        {"kind": "nonzero_exit", "exit_code": True},
+        {"kind": "nonzero_exit", "exit_code": 0},
+        {"kind": "nonzero_exit", "exit_code": 256},
+        {"kind": ["timeout"]},
+        {"kind": "os_error", "exit_code": 128},
+    ],
+)
+def test_unknown_receipt_omits_unsafe_diagnostics_and_refuses_tampered_record(tmp_path, diagnostic):
+    import json
+
+    async def scenario():
+        root = tmp_path / "journal"
+        calls = 0
+
+        async def invoke(before_dispatch):
+            nonlocal calls
+            calls += 1
+            before_dispatch("c" * 32)
+            return {
+                "ok": False,
+                "error": {
+                    "code": "MUTATION_OUTCOME_UNKNOWN",
+                    "details": {
+                        "mutation_started": True,
+                        "mutation_occurred": None,
+                        "transport_failure": diagnostic,
+                    },
+                },
+            }
+
+        args = _args(root, invoke)
+        await journal.verified_push_with_receipt(**args)
+        receipt = root / (digest(KEY) + ".json")
+        view = await journal.verified_push_with_receipt(**{**args, "receipt_only": True})
+        assert view["state"] == "terminal"
+        assert "transport_failure" not in view
+        assert "private-token" not in receipt.read_text(encoding="utf-8")
+        _no_authority(view)
+        # Simulate a malformed durable observation. No repair, retry or read
+        # of arbitrary diagnostic bytes is permitted.
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        record["terminal"]["transport_failure"] = diagnostic
+        receipt.write_text(json.dumps(record), encoding="utf-8")
+        saved = receipt.read_bytes()
+        for receipt_only in (True, False):
+            with pytest.raises(journal.PushJournalError) as denied:
+                await journal.verified_push_with_receipt(**{**args, "receipt_only": receipt_only})
+            assert denied.value.code == "RECEIPT_UNAVAILABLE"
+            assert "private-token" not in str(denied.value)
+        assert calls == 1
+        assert receipt.read_bytes() == saved
+
+    asyncio.run(scenario())

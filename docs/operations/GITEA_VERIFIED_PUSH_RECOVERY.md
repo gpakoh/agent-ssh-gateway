@@ -59,6 +59,14 @@ write does not undo a verified publication, convert unknown into a retry
 lease, or change an independently proven pre-transport failure. A successful
 terminal append records the observation, not an atomic receive-pack receipt.
 
+When a managed Git subprocess fails and the exact remote postcondition is
+unproven, the outcome event and error details can include `transport_failure`:
+`{"kind":"timeout"}`, `{"kind":"os_error"}`, or
+`{"kind":"nonzero_exit","exit_code":128}` (the numeric code is the actual
+subprocess observation). These bounded categories contain no raw stderr,
+paths, credentials, or remote messages. They do not prove receive-pack
+nonapplication, even for an OS error. Unknown failures omit the field.
+
 For an unkeyed request whose entire response is lost, only an authorized
 operator may inspect Gateway audit records by exact owner/ref/SHA and incident
 time. Missing terminal evidence or a present intent **does not prove the
@@ -92,7 +100,12 @@ the following observed receipt states:
 - `dispatching`: pre-transport intent was recorded, actual remote effect
   remains unknown without terminal evidence.
 - `terminal`: the saved typed result, including the audit intent ID,
-  exact observed head if any, and audit outcome persistence flag.
+  exact observed head if any, and audit outcome persistence flag. When available
+  for an unknown managed-push outcome, the same bounded `transport_failure`
+  is saved and returned without replay. Older receipts remain readable; a
+  pre-diagnostics server may fail closed with `RECEIPT_UNAVAILABLE` on a newer
+  diagnostic-bearing receipt after rollback. Preserve it and restore a
+  compatible reader; never delete it or retry the mutation.
 
 The receipt is historical, not a fresh remote-ref attestation:
 `current_remote_state_verified=false`, `authorizes_mutation=false` and

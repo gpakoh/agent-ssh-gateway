@@ -8861,8 +8861,17 @@ async def _gitea_push_verified_commit_impl(
                 )
             )
             if reconciliation_outcome != "success" or remote_branch is None:
-                audit_outcome_persisted = _record_verified_push_outcome(audit_metadata, "remote_postcondition_unproven")
+                transport_details = (
+                    {"transport_failure": mutation_error.transport_failure}
+                    if isinstance(mutation_error, ManagedGitMutationError)
+                    and mutation_error.transport_failure is not None
+                    else {}
+                )
+                audit_outcome_persisted = _record_verified_push_outcome(
+                    {**audit_metadata, **transport_details}, "remote_postcondition_unproven"
+                )
                 details = {
+                    **transport_details,
                     "audit_intent_id": audit_intent_id,
                     "audit_outcome_persisted": audit_outcome_persisted,
                     "phase": "push_postcondition",
