@@ -417,6 +417,8 @@ def private_env(monkeypatch):
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE", raising=False)
+    monkeypatch.delenv("MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED", raising=False)
     return serve
 
 
@@ -515,10 +517,14 @@ class TestPrivateNetworkAuthentication:
         assert private_env.main() == 0
         assert observed["proxy_headers"] is False
 
-    def test_write_mode_keeps_separate_inspection_catalog_and_sessions(self, private_env, monkeypatch):
+    @pytest.mark.parametrize("profile", ["readonly", "developer", "full"])
+    def test_write_mode_keeps_separate_profile_catalogs_and_sessions(self, private_env, monkeypatch, profile):
         import json
 
         monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE", profile)
+        if profile != "readonly":
+            monkeypatch.setenv("MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED", "true")
         app, _, _ = private_env.build_app()
         with _direct_client(app) as client:
             def rpc(headers, method, params=None, request_id=1):
@@ -556,15 +562,47 @@ class TestPrivateNetworkAuthentication:
             bearer_tools = decode(rpc(bearer, "tools/list"))["result"]["tools"]
             direct_names = {tool["name"] for tool in direct_tools}
             bearer_names = {tool["name"] for tool in bearer_tools}
-            from scripts.mcp_streamable_http_route_probe import PRIVATE_INSPECTION_TOOLS
+            from scripts.mcp_streamable_http_route_probe import (
+                PRIVATE_DEVELOPER_TOOLS,
+                PRIVATE_INSPECTION_TOOLS,
+            )
             assert {"health", "read_file", "git_status"} <= direct_names
-            assert direct_names <= PRIVATE_INSPECTION_TOOLS
-            assert {"git_commit", "workspace_file_write", "execute_argv", "run_pytest"} <= bearer_names
-            assert not direct_names.intersection({"git_commit", "workspace_file_write", "execute_argv", "run_pytest"})
-            denied = decode(rpc(direct, "tools/call", {"name": "git_commit", "arguments": {}}))
-            assert denied.get("error") or denied["result"]["isError"]
+            write_tools = {"git_commit", "workspace_file_write", "execute_argv", "run_pytest"}
+            assert write_tools <= bearer_names
+            if profile == "readonly":
+                assert direct_names == bearer_names & PRIVATE_INSPECTION_TOOLS
+                assert not direct_names.intersection(write_tools)
+                denied = decode(rpc(direct, "tools/call", {"name": "git_commit", "arguments": {}}))
+                assert denied.get("error") or denied["result"]["isError"]
+            elif profile == "developer":
+                assert direct_names == bearer_names & PRIVATE_DEVELOPER_TOOLS
+                assert {"git_commit", "workspace_file_write", "run_pytest"} <= direct_names
+                assert "execute_argv" not in direct_names
+                denied = decode(rpc(direct, "tools/call", {"name": "execute_argv", "arguments": {}}))
+                assert denied.get("error") or denied["result"]["isError"]
+            else:
+                assert direct_names == bearer_names
+                assert {tool["name"]: tool["inputSchema"] for tool in direct_tools} == {
+                    tool["name"]: tool["inputSchema"] for tool in bearer_tools
+                }
+            if profile != "readonly":
+                without_origin = {k: v for k, v in direct.items() if k != "origin"}
+                assert rpc(without_origin, "tools/list").status_code == 401
+                assert rpc({**direct, "origin": "http://localhost:3000"}, "tools/list").status_code == 401
+                assert rpc({**direct, "x-forwarded-for": PRIVATE_PEER}, "tools/list").status_code == 401
+                other = _direct_client(app, peer="192.168.56.11")
+                assert other.post("/mcp", headers=direct, json={
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/list",
+                }).status_code == 401
             assert rpc({**direct, "mcp-session-id": bearer["mcp-session-id"]}, "tools/list").status_code == 404
             assert rpc({**bearer, "mcp-session-id": direct["mcp-session-id"]}, "tools/list").status_code == 404
+
+    @pytest.mark.parametrize("profile", ["developer", "full"])
+    def test_elevated_profile_requires_operator_network_gate(self, private_env, monkeypatch, profile):
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE", profile)
+        with pytest.raises(ConfigError, match="network isolation"):
+            private_env.build_app()
 
     def test_real_mcp_initialize_on_private_host(self, private_env):
         app, _, _ = private_env.build_app()

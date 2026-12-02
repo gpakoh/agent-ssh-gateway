@@ -145,7 +145,8 @@ esac
 PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"
 if [ -n "$PRIVATE_MCP_NETWORK" ] ||
    [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS:-}" ] ||
-   [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:-}" ]; then
+   [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:-}" ] ||
+   [ "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE:-readonly}" != "readonly" ]; then
   python3 "$ROOT/scripts/private_mcp_network_preflight.py" || exit 1
   COMPOSE="$COMPOSE -f docker/compose.private-mcp.example.yml"
   if ! $COMPOSE config -q >/dev/null 2>&1; then
