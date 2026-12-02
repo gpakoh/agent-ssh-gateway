@@ -41,6 +41,9 @@ from examples.mcp_server.candidate_file_discard import (
 from examples.mcp_server.candidate_file_discard import (
     discard_untracked_candidate_files as _discard_untracked_candidate_files,
 )
+from examples.mcp_server.candidate_file_discard import (
+    preserve_active_delivery_plan as _preserve_active_delivery_plan,
+)
 from examples.mcp_server.candidate_orphan_finalize import (
     candidate_orphan_finalize as _candidate_orphan_finalize,
 )
@@ -1742,6 +1745,212 @@ async def candidate_discard_untracked_file(
     )
 
 
+async def _prove_active_delivery_pr(
+    *, token: str, owner: str, repo: str, branch: str, local_head: str,
+    pull_number: int, pull_head: str, base_branch: str, base_sha: str,
+) -> None:
+    """Prove exactly one permitted open PR, never exempt a whole branch."""
+    from examples.mcp_server.mcp_infra.adapters.remote import (
+        _same_gitea_repo_from_pr_head,
+        _server_gitea_client,
+    )
+
+    def reject() -> None:
+        raise CandidateCloneError(
+            "WORKSPACE_CONTENDED", "exact active delivery PR identity or references changed",
+            details={"reference_check": "active_delivery_pr", "pull_number": pull_number},
+        )
+
+    def verify(pr: Any) -> None:
+        if not isinstance(pr, dict):
+            reject()
+        if pr.get("number") != pull_number or pr.get("state") != "open" or pr.get("merged") is not False:
+            reject()
+        for key, ref, sha in (("head", branch, pull_head), ("base", base_branch, base_sha)):
+            side = pr.get(key)
+            if (
+                not isinstance(side, dict)
+                or side.get("ref") != ref or side.get("sha") != sha
+                or _same_gitea_repo_from_pr_head(side, owner=owner, repo=repo) is not True
+            ):
+                reject()
+
+    async with _server_gitea_client()(token) as client:
+        verify(await client.get_pull_request(owner, repo, pull_number))
+        seen = False
+        for page in range(1, 21):
+            rows = await client.list_pull_requests(owner, repo, state="open", limit=50, page=page)
+            if not isinstance(rows, list) or len(rows) > 50:
+                reject()
+            for pr in rows:
+                if not isinstance(pr, dict):
+                    reject()
+                if pr.get("number") == pull_number:
+                    if seen:
+                        reject()
+                    verify(pr)
+                    seen = True
+                    continue
+                head = pr.get("head")
+                if not isinstance(head, dict):
+                    reject()
+                ref, sha = head.get("ref"), head.get("sha")
+                if not isinstance(ref, str) or not isinstance(sha, str):
+                    reject()
+                if ref != branch and not (
+                    (not ref or ref.startswith("refs/pull/")) and sha in {local_head, pull_head}
+                ):
+                    continue
+                if _same_gitea_repo_from_pr_head(head, owner=owner, repo=repo) is not False:
+                    reject()
+            if len(rows) < 50:
+                break
+        else:
+            reject()
+        if not seen:
+            reject()
+        for ref, sha in ((branch, pull_head), (base_branch, base_sha)):
+            info = await client.get_branch(owner, repo, ref)
+            if not isinstance(info, dict) or info.get("name") != ref:
+                reject()
+            commit = info.get("commit")
+            if not isinstance(commit, dict) or commit.get("id") != sha:
+                reject()
+        verify(await client.get_pull_request(owner, repo, pull_number))
+
+
+async def candidate_preserve_delivery_plan(
+    project_id: str,
+    expected_head_sha: str,
+    expected_branch: str,
+    expected_source_project: str,
+    expected_index_sha256: str,
+    expected_status_sha256: str,
+    expected_sha256: str,
+    expected_size: int,
+    pull_number: int,
+    expected_pull_head_sha: str,
+    expected_pull_base_sha: str,
+    expected_pull_base_branch: str,
+    acknowledge: bool = False,
+) -> dict[str, Any]:
+    """Archive a sole inactive legacy plan while preserving its exact open PR.
+
+    Acknowledge=true attests external write planes are quiescent. Requires
+    exact candidate/index/status/plan and same-repo PR head/base identities. The remote head and base must be local
+    ancestors. No arbitrary path, PR/ref mutation, or candidate deletion.
+    A partial/unknown receipt requires reconciliation, never blind retry.
+    """
+    tool = "candidate_preserve_delivery_plan"
+
+    async def _run() -> dict[str, Any]:
+        if acknowledge is not True:
+            return tool_error(tool=tool, code="POLICY_DENIED",
+                              message="Explicit acknowledge=true required for delivery plan preservation.")
+        try:
+            source_project, source_root = _resolve_project(expected_source_project)
+            config_dir = _resolve_registry_config_dir()
+            journal_root = _journal_root_for_project("workspace-registry", config_dir)
+        except _ProjectResolutionError:
+            return tool_error(tool=tool, code="PROJECT_NOT_FOUND", message="Source project unavailable.")
+        except ValueError:
+            return tool_error(tool=tool, code="INVALID_INPUT", message="Registry journal is misconfigured.")
+
+        evidence = {
+            "project_id": project_id, "source_project": source_project,
+            "branch": expected_branch, "head": expected_head_sha,
+            "index_sha256": expected_index_sha256, "status_sha256": expected_status_sha256,
+            "plan_sha256": expected_sha256, "plan_size": expected_size,
+            "pull_number": pull_number, "pull_head": expected_pull_head_sha,
+            "pull_base": expected_pull_base_sha, "pull_base_branch": expected_pull_base_branch,
+            "correlation_id": uuid.uuid4().hex,
+        }
+        owner_loop = asyncio.get_running_loop()
+        audit_written = False
+
+        async def prove() -> None:
+            try:
+                _user, url, token = _resolve_trusted_remote(source_root)
+                _host, owner, repo = _parse_gitea_remote(url)
+            except (ManagedSourceBundleError, RuntimeError, ValueError) as exc:
+                raise CandidateCloneError("CHECK_FAILED", "trusted source Git identity unavailable") from exc
+            remote_identity = {"remote_host": _host, "remote_owner": owner, "remote_repo": repo}
+            if audit_written and any(evidence.get(k) != v for k, v in remote_identity.items()):
+                raise CandidateCloneError("CHECK_FAILED", "trusted source Git identity changed during preservation")
+            evidence.update(remote_identity)
+            await _prove_active_delivery_pr(
+                token=token, owner=owner, repo=repo, branch=expected_branch, local_head=expected_head_sha,
+                pull_number=pull_number, pull_head=expected_pull_head_sha,
+                base_branch=expected_pull_base_branch, base_sha=expected_pull_base_sha,
+            )
+            fleet = await get_fleet_runtime()
+            if fleet is None:
+                raise CandidateCloneError("CHECK_FAILED", "fleet state unavailable; preservation refused")
+            snapshot = await fleet.fleet_status(
+                job_status_fn=lambda job: server_attr("get_gateway_client")().job_status(job)
+            )
+            counts, leases = snapshot.get("counts"), snapshot.get("leases")
+            if (
+                not isinstance(counts, dict) or not counts
+                or any(type(v) is not int or v != 0 for v in counts.values())
+                or not isinstance(leases, list) or leases
+            ):
+                raise CandidateCloneError(
+                    "WORKSPACE_CONTENDED", "active or unverified fleet task/lease prevents preservation",
+                )
+
+        def guard() -> None:
+            nonlocal audit_written
+            proof = asyncio.run_coroutine_threadsafe(prove(), owner_loop)
+            try:
+                proof.result(timeout=60)
+            except CandidateCloneError:
+                proof.cancel()
+                raise
+            except Exception as exc:
+                proof.cancel()
+                raise CandidateCloneError(
+                    "CHECK_FAILED", "active delivery references cannot be verified",
+                    retryable=True, details={"error_class": type(exc).__name__},
+                ) from exc
+            if not audit_written:
+                try:
+                    server_attr("get_audit_logger")().append_required(McpAuditEvent(
+                        event_type="mcp.candidate_delivery_plan_preservation_intent",
+                        tool=tool, action=tool, decision="allow",
+                        reason="exact inactive legacy plan; preserve active delivery PR",
+                        metadata=evidence,
+                    ))
+                except AuditWriteError as exc:
+                    raise CandidateCloneError("AUDIT_UNAVAILABLE", "required preservation audit unavailable") from exc
+                audit_written = True
+
+        try:
+            with cleanup_remote_resolution_scope():
+                receipt = await asyncio.to_thread(
+                    _preserve_active_delivery_plan,
+                    project_id, source_project, expected_branch, expected_head_sha,
+                    expected_index_sha256, expected_status_sha256, expected_sha256, expected_size,
+                    pull_number, expected_pull_head_sha, expected_pull_base_sha, expected_pull_base_branch,
+                    config_dir=config_dir, journal_root=journal_root, reference_guard=guard,
+                )
+        except CandidateCloneError as exc:
+            return tool_error(tool=tool, code=exc.code, message=exc.message,
+                              retryable=exc.retryable, details=exc.details)
+        try:
+            server_attr("get_audit_logger")().append(McpAuditEvent(
+                event_type="mcp.candidate_delivery_plan_preservation_success",
+                tool=tool, action=tool, decision="allow", reason="legacy plan durably preserved",
+                metadata={**evidence, "archive_id": receipt["archive_id"], "operation_id": receipt["operation_id"]},
+            ))
+        except Exception:
+            pass
+        return tool_success(tool=tool, result=receipt, success_text="Preserved legacy delivery plan.")
+
+    return await run_tool_async(tool=tool, title="Preserve active delivery plan", fn=_run,
+                                success_text="Preserved legacy delivery plan.")
+
+
 async def candidate_discard_untracked_files(
     project_id: str,
     expected_head_sha: str,
@@ -2360,6 +2569,9 @@ def register_all() -> None:
     register_tool("candidate_discard_untracked_file")(
         instrumented("candidate_discard_untracked_file")(candidate_discard_untracked_file)
     )
+    register_tool("candidate_preserve_delivery_plan")(
+        instrumented("candidate_preserve_delivery_plan")(candidate_preserve_delivery_plan)
+    )
     register_tool("candidate_discard_untracked_files")(
         instrumented("candidate_discard_untracked_files")(candidate_discard_untracked_files)
     )
@@ -2386,6 +2598,7 @@ __all__ = [
     "candidate_archive_terminal_legacy_handoff",
     "candidate_cleanup",
     "candidate_discard_untracked_file",
+    "candidate_preserve_delivery_plan",
     "candidate_discard_untracked_files",
     "candidate_cleanup_abort_legacy_prepared",
     "candidate_orphan_finalize",

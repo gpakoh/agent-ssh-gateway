@@ -252,7 +252,8 @@ async def test_sync_mcp_tool_worker_is_joined_on_anyio_cancellation(
 
 
 @pytest.mark.asyncio
-async def test_batch_discard_excludes_other_real_mcp_invocations(monkeypatch):
+@pytest.mark.parametrize("maintenance_tool", ["candidate_discard_untracked_files", "candidate_preserve_delivery_plan"])
+async def test_batch_discard_excludes_other_real_mcp_invocations(monkeypatch, maintenance_tool):
     """Both directions of the maintenance admission must be fail-closed."""
     import threading
 
@@ -273,7 +274,7 @@ async def test_batch_discard_excludes_other_real_mcp_invocations(monkeypatch):
         writer_entered.set()
         return {"ok": writer_release.wait(3.0), "result": {}}
 
-    @tool_registry.register_tool("candidate_discard_untracked_files")
+    @tool_registry.register_tool(maintenance_tool)
     async def batch() -> dict:
         invoked.append("batch")
         batch_entered.set()
@@ -293,7 +294,7 @@ async def test_batch_discard_excludes_other_real_mcp_invocations(monkeypatch):
     try:
         assert await asyncio.to_thread(writer_entered.wait, 2.0)
         denied = await asyncio.wait_for(
-            isolated.call_tool("candidate_discard_untracked_files", {}), 0.8,
+            isolated.call_tool(maintenance_tool, {}), 0.8,
         )
         assert denied.isError is True
         assert denied.structuredContent["error"]["code"] == "WORKSPACE_CONTENDED"
@@ -302,10 +303,10 @@ async def test_batch_discard_excludes_other_real_mcp_invocations(monkeypatch):
         writer_release.set()
         await asyncio.wait_for(pending, 3.0)
 
-    cleanup = asyncio.create_task(isolated.call_tool("candidate_discard_untracked_files", {}))
+    cleanup = asyncio.create_task(isolated.call_tool(maintenance_tool, {}))
     try:
         await asyncio.wait_for(batch_entered.wait(), 2.0)
-        for name in ("workspace_file_edit", "gitea_push_verified_commit", "candidate_discard_untracked_files"):
+        for name in ("workspace_file_edit", "gitea_push_verified_commit", maintenance_tool):
             denied = await asyncio.wait_for(isolated.call_tool(name, {}), 0.8)
             assert denied.isError is True
             assert denied.structuredContent["error"]["code"] == "WORKSPACE_CONTENDED"

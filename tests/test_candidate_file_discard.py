@@ -34,6 +34,118 @@ def _setup(registry_fixture, monkeypatch, *, content: bytes = b"abandoned scratc
     return root, path, params
 
 
+def _delivery_plan_setup(registry_fixture, monkeypatch):
+    from tests.test_candidate_clone import _git
+
+    root, plan, params = _setup_legacy_plan(registry_fixture, monkeypatch)
+    remote_head = params["expected_head_sha"]
+    _git(root, "commit", "--allow-empty", "-m", "unpublished delivery commit")
+    params["expected_head_sha"] = _git(root, "rev-parse", "HEAD")
+    params.pop("relative_path")
+    params.update(
+        expected_index_sha256=hashlib.sha256(subprocess.check_output(
+            ["git", "ls-files", "--stage", "-z"], cwd=root,
+        )).hexdigest(),
+        expected_status_sha256=hashlib.sha256(subprocess.check_output(
+            ["git", "status", "--porcelain=v1"], cwd=root,
+        )).hexdigest(),
+        pull_number=176,
+        expected_pull_head_sha=remote_head,
+        expected_pull_base_sha=remote_head,
+        expected_pull_base_branch="master",
+    )
+    return root, plan, params
+
+
+def test_delivery_plan_preservation_binds_exact_pr_and_preserves_source(registry_fixture, monkeypatch):
+    import json
+
+    from examples.mcp_server import candidate_file_discard as module
+    from tests.test_candidate_clone import _git
+
+    root, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    original = plan.read_bytes()
+    checks = []
+    params["reference_guard"] = lambda: checks.append(True)
+    receipt = module.preserve_active_delivery_plan(**params)
+    assert receipt["preserved"] is True
+    assert receipt["pull_number"] == 176
+    assert receipt["expected_pull_head_sha"] == params["expected_pull_head_sha"]
+    assert checks == [True, True, True]
+    assert not plan.exists()
+    assert _git(root, "rev-parse", "HEAD") == params["expected_head_sha"]
+    assert _git(root, "status", "--porcelain") == ""
+    archives = params["journal_root"] / "candidate-file-archive"
+    assert (archives / (receipt["archive_id"] + ".blob")).read_bytes() == original
+    identity = json.loads((archives / (receipt["operation_id"] + ".blob")).read_bytes())
+    assert identity["pull_number"] == 176
+    assert identity["head"] == params["expected_head_sha"]
+    assert identity["archive_id"] == receipt["archive_id"]
+    assert identity["expected_pull_base_sha"] == params["expected_pull_base_sha"]
+    # Recreated byte-identical plan is not permission to replay the operation.
+    plan.write_bytes(original)
+    with pytest.raises(CandidateCloneError) as error:
+        module.preserve_active_delivery_plan(**params)
+    assert error.value.retryable is False
+    assert error.value.details["operation_id"] == receipt["operation_id"]
+    assert plan.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["index", "status", "head", "base", "extra", "ignored", "active", "lock"])
+def test_delivery_plan_preservation_rejects_unproven_local_state(registry_fixture, monkeypatch, change):
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    if change == "index":
+        params["expected_index_sha256"] = "0" * 64
+    elif change == "status":
+        params["expected_status_sha256"] = "0" * 64
+    elif change == "head":
+        params["expected_pull_head_sha"] = "0" * 40
+    elif change == "base":
+        params["expected_pull_base_sha"] = "0" * 40
+    elif change == "extra":
+        (root / "extra.txt").write_bytes(b"keep")
+    elif change == "ignored":
+        (root / ".git" / "info" / "exclude").write_text(".ai-bridge/agent-status.md\n")
+        (plan.parent / "agent-status.md").write_bytes(b"keep")
+    elif change == "active":
+        (plan.parent / "tasks").mkdir(exist_ok=True)
+        (plan.parent / "tasks" / "active.json").write_bytes(b"keep")
+    else:
+        (root / ".git" / "index.lock").write_bytes(b"other")
+    with pytest.raises(CandidateCloneError):
+        module.preserve_active_delivery_plan(**params)
+    assert plan.read_bytes() == b"abandoned scratch\n"
+    assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
+@pytest.mark.parametrize("failure", ["remote_second", "remote_third", "archive_third", "new_status_third"])
+def test_delivery_plan_preservation_fails_closed_after_archive(registry_fixture, monkeypatch, failure):
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, plan, params = _delivery_plan_setup(registry_fixture, monkeypatch)
+    original = plan.read_bytes()
+    checks = []
+
+    def guard():
+        checks.append(True)
+        if failure == "remote_second" and len(checks) == 2 or failure == "remote_third" and len(checks) == 3:
+            raise CandidateCloneError("CHECK_FAILED", "remote PR changed")
+        if failure == "archive_third" and len(checks) == 3:
+            for archive in (params["journal_root"] / "candidate-file-archive").glob("*.blob"):
+                archive.unlink()
+        if failure == "new_status_third" and len(checks) == 3:
+            (plan.parent / "agent-status.md").write_bytes(b"new work")
+
+    params["reference_guard"] = guard
+    with pytest.raises(CandidateCloneError) as error:
+        module.preserve_active_delivery_plan(**params)
+    assert error.value.retryable is False
+    assert plan.read_bytes() == original
+    assert not list(plan.parent.glob(".mcp-discard-*"))
+
+
 def test_discard_single_exact_untracked_file_preserves_durable_archive(registry_fixture, monkeypatch):
     root, path, params = _setup(registry_fixture, monkeypatch)
     before = (root / ".git" / "mcp-candidate-clone.json").read_bytes()

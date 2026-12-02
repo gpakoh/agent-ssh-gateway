@@ -55,7 +55,7 @@ live tool and archive acceptance after successful CI, merge and deployment.
 
 ## Exact untracked batch (#1012)
 
-The separate `candidate_discard_untracked_files` action accepts 2–8 files
+The separate `candidate_discard_untracked_files` action accepts 2–16 files
 (up to 8 MiB each, 16 MiB combined). The original single-file action, including
 its 1 MiB limit and legacy handoff exception, is unchanged. The new action is
 write-mode only and requires BOTH `mcp:repo` and `mcp:admin`.
@@ -135,9 +135,43 @@ also hold shared candidate admission for the full write/recovery lifetime, inclu
 creation, rollback and cleanup. Contention is retryable and leaves both the
 target bytes and pending journal untouched.
 
-**Scope boundary:** the open-PR prohibition remains in force. These gates
-exclude concurrent registered MCP invocations within one process and the
-participating file APIs across processes, not arbitrary REST endpoints, SSH
-commands, pre-existing detached jobs, external Gitea clients, or host-side
-writers. Exact file-only quiescence for an active PR still needs a reviewed
-lease across those remaining write planes.
+**Scope boundary:** the ordinary single and batch discard open-PR
+prohibition remains in force. The separate operation below is not a general
+exception to either action.
+
+## Preserve an inactive legacy plan for an exact open delivery PR (#1082)
+
+`candidate_preserve_delivery_plan` is a separate write/admin-only action.
+It accepts no path: only `.ai-bridge/current-plan.md` is eligible, with
+no other handoff files, populated task/archive directories or dirty source.
+Supply `acknowledge=true`, exact candidate ID/source/branch/HEAD,
+index and status SHA256 from fresh info, plan SHA256 and size (at most 1 MiB),
+the exact open PR number, remote head SHA, base SHA and base branch.
+The candidate must contain both remote commits as local ancestors.
+The server resolves the trusted source repository itself. It proves the
+same-repository PR's head and base, current remote branch tips, and absence
+of other conflicting open PR references using bounded scans. It requires
+authoritative zero fleet counts/leases and mandatory intent audit. These
+checks run three times, including after quarantine and before final unlink.
+
+The operation holds exclusive MCP invocation admission, cooperative candidate
+directory admission and the real Git index interlock. It persists an exact
+operation record (including PR identities and quarantine name) and the plan
+bytes in the private candidate-file archive before moving the original.
+It revalidates the record and archive before quarantine and final unlink.
+A durable completion receipt binds the operation and archive IDs; the PR,
+Git refs, commits, index and source files are not changed. No candidate
+cleanup or subsequent push is authorized by this receipt.
+
+On partial/unknown results, preserve all archive/quarantine evidence and
+reconcile the exact operation ID. Restoration never overwrites a newly
+created original. Do not retry an uncertain operation or delete its lock.
+Ordinary discard and terminal handoff archival retain their existing guards.
+
+These gates exclude concurrent registered MCP invocations within one process
+and participating file APIs across processes, not arbitrary REST endpoints,
+SSH commands, pre-existing detached jobs, external Gitea clients or host-side
+writers. The caller must ensure those external write planes are quiescent.
+The remote and filesystem proofs are repeated observations, not an atomic
+cross-system lease. A live client catalog refresh and owner-side exact
+candidate acceptance are required separately from source CI.
