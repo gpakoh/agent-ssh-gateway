@@ -274,6 +274,39 @@ def test_legacy_plan_rechecks_idle_evidence_after_archive(registry_fixture, monk
     assert (plan.parent / "tasks" / "late").is_dir()
 
 
+@pytest.mark.parametrize("fault", ["missing", "changed", "symlink", "unsafe_mode"])
+def test_legacy_plan_requires_durable_archive_after_final_reference_guard(
+    registry_fixture, monkeypatch, tmp_path, fault,
+):
+    _, plan, params = _setup_legacy_plan(registry_fixture, monkeypatch)
+    before = plan.read_bytes()
+    calls = []
+
+    def guard():
+        calls.append(True)
+        if len(calls) != 2:
+            return
+        archive = next((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+        if fault == "missing":
+            archive.unlink()
+        elif fault == "changed":
+            archive.write_bytes(b"x" * len(before))
+        elif fault == "symlink":
+            target = tmp_path / "replacement"
+            target.write_bytes(before)
+            archive.unlink()
+            archive.symlink_to(target)
+        else:
+            archive.chmod(0o644)
+
+    params["reference_guard"] = guard
+    with pytest.raises(CandidateCloneError):
+        discard_untracked_candidate_file(**params)
+    assert calls == [True, True]
+    assert plan.read_bytes() == before
+    assert not list(plan.parent.glob(".mcp-discard-*"))
+
+
 def test_discard_refuses_unsafe_archive_directory_without_deleting_file(
     registry_fixture, monkeypatch, tmp_path
 ):
@@ -739,6 +772,37 @@ def test_batch_late_reference_restores_originals(registry_fixture, monkeypatch, 
     assert second.read_bytes() == b"second"
     assert not list(first.parent.glob(".mcp-discard-*"))
     assert len(calls) == deny_at
+
+
+@pytest.mark.parametrize("guard_number", [2, 3])
+@pytest.mark.parametrize("target", ["plan", "file"])
+def test_batch_requires_durable_archive_after_reference_guard(
+    registry_fixture, monkeypatch, guard_number, target,
+):
+    from examples.mcp_server import candidate_file_discard as module
+
+    _, first, second, params = _setup_batch(registry_fixture, monkeypatch, second_content=b"second")
+    calls = []
+
+    def guard():
+        calls.append(True)
+        if len(calls) != guard_number:
+            return
+        archive_root = params["journal_root"] / "candidate-file-archive"
+        archive = next(
+            p for p in archive_root.glob("*.blob")
+            if (p.read_bytes().startswith(b"{") if target == "plan" else p.read_bytes() == b"second")
+        )
+        archive.unlink()
+
+    params["reference_guard"] = guard
+    with pytest.raises(CandidateCloneError) as error:
+        module.discard_untracked_candidate_files(**params)
+    assert error.value.retryable is False
+    assert error.value.details["removed"] == []
+    assert first.read_bytes() == b"abandoned scratch\n"
+    assert second.read_bytes() == b"second"
+    assert not list(first.parent.glob(".mcp-discard-*"))
 
 
 def test_batch_unlink_failure_has_partial_receipt_and_retains_archive(registry_fixture, monkeypatch):
