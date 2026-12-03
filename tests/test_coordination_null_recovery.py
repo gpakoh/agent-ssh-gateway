@@ -137,3 +137,116 @@ def test_later_retry_requires_same_issue_version() -> None:
 def test_preview_drift_no_complete_result() -> None:
     client = Client([None, [COMMENT]], [ISSUE, {**ISSUE, "state": "closed"}])
     assert run(client, partial=True)[1:3] == (True, "issue_changed_during_scan")
+
+
+class PageBoundaryClient:
+    """Provider returns null for an empty page at an exact page boundary."""
+
+    def __init__(self, mode: str = "normal") -> None:
+        self.mode = mode
+        self.issue = ISSUE
+        self.calls: list[tuple[int, int]] = []
+        self.reads = 0
+        self.rows = [*SERVICES[:49], {**COMMENT, "id": 50}]
+
+    async def list_issue_timeline(
+        self, owner: str, repo: str, number: int, *, limit: int, page: int,
+    ) -> Any:
+        self.calls.append((limit, page))
+        rows = self.rows
+        if limit != 50:
+            if self.mode == "persistent_null":
+                return None
+            if self.mode == "malformed":
+                return {"not": "a page"}
+            if self.mode == "changed_comment":
+                rows = [*rows[:-1], {**rows[-1], "body": "edited"}]
+            if self.mode == "missing_comment":
+                rows = rows[:-1]
+            if self.mode == "duplicate":
+                rows = [*rows[:-1], rows[0]]
+        start = (page - 1) * limit
+        return rows[start:start + limit] or None
+
+    async def get_issue(self, owner: str, repo: str, number: int) -> Any:
+        self.reads += 1
+        if self.mode == "issue_drift" and self.reads >= 3:
+            return {**self.issue, "updated_at": "changed"}
+        return self.issue
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_counted_terminal_null_repagination(partial: bool) -> None:
+    client = PageBoundaryClient()
+    result = asyncio.run(_issue_timeline_comment_pages(
+        client, "o", "r", 5, ISSUE, allow_partial=partial, max_pages=3,
+    ))
+    assert result[:3] == ([client.rows[-1]], False, None)
+    assert client.calls == [(50, 1), (50, 2), (50, 2), (49, 1), (49, 2)]
+    assert client.reads == 3
+
+
+@pytest.mark.parametrize("mode", [
+    "persistent_null", "changed_comment", "missing_comment", "duplicate",
+    "issue_drift", "malformed",
+])
+@pytest.mark.parametrize("partial", [False, True])
+def test_repagination_never_accepts_unverified_snapshot(mode: str, partial: bool) -> None:
+    client = PageBoundaryClient(mode)
+    if partial:
+        result = asyncio.run(_issue_timeline_comment_pages(
+            client, "o", "r", 5, ISSUE, allow_partial=True, max_pages=3,
+        ))
+        assert result[:3] == (
+            [client.rows[-1]], True, "unverifiable_null_timeline_page",
+        )
+    else:
+        with pytest.raises(CoordinationOutcomeUnknown, match="null"):
+            asyncio.run(_issue_timeline_comment_pages(
+                client, "o", "r", 5, ISSUE, allow_partial=False, max_pages=3,
+            ))
+    assert client.calls[:4] == [(50, 1), (50, 2), (50, 2), (49, 1)]
+    assert len(client.calls) <= 6
+
+
+def test_repagination_not_admitted_when_count_is_incomplete() -> None:
+    client = PageBoundaryClient()
+    client.issue = {**ISSUE, "comments": 2}
+    result = asyncio.run(_issue_timeline_comment_pages(
+        client, "o", "r", 5, client.issue, allow_partial=True, max_pages=3,
+    ))
+    assert result[1:3] == (True, "unverifiable_null_timeline_page")
+    assert client.calls == [(50, 1), (50, 2), (50, 2)]
+    assert client.reads == 1
+
+
+def test_repagination_respects_page_bound() -> None:
+    client = PageBoundaryClient()
+    # Exactly 100 events: the initial scan reaches the two-page preview bound
+    # without encountering null. It must not broaden that ordinary scan.
+    client.rows = [
+        *[{"id": n, "type": "label"} for n in range(1, 100)],
+        {**COMMENT, "id": 100},
+    ]
+    result = asyncio.run(_issue_timeline_comment_pages(
+        client, "o", "r", 5, ISSUE, allow_partial=True, max_pages=2,
+    ))
+    assert result[1:3] == (True, "bounded_comment_window")
+    assert client.calls == [(50, 1), (50, 2)]
+    assert client.reads == 0
+
+
+def test_repagination_recovers_long_counted_history() -> None:
+    client = PageBoundaryClient()
+    client.rows = [
+        *[{"id": n, "type": "label"} for n in range(1, 100)],
+        {**COMMENT, "id": 100},
+    ]
+    result = asyncio.run(_issue_timeline_comment_pages(
+        client, "o", "r", 5, ISSUE, allow_partial=False, max_pages=3,
+    ))
+    assert result == ([client.rows[-1]], False, None, 6)
+    assert client.calls == [
+        (50, 1), (50, 2), (50, 3), (50, 3),
+        (49, 1), (49, 2), (49, 3),
+    ]

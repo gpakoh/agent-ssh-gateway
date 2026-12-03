@@ -6,6 +6,7 @@ thread state. Coordination markers are data, not executable instructions.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -32,12 +33,22 @@ _MAX_PAGES = 10
 # reads. Never use the truncated UI scan to decide whether a POST is safe.
 _WRITE_MAX_PAGES = 100
 # Allow one recovery read per affected page, with a small scan-wide budget.
-# A persistently null page still fails closed; do not retry any mutation.
+# Never accept null as exhaustion of a nonempty history; a counted terminal
+# prefix may be independently scanned once with a different page size.
 _TIMELINE_NULL_RETRY_BUDGET = 3
 
 
 class CoordinationOutcomeUnknown(RuntimeError):
     """A Gitea mutation crossed the call boundary without proven outcome."""
+
+
+class _NullTimelinePage(CoordinationOutcomeUnknown):
+    """Internal failure carrying only the already validated comment prefix."""
+
+    def __init__(self, comments: list[dict[str, Any]], pages_read: int) -> None:
+        super().__init__("Gitea timeline returned null with unverified comment history")
+        self.comments = comments
+        self.pages_read = pages_read
 
 
 def validate_key(value: str) -> str:
@@ -162,7 +173,7 @@ async def _pages(
 
 async def _timeline_comment_pages(
     fetch: Any, *, max_pages: int = 2, allow_partial: bool = True,
-    verified_no_comments: bool = False,
+    verified_no_comments: bool = False, page_size: int = _PAGE_SIZE,
 ) -> tuple[list[dict[str, Any]], bool, str | None, int]:
     """Page Gitea TIMELINE events, then select only ordinary user comments.
 
@@ -187,10 +198,8 @@ async def _timeline_comment_pages(
             elif allow_partial:
                 return comments, True, "unverifiable_null_timeline_page", page
             else:
-                raise CoordinationOutcomeUnknown(
-                    "Gitea timeline returned null with unverified comment history"
-                )
-        if not isinstance(rows, list) or len(rows) > _PAGE_SIZE or any(
+                raise _NullTimelinePage(comments, page)
+        if not isinstance(rows, list) or len(rows) > page_size or any(
             not isinstance(row, dict) for row in rows
         ):
             raise ValueError("Gitea timeline returned invalid rows")
@@ -242,15 +251,15 @@ async def _timeline_comment_pages(
             if allow_partial:
                 return comments, True, reason, page
             raise CoordinationOutcomeUnknown(
-                f"collection exceeds bounded {max_pages * _PAGE_SIZE}-row "
+                f"collection exceeds bounded {max_pages * page_size}-row "
                 f"reconciliation window or Gitea timeline cursor is invalid ({reason})"
             )
-        if len(rows) < _PAGE_SIZE:
+        if len(rows) < page_size:
             return comments, False, None, page
     if allow_partial:
         return comments, True, "bounded_comment_window", max_pages
     raise CoordinationOutcomeUnknown(
-        f"collection exceeds bounded {max_pages * _PAGE_SIZE}-row reconciliation window"
+        f"collection exceeds bounded {max_pages * page_size}-row reconciliation window"
     )
 
 
@@ -324,7 +333,7 @@ async def _issue_timeline_comment_pages(
     client: Any, owner: str, repo: str, number: int, issue: dict[str, Any], *,
     max_pages: int = 2, allow_partial: bool = True,
 ) -> tuple[list[dict[str, Any]], bool, str | None, int]:
-    """Retry distinct unexpected null pages under bounded, unchanged Issue evidence."""
+    """Retry null reads; independently re-page a counted terminal prefix once."""
     initial_version = tuple(issue.get(key) for key in _ISSUE_VERSION_FIELDS)
     count = issue.get("comments")
     issue_id = issue.get("id")
@@ -336,6 +345,7 @@ async def _issue_timeline_comment_pages(
         and isinstance(updated_at, str) and bool(updated_at.strip())
     )
     retries = 0
+    repeated_null = False
 
     async def unchanged() -> bool:
         current = await client.get_issue(owner, repo, number)
@@ -346,20 +356,65 @@ async def _issue_timeline_comment_pages(
         )
 
     async def fetch(page: int) -> Any:
-        nonlocal retries
+        nonlocal retries, repeated_null
+        repeated_null = False
         rows = await client.list_issue_timeline(owner, repo, number, limit=_PAGE_SIZE, page=page)
         if rows is not None or not can_retry or retries >= _TIMELINE_NULL_RETRY_BUDGET:
             return rows
         retries += 1
         if not await unchanged():
             return None
-        return await client.list_issue_timeline(owner, repo, number, limit=_PAGE_SIZE, page=page)
+        rows = await client.list_issue_timeline(owner, repo, number, limit=_PAGE_SIZE, page=page)
+        repeated_null = rows is None
+        return rows
 
-    result = await _timeline_comment_pages(
-        fetch, max_pages=max_pages, allow_partial=allow_partial,
-        verified_no_comments=type(count) is int and count == 0,
-    )
-    comments, truncated, _, pages_read = result
+    async def recover_terminal_null(
+        comments: list[dict[str, Any]], pages_read: int,
+    ) -> tuple[list[dict[str, Any]], bool, str | None, int] | None:
+        # A null may represent an empty page after an exactly full page.
+        # Neither the null nor the Issue count alone proves exhaustion.
+        # Only a second complete, normal scan of the same comments can do so.
+        if (
+            not repeated_null or not can_retry or pages_read < 2
+            or len(comments) != count or not await unchanged()
+        ):
+            return None
+        prefix = copy.deepcopy(comments)
+        page_size = _PAGE_SIZE - 1
+
+        async def fetch_alternate(page: int) -> Any:
+            return await client.list_issue_timeline(
+                owner, repo, number, limit=page_size, page=page,
+            )
+
+        try:
+            alternate, truncated, _, alternate_pages = await _timeline_comment_pages(
+                fetch_alternate, max_pages=min(max_pages, pages_read + 1),
+                allow_partial=True, page_size=page_size,
+            )
+        except ValueError:
+            # Malformed alternate responses cannot replace the original
+            # incomplete observation or authorize a strict operation.
+            return None
+        if truncated or alternate != prefix or not await unchanged():
+            return None
+        return alternate, False, None, pages_read + alternate_pages
+
+    try:
+        result = await _timeline_comment_pages(
+            fetch, max_pages=max_pages, allow_partial=allow_partial,
+            verified_no_comments=type(count) is int and count == 0,
+        )
+    except _NullTimelinePage as exc:
+        recovered = await recover_terminal_null(exc.comments, exc.pages_read)
+        if recovered is not None:
+            return recovered
+        raise
+    comments, truncated, incomplete_reason, pages_read = result
+    if truncated and incomplete_reason == "unverifiable_null_timeline_page":
+        recovered = await recover_terminal_null(comments, pages_read)
+        if recovered is not None:
+            return recovered
     if retries and not truncated:
         reason = None
         if type(count) is not int or count != len(comments):
