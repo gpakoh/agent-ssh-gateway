@@ -512,6 +512,44 @@ def _build_uv_argv(tool: str, project_dir: str, targets: list[str]) -> list[str]
     return uv_args + ["--directory", project_dir, "--"] + cmd + ["--"] + validated
 
 
+def _verifier_check_execution(tool: str, run: str) -> list[str]:
+    """Run one check with coverage data isolated from the real checkout.
+
+    pytest-cov erases its data file at startup. The existing per-project
+    lock protects verifier state, but cannot make source-local coverage
+    data writable. Use a fresh private directory for each pytest invocation,
+    including an inherited COVERAGE_FILE or project-configured data_file.
+    This is check-local data, not a cross-run coverage accumulation API.
+    """
+    phase = 'echo "VERIFIER_CHECK_PHASE: execute" >&2'
+    if tool != "pytest":
+        return [phase, "verifier_uv " + run + " 2>&1"]
+    return [
+        'COVERAGE_RUN_DIR=$(mktemp -d "$PPROJ/coverage.XXXXXXXX") || '
+        '{ echo "VERIFIER_BOOTSTRAP_FAILED: coverage directory unavailable" >&2; exit 90; }',
+        'COVERAGE_RUN_ID=$(stat -c "%d:%i" "$COVERAGE_RUN_DIR") || exit 90',
+        'export COVERAGE_FILE="$COVERAGE_RUN_DIR/.coverage"',
+        phase,
+        # Capture the result only AFTER dispatch. Never overwrite an
+        # inherited check environment variable before the child starts.
+        "if verifier_uv " + run + " 2>&1; then",
+        '  _MCP_COVERAGE_CHECK_STATUS=0',
+        "else",
+        '  _MCP_COVERAGE_CHECK_STATUS=$?',
+        "fi",
+        # Normal completion permits narrow cleanup of this invocation's data.
+        # Timeout/signalled jobs may still have lock-owning descendants.
+        # Preserve their directory for existing verifier lifecycle cleanup.
+        'if [ "$_MCP_COVERAGE_CHECK_STATUS" -ne 124 ] && [ "$_MCP_COVERAGE_CHECK_STATUS" -lt 128 ] && '
+        '[ ! -L "$COVERAGE_RUN_DIR" ] && '
+        '[ "$(stat -c "%d:%i" "$COVERAGE_RUN_DIR" 2>/dev/null || true)" = "$COVERAGE_RUN_ID" ]; then',
+        '  rm -f -- "$COVERAGE_FILE" "$COVERAGE_FILE".* 2>/dev/null || true',
+        '  rmdir -- "$COVERAGE_RUN_DIR" 2>/dev/null || true',
+        'fi',
+        'exit "$_MCP_COVERAGE_CHECK_STATUS"',
+    ]
+
+
 def _build_primary_script(
     tool: str, project_dir: str, targets: list[str], *, timeout_seconds: int = _VERIFIER_CHILD_SECONDS
 ) -> str:
@@ -573,11 +611,10 @@ def _build_primary_script(
             f"uv run --frozen --all-extras --no-sync --directory {shlex.quote(proj)} -- "
             f"{cmd_s} {cache_s} -- {target_args}"
         )
-    lines.append('echo "VERIFIER_CHECK_PHASE: execute" >&2')
     # FD 9 remains held in the owned uv process group until actual completion.
     # The smaller child deadline gives the shell time to reap/fail before SSH
     # job timeout, without racing another verifier against a still-writing uv.
-    lines.append("verifier_uv " + run + " 2>&1")
+    lines.extend(_verifier_check_execution(tool, run))
     # Never LOCK_UN a shared open-file description: descendants may still
     # own FD 9 after the launcher exits. The kernel releases the last FD.
     return "\n".join(lines)
@@ -613,8 +650,7 @@ def _build_standalone_fallback_script(
         f"cd {shlex.quote(project_dir)}",
         f"export PYTHONPYCACHEPREFIX={shlex.quote(cache_root + '/pycache')}",
         f"export RUFF_CACHE_DIR={shlex.quote(cache_root + '/ruff')}",
-        'echo "VERIFIER_CHECK_PHASE: execute" >&2',
-        "verifier_uv " + shlex.join(argv) + " 2>&1",
+        *_verifier_check_execution(tool, shlex.join(argv)),
     ]
     return "\n".join(lines)
 
@@ -1231,21 +1267,20 @@ def _build_readonly_fallback_script(
     # All tools run from the real checkout. --no-sync is important here:
     # dependency synchronization was completed above and a subsequent uv run
     # must not decide to mutate project metadata or recreate a source-local env.
-    lines.append('echo "VERIFIER_CHECK_PHASE: execute" >&2')
     run_prefix = 'uv run --project "$SYNC_PROJECT" --no-sync'
     cache_root = _verifier_project_cache_root(project_dir)
     if tool_key == "pytest":
-        lines.append(
-            f'verifier_uv {run_prefix} pytest -o cache_dir={cache_root}/pytest {target_args} 2>&1'
-        )
+        lines.extend(_verifier_check_execution(
+            tool_key, f'{run_prefix} pytest -o cache_dir={cache_root}/pytest {target_args}',
+        ))
     elif tool_key == "ruff":
-        lines.append(
-            f'verifier_uv {run_prefix} ruff check --cache-dir {cache_root}/ruff {target_args} 2>&1'
-        )
+        lines.extend(_verifier_check_execution(
+            tool_key, f'{run_prefix} ruff check --cache-dir {cache_root}/ruff {target_args}',
+        ))
     elif tool_key == "mypy":
-        lines.append(
-            f'verifier_uv {run_prefix} mypy --cache-dir {cache_root}/mypy {target_args} 2>&1'
-        )
+        lines.extend(_verifier_check_execution(
+            tool_key, f'{run_prefix} mypy --cache-dir {cache_root}/mypy {target_args}',
+        ))
 
     return "\n".join(lines)
 

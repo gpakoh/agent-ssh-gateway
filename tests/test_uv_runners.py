@@ -298,7 +298,7 @@ class TestReadOnlyFallbackNoPathTraversal:
         script = _build_readonly_fallback_script("pytest", "/project", ["/etc/passwd"])
         assert "/project/etc/passwd" in script
         last_line = [ln for ln in script.splitlines() if "pytest" in ln and "target_args" not in ln][-1]
-        assert last_line.endswith("/project/etc/passwd 2>&1")
+        assert last_line.endswith("/project/etc/passwd 2>&1; then")
 
     def test_readonly_fallback_strips_absolute_targets_mypy(self):
         from mcp_client_tools import _build_readonly_fallback_script
@@ -2276,6 +2276,111 @@ def test_redact_project_root_replaces_abs_paths():
     assert "./app2" in out
     assert _redact_project_root("no abs path here", root) == "no abs path here"
     assert _redact_project_root(None, root) == ""
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 5, 124, 143])
+def test_coverage_cleanup_preserves_check_status_and_uncertain_data(tmp_path, exit_code):
+    import shlex
+    import subprocess
+
+    from mcp_client_tools import _verifier_check_execution
+
+    log = tmp_path / "path"
+    lines = [
+        "set -eu",
+        f"PPROJ={shlex.quote(str(tmp_path))}",
+        "verifier_uv() {",
+        f'  printf "%s\\n" "$COVERAGE_FILE" > {shlex.quote(str(log))}',
+        '  printf "test coverage" > "$COVERAGE_FILE"',
+        '  printf "parallel coverage" > "$COVERAGE_FILE.worker"',
+        '  return "$CHECK_RC"',
+        "}",
+        *_verifier_check_execution("pytest", "pytest"),
+    ]
+    completed = subprocess.run(
+        ["sh", "-c", "\n".join(lines)], capture_output=True, timeout=10,
+        env={**os.environ, "CHECK_RC": str(exit_code),
+             "_MCP_COVERAGE_CHECK_STATUS": "99"},
+        check=False,
+    )
+    assert completed.returncode == exit_code
+    path = Path(log.read_text().strip())
+    assert path.is_relative_to(tmp_path)
+    if exit_code in {124, 143}:
+        assert path.read_text() == "test coverage"
+        assert path.with_name(".coverage.worker").read_text() == "parallel coverage"
+    else:
+        assert not path.parent.exists()
+
+
+@pytest.mark.parametrize("plane", ["primary", "fallback"])
+def test_pytest_coverage_data_is_external_to_readonly_source(
+    tmp_path, trusted_verifier_root, plane,
+):
+    """Run real pytest-cov through both generated shells, with stub uv sync."""
+    import shlex
+    import subprocess
+
+    from mcp_client_tools import _build_primary_script, _build_readonly_fallback_script
+
+    pytest.importorskip("pytest_cov")
+    project = tmp_path / "readonly project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.0.0"\n', encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (project / "demo.py").write_text("value = 1\n", encoding="utf-8")
+    (project / "test_demo.py").write_text(
+        "from demo import value\n\ndef test_value():\n    assert value == 1\n", encoding="utf-8",
+    )
+    coverage = project / ".coverage"
+    coverage.write_bytes(b"existing private coverage data")
+    coverage.chmod(0o444)
+    before = {f.name: f.read_bytes() for f in project.iterdir()}
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = sync ]; then\n'
+        '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  touch "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        '  exit 0\n'
+        'fi\n'
+        f'cd {shlex.quote(str(project))}\n'
+        'printf "%s\\n" "${COVERAGE_FILE:-}" >> "$COVERAGE_LOG"\n'
+        f'exec {shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider '
+        '--cov=demo test_demo.py\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    builder = _build_primary_script if plane == "primary" else _build_readonly_fallback_script
+    script = builder("pytest", str(project), ["test_demo.py"])
+    log = tmp_path / "coverage-paths"
+    env = {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+           "COVERAGE_LOG": str(log), "COVERAGE_FILE": str(coverage)}
+    project.chmod(0o555)
+    try:
+        if os.access(project, os.W_OK):
+            pytest.skip("requires a nonroot read-only source fixture")
+        for _ in range(2):
+            completed = subprocess.run(
+                ["sh", "-c", script], env=env, text=True, capture_output=True,
+                timeout=30, check=False,
+            )
+            assert completed.returncode == 0, completed.stdout + completed.stderr
+            assert "1 passed" in completed.stdout
+        paths = [Path(line) for line in log.read_text().splitlines()]
+        assert len(paths) == 2 and paths[0] != paths[1]
+        assert all(path.is_relative_to(trusted_verifier_root) for path in paths)
+        assert all(not path.parent.exists() for path in paths)
+        assert {f.name: f.read_bytes() for f in project.iterdir()} == before
+    finally:
+        project.chmod(0o755)
+        coverage.chmod(0o644)
 
 
 def test_readonly_fallback_reads_tool_config_from_real_project_root():
