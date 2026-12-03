@@ -1656,6 +1656,7 @@ jobs:
           fi
 
           echo "Validating sshd executor image..."
+          ANDROID_SDK_HOST_PATH="${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
           if ! docker run --rm "$CI_SMOKE_SSHD_IMAGE_ID" sshd -t; then
             echo "::error::sshd executor image failed sshd -t"
             fail=true
@@ -1664,15 +1665,15 @@ jobs:
           fi
           # Run an isolated, real authentication handshake against the exact
           # built image before pushing or deploying it.
-          if ! bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID"; then
-            echo "::error::sshd publickey/password isolation smoke failed"
+          if ! bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$ANDROID_SDK_HOST_PATH"; then
+            echo "::error::sshd publickey/password/Android command environment smoke failed"
             fail=true
           fi
 
           # Android Gradle checks run in this exact executor image. Exercise
           # the same operator-installed, read-only host SDK mount used by
-          # Compose and the disposable candidate verifier.
-          ANDROID_SDK_HOST_PATH="${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
+          # Compose and the disposable candidate verifier, including SSH login
+          # commands (sshd does not inherit Docker's process environment).
           echo "Validating Android SDK mount at ${ANDROID_SDK_HOST_PATH}..."
           if ! docker run --rm \
             --user mcpuser --read-only --cap-drop ALL \

@@ -21,6 +21,9 @@ def test_executor_image_has_pinned_openjdk17_for_android_gradle_checks() -> None
     assert """java -version 2>&1 | grep -Eq 'version "17([.]|")'""" in dockerfile
     assert "javac -version 2>&1 | grep -Eq 'javac 17([.]|$)'" in dockerfile
     assert "JAVA_HOME=/usr/lib/jvm/java-17-openjdk" in dockerfile
+    assert "ANDROID_HOME=/opt/android-sdk" in dockerfile
+    assert "ANDROID_SDK_ROOT=/opt/android-sdk" in dockerfile
+    assert "SetEnv JAVA_HOME=" in dockerfile
 
 
 def test_executor_image_has_no_password_auth_or_fixed_password() -> None:
@@ -49,7 +52,12 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
     assert "--network none" in script
     assert "--rm" in script
     assert "sha256:" in script
+    assert '"$#" -ne 2' in script
+    assert '--mount "type=bind,src=${sdk_host_path},dst=/opt/android-sdk,readonly"' in script
     assert "sshd -T -C user=mcpuser,host=localhost,addr=127.0.0.1" in script
+    assert "expect_remote_env ANDROID_HOME /opt/android-sdk" in script
+    assert "expect_remote_env ANDROID_SDK_ROOT /opt/android-sdk" in script
+    assert "ssh_executor adb version" in script
     assert "grep -Eq" in script and "/etc/shadow" in script
     assert 'chmod 600 /tmp/smoke_key' in script
     assert "PreferredAuthentications=publickey" in script
@@ -61,9 +69,60 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
     assert "--publish" not in script and " -p 127.0.0.1:" not in script
 
 
+@pytest.mark.parametrize(("daemon_exit", "expected_exit"), [(0, 0), (17, 17)])
+def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
+    tmp_path: Path, daemon_exit: int, expected_exit: int,
+) -> None:
+    """A sibling CI runner cannot stat the Docker daemon's SDK source."""
+    sdk_path = tmp_path / "daemon-only-sdk"
+    assert not sdk_path.exists()
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$@" > "$DOCKER_ARGS"\n'
+        'exit "$DOCKER_EXIT"\n',
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
+    env["DOCKER_ARGS"] = str(tmp_path / "docker.args")
+    env["DOCKER_EXIT"] = str(daemon_exit)
+    image = "sha256:" + "a" * 64
+    result = subprocess.run(
+        ["bash", str(SMOKE), image, str(sdk_path)],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    args = (tmp_path / "docker.args").read_text(encoding="utf-8").splitlines()
+    assert args[:4] == ["run", "--rm", "--network", "none"]
+    assert args[args.index("--mount") + 1] == f"type=bind,src={sdk_path},dst=/opt/android-sdk,readonly"
+    assert args[args.index("--memory") + 1] == "1g"
+    assert image in args
+    script = (tmp_path / "docker.args").read_text(encoding="utf-8")
+    assert "/proc/mounts" in script
+    assert "ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar" in script
+
+
+@pytest.mark.parametrize("sdk_path", ["relative", "/opt/sdk,readonly=false", "/opt/sdk/../other", "/"])
+def test_sshd_smoke_rejects_invalid_sdk_mount_source_before_docker(
+    tmp_path: Path, sdk_path: str,
+) -> None:
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    fake_docker.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
+    result = subprocess.run(
+        ["bash", str(SMOKE), "sha256:" + "a" * 64, sdk_path],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+
+
 def test_premerge_ci_checks_exact_built_image_before_push() -> None:
     ci = WORKFLOW.read_text(encoding="utf-8")
-    smoke = 'bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID"'
+    smoke = 'bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$ANDROID_SDK_HOST_PATH"'
     assert smoke in ci
     assert ci.index(smoke) < ci.index("- name: Push web-ssh-gateway image")
     # Live validation is a separate script; the workflow only orchestrates it.
