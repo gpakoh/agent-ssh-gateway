@@ -123,8 +123,12 @@ docker run --rm --network none \
   expect_remote_env ANDROID_SDK_ROOT /opt/android-sdk
   remote_path="$(ssh_executor printenv PATH)"
   case ":$remote_path:" in
-    *:/usr/lib/jvm/java-17-openjdk/bin:*:/opt/android-sdk/platform-tools:*) ;;
-    *) echo "SSH command PATH is missing Java 17 or Android platform-tools: $remote_path" >&2; exit 1 ;;
+    *:/usr/lib/jvm/java-17-openjdk/bin:*) ;;
+    *) echo "SSH command PATH is missing Java 17: $remote_path" >&2; exit 1 ;;
+  esac
+  case ":$remote_path:" in
+    *:/opt/android-sdk/platform-tools:*) ;;
+    *) echo "SSH command PATH is missing Android platform-tools: $remote_path" >&2; exit 1 ;;
   esac
   ssh_executor java -version >/tmp/ssh-java.log 2>&1 || { cat /tmp/ssh-java.log >&2; exit 1; }
   ssh_executor adb version >/tmp/ssh-adb.log 2>&1 || { cat /tmp/ssh-adb.log >&2; exit 1; }
