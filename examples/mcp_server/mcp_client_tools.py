@@ -2393,6 +2393,10 @@ def _project_git_state(resolved: Path) -> dict[str, Any]:
     head = head_raw.strip().lower()
     status_sha256 = hashlib.sha256(status.encode("utf-8", "surrogateescape")).hexdigest()
     index_sha256 = hashlib.sha256(index).hexdigest()
+    # Porcelain v1 quotes embedded newlines in filenames. Count status
+    # records, not files: one untracked directory can represent many files.
+    entries = [line for line in status.split("\n") if line.strip()]
+    untracked = sum(line.startswith("?? ") for line in entries)
     return {
         "available": True,
         "branch": branch,
@@ -2401,7 +2405,9 @@ def _project_git_state(resolved: Path) -> dict[str, Any]:
         "dirty": bool(status.strip()),
         "status_sha256": status_sha256,
         "index_sha256": index_sha256,
-        "status_entries": len([line for line in status.splitlines() if line.strip()]),
+        "status_entries": len(entries),
+        "tracked_status_entries": len(entries) - untracked,
+        "untracked_status_entries": untracked,
     }
 
 
