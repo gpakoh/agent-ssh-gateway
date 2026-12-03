@@ -477,3 +477,156 @@ async def test_forensic_bootstrap_executes_only_digest_verified_bytes(tmp_path):
     script.symlink_to(script_dir / "nonexistent")
     symlinked = check()
     assert symlinked.returncode != 0
+
+
+def complete_receipt():
+    value = receipt()
+    value["historically_missing_container"] = None
+    value["historical_protected_identity_drift"] = ["site-audit-crm-ingress"]
+    value["current_protected_observations_not_backdated"]["site-audit-crm-ingress"][
+        "differs_from_historical"
+    ] = True
+    return value
+
+
+def test_complete_historical_receipt_requires_all_seven_comparisons():
+    value = complete_receipt()
+    observed = adapter._verified_forensic_receipt(run(value), OLD_SHA, complete_historical=True)
+    assert observed["accepted_lkg"] is False
+    assert observed["authorizes_deployment"] is False
+    assert observed["historically_missing_container"] is None
+    assert observed["historical_protected_identity_drift"] == ["site-audit-crm-ingress"]
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda r: r.pop("historically_missing_container"),
+    lambda r: r.update(historically_missing_container="site-audit-crm-ingress"),
+    lambda r: r["current_protected_observations_not_backdated"]["site-audit-crm-ingress"].pop(
+        "differs_from_historical"
+    ),
+    lambda r: r.update(historical_protected_identity_drift=[]),
+    lambda r: r.update(accepted_lkg=True),
+    lambda r: r.update(authorizes_deployment=True),
+])
+def test_complete_historical_receipt_refuses_mode_or_evidence_drift(mutate):
+    value = complete_receipt()
+    mutate(value)
+    with pytest.raises(RuntimeError):
+        adapter._verified_forensic_receipt(run(value), OLD_SHA, complete_historical=True)
+
+
+def test_modes_cannot_be_substituted():
+    with pytest.raises(RuntimeError):
+        adapter._verified_forensic_receipt(run(complete_receipt()), OLD_SHA)
+    with pytest.raises(RuntimeError):
+        adapter._verified_forensic_receipt(run(), OLD_SHA, complete_historical=True)
+
+
+@pytest.mark.asyncio
+async def test_complete_mode_is_bound_to_high_risk_confirmation(monkeypatch):
+    from examples.mcp_server import server as srv
+
+    srv._confirm_store._actions.clear()
+    client = FakeClient([run(complete_receipt())])
+    monkeypatch.setattr(adapter, "_docker_client", lambda: client)
+    monkeypatch.setattr(adapter, "_prepare_site_audit_lkg_forensics", AsyncMock(return_value=plan()))
+    try:
+        result = await adapter.docker_prepare_site_audit_lkg_recovery(
+            **call_args(), complete_historical=True
+        )
+        assert result["ok"] is True
+        pending = result["result"]
+        assert pending["status"] == "confirmation_required"
+        assert pending["risk"] == "high"
+        assert pending["complete_historical"] is True
+        action, _ = srv._confirm_store.peek_action_id(pending["action_id"])
+        assert action.required_scope == "mcp:docker:admin"
+        assert action.kwargs["complete_historical"] is True
+        assert action.kwargs["expected_receipt_fingerprint"] == adapter._site_audit_forensic_fingerprint(
+            complete_receipt()
+        )
+        assert [c["archive"] for c in client.calls] == [False]
+        assert client.calls[0]["complete_historical"] is True
+    finally:
+        srv._confirm_store._actions.clear()
+
+
+@pytest.mark.asyncio
+async def test_complete_mode_confirmation_requalifies_and_never_accepts_lkg(monkeypatch):
+    value = complete_receipt()
+    client = FakeClient([run(value), run(value)])
+    monkeypatch.setattr(adapter, "_docker_client", lambda: client)
+    monkeypatch.setattr(adapter, "_prepare_site_audit_lkg_forensics", AsyncMock(return_value=plan()))
+    result = await adapter._docker_prepare_site_audit_lkg_recovery_impl(
+        **call_args(),
+        expected_historical_state_sha256=STATE_HASH,
+        expected_receipt_fingerprint=adapter._site_audit_forensic_fingerprint(value),
+        complete_historical=True,
+    )
+    assert result["ok"] is True
+    assert result["result"]["complete_historical"] is True
+    assert result["result"]["historically_missing_container"] is None
+    assert result["result"]["accepted_lkg"] is False
+    assert result["result"]["authorizes_deployment"] is False
+    assert [c["archive"] for c in client.calls] == [False, True]
+    assert all(c["complete_historical"] is True for c in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_complete_confirmation_rejects_legacy_receipt_before_archive(monkeypatch):
+    client = FakeClient([run()])
+    monkeypatch.setattr(adapter, "_docker_client", lambda: client)
+    monkeypatch.setattr(adapter, "_prepare_site_audit_lkg_forensics", AsyncMock(return_value=plan()))
+    with pytest.raises(RuntimeError):
+        await adapter._docker_prepare_site_audit_lkg_recovery_impl(
+            **call_args(),
+            expected_historical_state_sha256=STATE_HASH,
+            expected_receipt_fingerprint=adapter._site_audit_forensic_fingerprint(complete_receipt()),
+            complete_historical=True,
+        )
+    assert [c["archive"] for c in client.calls] == [False]
+
+
+@pytest.mark.asyncio
+async def test_complete_historical_argument_must_be_boolean(monkeypatch):
+    from examples.mcp_server import server as srv
+
+    srv._confirm_store._actions.clear()
+    prepare = AsyncMock(side_effect=AssertionError("invalid mode must not dispatch"))
+    monkeypatch.setattr(adapter, "_prepare_site_audit_lkg_forensics", prepare)
+    result = await adapter.docker_prepare_site_audit_lkg_recovery(
+        **call_args(), complete_historical="true"
+    )
+    assert result["ok"] is False
+    assert not srv._confirm_store._actions
+    prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archive", [False, True])
+async def test_complete_mode_passes_only_explicit_flag_to_pinned_helper(archive):
+    fake = object.__new__(DockerClient)
+    fake._validate_deploy_mount_path = lambda v, _name: v
+    fake._validate_volume_name = lambda v: v
+    captured = []
+
+    async def capture(argv, *, timeout):
+        captured.append(argv)
+        return run(complete_receipt())
+
+    fake._run_with_result = capture
+    await fake.run_site_audit_lkg_forensics(
+        helper_image_id="sha256:" + "8" * 64,
+        candidate_root="/verified/candidate",
+        script_path="/verified/candidate/scripts/prepare_site_audit_lkg_recovery.py",
+        state_volume=adapter._SITE_AUDIT_STATE_VOLUME,
+        historical_revision=OLD_SHA,
+        expected_script_sha256=SCRIPT_SHA,
+        archive=archive,
+        complete_historical=True,
+    )
+    argv = captured[0]
+    assert argv.count("--complete-historical") == 1
+    assert ("--archive" in argv) == archive
+    mount = "type=volume,src=ssh-gateway-site-audit-deploy-state,dst=/var/lib/site-audit-deploy-state"
+    assert (mount if archive else mount + ",readonly") in argv
