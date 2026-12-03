@@ -298,7 +298,7 @@ class TestReadOnlyFallbackNoPathTraversal:
         script = _build_readonly_fallback_script("pytest", "/project", ["/etc/passwd"])
         assert "/project/etc/passwd" in script
         last_line = [ln for ln in script.splitlines() if "pytest" in ln and "target_args" not in ln][-1]
-        assert last_line.endswith("/project/etc/passwd 2>&1 || CHECK_RC=$?")
+        assert last_line.endswith("/project/etc/passwd 2>&1; then")
 
     def test_readonly_fallback_strips_absolute_targets_mypy(self):
         from mcp_client_tools import _build_readonly_fallback_script
@@ -2293,12 +2293,14 @@ def test_coverage_cleanup_preserves_check_status_and_uncertain_data(tmp_path, ex
         f'  printf "%s\\n" "$COVERAGE_FILE" > {shlex.quote(str(log))}',
         '  printf "test coverage" > "$COVERAGE_FILE"',
         '  printf "parallel coverage" > "$COVERAGE_FILE.worker"',
-        f"  return {exit_code}",
+        '  return "$CHECK_RC"',
         "}",
         *_verifier_check_execution("pytest", "pytest"),
     ]
     completed = subprocess.run(
         ["sh", "-c", "\n".join(lines)], capture_output=True, timeout=10,
+        env={**os.environ, "CHECK_RC": str(exit_code),
+             "_MCP_COVERAGE_CHECK_STATUS": "99"},
         check=False,
     )
     assert completed.returncode == exit_code

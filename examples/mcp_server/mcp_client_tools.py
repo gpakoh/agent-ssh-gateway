@@ -530,18 +530,23 @@ def _verifier_check_execution(tool: str, run: str) -> list[str]:
         'COVERAGE_RUN_ID=$(stat -c "%d:%i" "$COVERAGE_RUN_DIR") || exit 90',
         'export COVERAGE_FILE="$COVERAGE_RUN_DIR/.coverage"',
         phase,
-        'CHECK_RC=0',
-        "verifier_uv " + run + " 2>&1 || CHECK_RC=$?",
+        # Capture the result only AFTER dispatch. Never overwrite an
+        # inherited check environment variable before the child starts.
+        "if verifier_uv " + run + " 2>&1; then",
+        '  _MCP_COVERAGE_CHECK_STATUS=0',
+        "else",
+        '  _MCP_COVERAGE_CHECK_STATUS=$?',
+        "fi",
         # Normal completion permits narrow cleanup of this invocation's data.
         # Timeout/signalled jobs may still have lock-owning descendants.
         # Preserve their directory for existing verifier lifecycle cleanup.
-        'if [ "$CHECK_RC" -ne 124 ] && [ "$CHECK_RC" -lt 128 ] && '
+        'if [ "$_MCP_COVERAGE_CHECK_STATUS" -ne 124 ] && [ "$_MCP_COVERAGE_CHECK_STATUS" -lt 128 ] && '
         '[ ! -L "$COVERAGE_RUN_DIR" ] && '
         '[ "$(stat -c "%d:%i" "$COVERAGE_RUN_DIR" 2>/dev/null || true)" = "$COVERAGE_RUN_ID" ]; then',
         '  rm -f -- "$COVERAGE_FILE" "$COVERAGE_FILE".* 2>/dev/null || true',
         '  rmdir -- "$COVERAGE_RUN_DIR" 2>/dev/null || true',
         'fi',
-        'exit "$CHECK_RC"',
+        'exit "$_MCP_COVERAGE_CHECK_STATUS"',
     ]
 
 
