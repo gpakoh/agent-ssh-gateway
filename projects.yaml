@@ -545,6 +545,7 @@ projects:
 
   js-chat-engine:
     root: quart-platform/JS_chat-engine
+    gitea_repo: gpakoh/js-chat-engine
     parent: quart-platform
     type: python-service
     description: "JS chat engine — hardened delivery lane"
