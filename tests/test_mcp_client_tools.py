@@ -660,6 +660,44 @@ class TestProjectGitStateGuards:
         assert state["index_sha256"] == mod.hashlib.sha256(index_bytes).hexdigest()
         assert str(tmp_path) not in str(state)
 
+    @pytest.mark.parametrize(("tracked", "untracked"), [(0, 0), (0, 2), (1, 0), (1, 2)])
+    def test_info_distinguishes_tracked_and_untracked_status_entries(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tracked: int, untracked: int,
+    ) -> None:
+        mod = import_example_module(monkeypatch, "mcp_client_tools")
+        head = _init_git_repo(tmp_path)
+        monkeypatch.setattr(mod, "_resolve_project", lambda project: tmp_path)
+        if tracked:
+            (tmp_path / "README.md").write_text("modified\n", encoding="utf-8")
+        if untracked:
+            (tmp_path / ".ai-bridge").mkdir()
+            (tmp_path / ".ai-bridge/current-plan.md").write_text("plan\n", encoding="utf-8")
+            (tmp_path / "uv.lock").write_text("untracked\n", encoding="utf-8")
+        raw_status = subprocess.run(
+            ["git", "status", "--porcelain=v1"], cwd=tmp_path,
+            capture_output=True, check=True,
+        ).stdout
+        state = mod.info(None, "demo")["workspace"]["git_state"]
+        assert state["head"] == head
+        assert state["dirty"] is bool(tracked or untracked)
+        assert state["status_entries"] == tracked + untracked
+        assert state["tracked_status_entries"] == tracked
+        assert state["untracked_status_entries"] == untracked
+        assert state["status_sha256"] == mod.hashlib.sha256(raw_status).hexdigest()
+
+    def test_status_breakdown_counts_staged_rename_and_quoted_path_once(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        mod = import_example_module(monkeypatch, "mcp_client_tools")
+        _init_git_repo(tmp_path)
+        _git(tmp_path, "mv", "README.md", "renamed.md")
+        (tmp_path / "odd\nname").write_text("untracked", encoding="utf-8")
+        state = mod._project_git_state(tmp_path)
+        assert state["dirty"] is True
+        assert state["tracked_status_entries"] == 1
+        assert state["untracked_status_entries"] == 1
+        assert state["status_entries"] == 2
+
     def test_index_lease_hashes_raw_nul_delimited_path_bytes(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
