@@ -1,7 +1,8 @@
 """Import trusted exact remote refs into an existing managed candidate.
 
-The default branch import requires the published feature HEAD to match or
-be an ancestor of the candidate's clean local HEAD. A separate feature-head
+The default branch import requires the published feature HEAD, if present,
+to match or be an ancestor of the candidate's clean local HEAD. An absent
+feature ref is leased as absence, not as a fabricated commit. A separate feature-head
 import permits ONLY a verified fast-forward from the local feature branch.
 Neither operation mutates the feature branch, worktree or origin; callers can
 use guarded git_refresh_branch_to_head after importing a remote feature.
@@ -17,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
 from tool_results import build_command_result, tool_error, tool_success
 
 
@@ -129,7 +131,7 @@ def _clean_head(root: Path, feature: str) -> str:
 
 def _remote_lease(
     source: Path, feature: str, branch: str, expected: str, token: str
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str | None, str]:
     from examples.mcp_server import control_plane_git as git
     from examples.mcp_server.agent_sources import _resolve_trusted_remote
 
@@ -143,22 +145,40 @@ def _remote_lease(
         or branch not in {default_branch, feature}
     ):
         raise FetchRefError("GIT_REMOTE_NOT_ALLOWED")
-    heads = []
-    for name in (default_branch, feature):
-        data = git._gitea_get(
-            f"/repos/{owner}/{repo}/branches/{quote(name, safe='')}", token=token
-        )
+    def branch_head(name: str) -> str | None:
+        try:
+            data = git._gitea_get(
+                f"/repos/{owner}/{repo}/branches/{quote(name, safe='')}", token=token
+            )
+        except RuntimeError as exc:
+            # The authenticated repository and default ref are checked first.
+            # Only an actual HTTP 404 on this feature lookup denotes absence.
+            cause = exc.__cause__
+            if (
+                name == feature
+                and isinstance(cause, httpx.HTTPStatusError)
+                and cause.response.status_code == 404
+            ):
+                if branch == feature:
+                    raise FetchRefError("SOURCE_REF_NOT_AVAILABLE") from exc
+                return None
+            raise
         head = git._full_commit_id(
             str((data.get("commit") or {}).get("id") or ""), "remote_head"
         )
         if not head:
             raise FetchRefError("SOURCE_REF_NOT_AVAILABLE")
-        heads.append(head)
-    selected_head = heads[1] if branch == feature else heads[0]
+        return head
+
+    default_head = branch_head(default_branch)
+    if default_head is None:
+        raise FetchRefError("SOURCE_REF_NOT_AVAILABLE")
+    feature_head = branch_head(feature)
+    selected_head = feature_head if branch == feature else default_head
     if selected_head != expected:
         raise FetchRefError("HEAD_MISMATCH")
     # Bind BOTH Gitea refs: a default-branch move also invalidates a feature import.
-    return owner, repo, heads[1], heads[0]
+    return owner, repo, feature_head, default_head
 
 
 def _is_symbolic_ref(root: Path, ref: str) -> bool:
@@ -249,7 +269,7 @@ def fetch_managed_candidate_base(
             head = _clean_head(root, feature)
             stage = "remote_lease"
             lease = _remote_lease(source, feature, branch, expected, token)
-            if not feature_import and lease[2] != head:
+            if not feature_import and lease[2] is not None and lease[2] != head:
                 # Unpublished local commits are safe to retain if the published
                 # feature tip is an exact ancestor. Divergent or unavailable
                 # objects must not authorize importing a new default base.
@@ -355,6 +375,7 @@ def fetch_managed_candidate_base(
                     "feature_head_relation": (
                         "feature_fast_forward"
                         if feature_import
+                        else "remote_feature_absent" if lease[2] is None
                         else "matching" if head == lease[2] else "local_ahead"
                     ),
                     "owner": lease[0],
