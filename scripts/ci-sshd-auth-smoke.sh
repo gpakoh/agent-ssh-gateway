@@ -12,20 +12,27 @@ if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "::error::sshd smoke requires an immutable local sha256 image ID" >&2
   exit 2
 fi
-if [[ ! "$sdk_host_path" =~ ^/[A-Za-z0-9._/-]+$ || ! -d "$sdk_host_path" || -L "$sdk_host_path" ]]; then
-  echo "::error::sshd smoke requires an existing absolute Android SDK directory without mount-option characters" >&2
-  exit 2
-fi
-if [ ! -r "$sdk_host_path/platforms/android-36/android.jar" ]; then
-  echo "::error::Android SDK host path is missing platforms/android-36/android.jar" >&2
+# The CI job is a sibling of the executor, not the Docker daemon host.
+# Validate the source syntax here, then let --mount reject a missing host
+# source and verify the actual read-only mount inside the isolated executor.
+if [[ ! "$sdk_host_path" =~ ^/([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$ ||
+      "$sdk_host_path/" == */./* || "$sdk_host_path/" == */../* ]]; then
+  echo "::error::sshd smoke requires an absolute Android SDK host path without traversal or mount-option characters" >&2
   exit 2
 fi
 
 docker run --rm --network none \
+  --memory 1g --cpus 2.0 --pids-limit 256 \
   --mount "type=bind,src=${sdk_host_path},dst=/opt/android-sdk,readonly" \
   --entrypoint /usr/local/bin/sshd-entrypoint \
   "$image_id" /bin/sh -ec '
   set -eu
+  if ! test -d /opt/android-sdk ||
+     ! test -r /opt/android-sdk/platforms/android-36/android.jar ||
+     ! grep -Eq "^[^ ]+ /opt/android-sdk [^ ]+ ro(,| )" /proc/mounts; then
+    echo "Android SDK bind must be a readable directory mounted read-only with android-36/android.jar" >&2
+    exit 1
+  fi
   effective="$(sshd -T -C user=mcpuser,host=localhost,addr=127.0.0.1)"
   for setting in \
     "passwordauthentication no" \
@@ -107,7 +114,7 @@ docker run --rm --network none \
       exit 1
     }
     if [ "$actual" != "$expected" ]; then
-      echo "SSH command environment $name='$actual', expected '$expected'" >&2
+      printf "SSH command environment %s: actual=%s expected=%s\n" "$name" "$actual" "$expected" >&2
       exit 1
     fi
   }

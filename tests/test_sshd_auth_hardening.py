@@ -69,6 +69,57 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
     assert "--publish" not in script and " -p 127.0.0.1:" not in script
 
 
+@pytest.mark.parametrize(("daemon_exit", "expected_exit"), [(0, 0), (17, 17)])
+def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
+    tmp_path: Path, daemon_exit: int, expected_exit: int,
+) -> None:
+    """A sibling CI runner cannot stat the Docker daemon's SDK source."""
+    sdk_path = tmp_path / "daemon-only-sdk"
+    assert not sdk_path.exists()
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$@" > "$DOCKER_ARGS"\n'
+        'exit "$DOCKER_EXIT"\n',
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
+    env["DOCKER_ARGS"] = str(tmp_path / "docker.args")
+    env["DOCKER_EXIT"] = str(daemon_exit)
+    image = "sha256:" + "a" * 64
+    result = subprocess.run(
+        ["bash", str(SMOKE), image, str(sdk_path)],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    args = (tmp_path / "docker.args").read_text(encoding="utf-8").splitlines()
+    assert args[:4] == ["run", "--rm", "--network", "none"]
+    assert args[args.index("--mount") + 1] == f"type=bind,src={sdk_path},dst=/opt/android-sdk,readonly"
+    assert args[args.index("--memory") + 1] == "1g"
+    assert image in args
+    script = (tmp_path / "docker.args").read_text(encoding="utf-8")
+    assert "/proc/mounts" in script
+    assert "ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar" in script
+
+
+@pytest.mark.parametrize("sdk_path", ["relative", "/opt/sdk,readonly=false", "/opt/sdk/../other", "/"])
+def test_sshd_smoke_rejects_invalid_sdk_mount_source_before_docker(
+    tmp_path: Path, sdk_path: str,
+) -> None:
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    fake_docker.chmod(0o700)
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
+    result = subprocess.run(
+        ["bash", str(SMOKE), "sha256:" + "a" * 64, sdk_path],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+
+
 def test_premerge_ci_checks_exact_built_image_before_push() -> None:
     ci = WORKFLOW.read_text(encoding="utf-8")
     smoke = 'bash scripts/ci-sshd-auth-smoke.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$ANDROID_SDK_HOST_PATH"'
