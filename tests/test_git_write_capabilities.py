@@ -103,6 +103,7 @@ def _probe_stdout(
     refs: bool = True,
     head: bool = True,
     fetch_head: bool = True,
+    tracking_refs: bool = True,
     detached: bool = False,
 ) -> str:
     return (
@@ -112,6 +113,7 @@ def _probe_stdout(
         f"refs={int(refs)}\n"
         f"head={int(head)}\n"
         f"fetch_head={int(fetch_head)}\n"
+        f"tracking_refs={int(tracking_refs)}\n"
         f"detached={int(detached)}\n"
     )
 
@@ -226,6 +228,7 @@ def test_probe_is_non_mutating_on_real_repository(tmp_path: Path) -> None:
         "refs": {"writeable": True},
         "head": {"writeable": True},
         "fetch_head": {"writeable": True},
+        "tracking_refs": {"writeable": True},
     }
     assert after == before
 
@@ -266,11 +269,68 @@ def test_git_fetch_preflight_blocks_unwriteable_fetch_head_before_remote_access(
     result = git_fetch_ref(client, "demo", remote="origin", branch="main")
     assert result["ok"] is False
     assert result["error"]["code"] == "GIT_WRITE_CAPABILITY_BLOCKED"
-    assert result["error"]["details"]["required_components"] == ["objects", "refs", "fetch_head"]
+    assert result["error"]["details"]["required_components"] == ["objects", "refs", "fetch_head", "tracking_refs"]
     assert result["error"]["details"]["blocked_components"] == ["fetch_head"]
     assert result["error"]["details"]["mutation_occurred"] is False
     assert client.commands == []
     assert client.probe_calls == 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod-based write denial")
+@pytest.mark.parametrize("relative_path", [
+    "refs/remotes/origin",
+    "logs/refs/remotes/origin",
+    "logs/refs/remotes/origin/main",
+])
+def test_tracking_ref_permissions_reported_without_mutation(tmp_path: Path, relative_path: str) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "update-ref", "--create-reflog", "refs/remotes/origin/main", "HEAD")
+    target = repo / ".git" / relative_path
+    mode = target.stat().st_mode & 0o777
+    target.chmod(0o555 if target.is_dir() else 0o444)
+    before = _repo_metadata_snapshot(repo)
+    try:
+        result = probe_git_write_capabilities(_LocalScriptClient(repo), "demo")
+        assert _repo_metadata_snapshot(repo) == before
+    finally:
+        target.chmod(mode)
+    assert result["components"]["refs"]["writeable"] is True
+    assert result["components"]["tracking_refs"]["writeable"] is False
+    assert result["blocked_components"] == ["tracking_refs"]
+    assert result["fully_writeable"] is False
+
+
+def test_tracking_reflog_symlink_is_not_write_capability(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "update-ref", "--create-reflog", "refs/remotes/origin/main", "HEAD")
+    log = repo / ".git/logs/refs/remotes/origin/main"
+    log.unlink()
+    log.symlink_to(repo / ".git/logs/HEAD")
+    before = _repo_metadata_snapshot(repo)
+    result = probe_git_write_capabilities(_LocalScriptClient(repo), "demo")
+    assert _repo_metadata_snapshot(repo) == before
+    assert result["components"]["tracking_refs"]["writeable"] is False
+    assert result["fully_writeable"] is False
+
+
+def test_fetch_checks_exact_requested_tracking_ref_before_remote_access(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "update-ref", "--create-reflog", "refs/remotes/upstream/feature/topic", "HEAD")
+    log = repo / ".git/logs/refs/remotes/upstream/feature/topic"
+    log.unlink()
+    log.symlink_to(repo / ".git/logs/HEAD")
+    before = _repo_metadata_snapshot(repo)
+    monkeypatch.setattr(
+        "mcp_client_tools.git_fetch_ref_control_plane",
+        lambda **_kwargs: pytest.fail("fetch must not dispatch with blocked tracking ref"),
+    )
+    result = git_fetch_ref(_LocalScriptClient(repo), "demo", remote="upstream", branch="feature/topic")
+    assert result["ok"] is False
+    assert result["error"]["details"]["blocked_components"] == ["tracking_refs"]
+    assert result["error"]["details"]["mutation_occurred"] is False
+    assert _repo_metadata_snapshot(repo) == before
 
 
 def test_fetch_head_permission_drift_classified_without_host_path_leak() -> None:

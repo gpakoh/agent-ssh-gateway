@@ -280,6 +280,47 @@ def test_git_fetch_ref_control_plane_detects_remote_head_race(monkeypatch: pytes
     assert all("refs/remotes/origin/main" not in " ".join(argv) for argv in seen)
 
 
+@pytest.mark.parametrize(("observed", "stderr", "expected_code"), [
+    ("b" * 40, "fatal: cannot lock ref 'refs/remotes/origin/main': Permission denied", "GIT_WRITE_CAPABILITY_BLOCKED"),
+    ("b" * 40, "fatal: cannot append to reflog: Read-only file system", "GIT_WRITE_CAPABILITY_BLOCKED"),
+    ("c" * 40, "fatal: cannot lock ref: is at another SHA", "WORKSPACE_CONTENDED"),
+    ("b" * 40, "fatal: unrelated failure with private-token", "GIT_OPERATION_FAILED"),
+])
+def test_tracking_ref_update_failure_reports_observed_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observed: str, stderr: str, expected_code: str,
+) -> None:
+    remote_head = "a" * 40
+    previous_head = "b" * 40
+    monkeypatch.setenv("GITEA_TOKEN", "private-token")
+    monkeypatch.setattr(cpg, "_resolve_project_root", lambda project: tmp_path)
+    monkeypatch.setattr(cpg, "_remote_url", lambda cwd, remote: "git@git.example.com:gpakoh/repo.git")
+    monkeypatch.setattr(cpg, "_parse_gitea_remote", lambda url: ("git.example.com", "gpakoh", "repo"))
+    monkeypatch.setattr(cpg, "_repo_https_target", lambda owner, repo, token: ("gpakoh", "https://git.example.com/gpakoh/repo.git"))
+    monkeypatch.setattr(cpg, "_gitea_get", lambda path, token: {"commit": {"id": remote_head}})
+    reads = iter([previous_head, remote_head, observed])
+    monkeypatch.setattr(cpg, "_read_ref", lambda cwd, ref: next(reads))
+    seen: list[list[str]] = []
+
+    def fake_run(argv, *, cwd, env=None, timeout=60):
+        seen.append(argv)
+        if argv[:3] == ["git", "update-ref", "refs/remotes/origin/main"]:
+            return subprocess.CompletedProcess(argv, 128, stdout="", stderr=stderr)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cpg, "_run_git", fake_run)
+    result = cpg.git_fetch_ref_control_plane("proj", remote="origin", branch="main")
+    assert result["ok"] is False
+    assert result["error"]["code"] == expected_code
+    assert result["error"]["details"]["actual_head"] == observed
+    assert result["error"]["details"]["expected_previous_head"] == previous_head
+    assert "private-token" not in repr(result)
+    if expected_code == "GIT_WRITE_CAPABILITY_BLOCKED":
+        assert result["error"]["details"]["blocked_components"] == ["tracking_refs"]
+        assert result["error"]["retryable"] is False
+    assert len(seen) == 3
+    assert seen[2][:3] == ["git", "update-ref", "-d"]
+
+
 def test_git_push_control_plane_requires_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITEA_TOKEN", raising=False)
     result = cpg.git_push_control_plane("proj")

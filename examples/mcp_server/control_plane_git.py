@@ -435,20 +435,47 @@ def git_fetch_ref_control_plane(
         )
         if update.returncode != 0:
             current_head = _read_ref(project_root, local_ref)
+            details = {
+                "project": project,
+                "remote": remote,
+                "branch": branch,
+                "local_ref": local_ref,
+                "expected_previous_head": previous_head,
+                "actual_head": current_head,
+                "fetched_head": fetched_head,
+                "phase": "tracking_ref_update",
+            }
+            if current_head is not None and current_head != previous_head:
+                return tool_error(
+                    tool="git_fetch_ref",
+                    code="WORKSPACE_CONTENDED",
+                    message="Local tracking ref changed after fetch preflight; refusing to overwrite it.",
+                    retryable=True,
+                    details=details,
+                    source="gitea",
+                )
+            # update-ref can fail while the old ref is unchanged (for example
+            # permission to create its lock or append the reflog). Do not
+            # manufacture a concurrent write or expose raw Git stderr.
+            if any(marker in update.stderr.lower() for marker in (
+                "permission denied", "operation not permitted",
+                "read-only file system", "insufficient permission",
+            )):
+                return tool_error(
+                    tool="git_fetch_ref",
+                    code="GIT_WRITE_CAPABILITY_BLOCKED",
+                    message="Tracking ref or reflog is not writeable on the Git control plane.",
+                    retryable=False,
+                    hint="Verify exact tracking metadata permissions with the workspace owner; do not blindly retry.",
+                    details={**details, "blocked_components": ["tracking_refs"]},
+                    source="gitea",
+                )
             return tool_error(
                 tool="git_fetch_ref",
-                code="WORKSPACE_CONTENDED",
-                message="Local tracking ref changed after fetch preflight; refusing to overwrite it.",
-                retryable=True,
-                details={
-                    "project": project,
-                    "remote": remote,
-                    "branch": branch,
-                    "local_ref": local_ref,
-                    "expected_previous_head": previous_head,
-                    "actual_head": current_head,
-                    "fetched_head": fetched_head,
-                },
+                code="GIT_OPERATION_FAILED",
+                message="Tracking-ref update failed without proven ref drift; inspect local Git metadata before retry.",
+                retryable=False,
+                details=details,
                 source="gitea",
             )
 
