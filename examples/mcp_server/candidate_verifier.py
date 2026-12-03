@@ -74,6 +74,65 @@ _BOOTSTRAP_STAGES = frozenset({
     "requirements_invalid", "requirements_venv", "requirements_sync",
 })
 
+_MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX = "MCP_VERIFY_REQUIREMENTS_FAILURE="
+_REQUIREMENTS_FAILURE_RE = re.compile(
+    r"^(requirements(?:-dev|-test)?\.txt):(resolution|build|download|install|unknown)$"
+)
+
+# Installer output may contain private package names, URLs or build output.
+# Keep only a bounded in-process tail and emit a fixed diagnostic enum. This
+# is advisory evidence from installer text, never an authorization decision.
+_REQUIREMENTS_BOOTSTRAP_SOURCE = r'''
+import re
+import subprocess
+import sys
+
+TAIL_BYTES = 8192
+filename, interpreter, requirements = sys.argv[1:]
+if filename not in {"requirements.txt", "requirements-dev.txt", "requirements-test.txt"}:
+    sys.exit(1)
+
+tail = b""
+truncated = False
+try:
+    with subprocess.Popen(
+        ["uv", "pip", "install", "--python", interpreter, "-r", requirements],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    ) as proc:
+        assert proc.stdout is not None
+        while chunk := proc.stdout.read(4096):
+            combined = tail + chunk
+            truncated = truncated or len(combined) > TAIL_BYTES
+            tail = combined[-TAIL_BYTES:]
+        rc = proc.wait()
+except OSError:
+    rc = 1
+
+if rc == 0:
+    sys.exit(0)
+
+# Do not classify a partial first line after truncation. Multiple recognized
+# categories or unrecognized wording are intentionally reported as unknown.
+if truncated:
+    tail = tail.partition(b"\n")[2]
+patterns = {
+    "resolution": r"No solution found when resolving dependencies(?:[: ]|$)",
+    "build": r"Failed to build(?:[ :]|$)",
+    "download": r"Failed to download(?:[ :]|$)",
+    "install": r"Failed to install(?:[ :]|$)",
+}
+classes = {
+    kind
+    for kind, pattern in patterns.items()
+    if re.search(r"^(?:error:[ \t]+|[ \t]*×[ \t]+)" + pattern,
+                 tail.decode("utf-8", errors="replace"), re.MULTILINE)
+}
+kind = next(iter(classes)) if len(classes) == 1 else "unknown"
+print("MCP_VERIFY_REQUIREMENTS_FAILURE=" + filename + ":" + kind)
+sys.exit(1)
+'''
+
 # Candidate-controlled output may try to echo credentials; scrub common
 # credential shapes in addition to the shared path/endpoint redaction.
 _CREDENTIAL_VALUE_RE = re.compile(
@@ -642,6 +701,37 @@ def _structured_verifier_failure(
         "exit_code": int(exit_code),
         "mutation_occurred": False,
     }
+    if exit_code == 82:
+        details["phase"] = "verifier_env"
+        # Bootstrap logs are not check receipts. Never expose their raw text,
+        # even through the general redacted output-tail diagnostic.
+        lines = str(stdout or "").splitlines()
+        stage_lines = [line for line in lines if line.startswith("MCP_VERIFY_ENV_STAGE=")]
+        if len(stage_lines) == 1:
+            match = _MCP_VERIFY_ENV_STAGE_RE.fullmatch(stage_lines[0])
+            if match and match.group(1) in _BOOTSTRAP_STAGES:
+                stage = match.group(1)
+                details["bootstrap_stage"] = stage
+                if stage == "requirements_sync":
+                    failures = [
+                        line.removeprefix(_MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX)
+                        for line in lines
+                        if line.startswith(_MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX)
+                    ]
+                    if len(failures) == 1:
+                        failure = _REQUIREMENTS_FAILURE_RE.fullmatch(failures[0])
+                        if failure:
+                            details["requirements_file"] = failure.group(1)
+                            details["bootstrap_failure_class"] = failure.group(2)
+        return CandidateVerificationError(
+            f"candidate dependency bootstrap failed before required checks "
+            f"(exit code {exit_code})",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+            retryable=True,
+            details=details,
+        )
+
     check_match = _MCP_VERIFY_CHECK_RE.search(str(stdout or ""))
     if check_match:
         try:
@@ -745,23 +835,6 @@ def _structured_verifier_failure(
             retryable=False,
             details=details,
         )
-    if exit_code == 82:
-        details["phase"] = "verifier_env"
-        # Only verifier-owned, pre-check, fixed-enum stage markers are accepted.
-        # Never return uv/pyproject raw diagnostics (may contain credentials,
-        # proxy URLs or private filesystem paths). Duplicate/unknown markers
-        # cannot be used as authoritative evidence.
-        stages = _MCP_VERIFY_ENV_STAGE_RE.findall(str(stdout or ""))
-        if len(stages) == 1 and stages[0] in _BOOTSTRAP_STAGES:
-            details["bootstrap_stage"] = stages[0]
-        return CandidateVerificationError(
-            f"candidate dependency bootstrap failed before required checks "
-            f"(exit code {exit_code})",
-            code="VERIFIER_ENV_UNAVAILABLE",
-            phase="verifier_env",
-            retryable=True,
-            details=details,
-        )
     if exit_code == 80:
         details["phase"] = "verifier_bootstrap"
         return CandidateVerificationError(
@@ -860,10 +933,15 @@ def build_candidate_verifier_script(
         '    REQ_ENV="$VERIFY_ROOT/requirements-venv"',
         '    (cd "$VERIFY_ROOT" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv venv --python python3 "$REQ_ENV") >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=requirements_venv; exit 82; }',
         '    [ -d "$REQ_ENV/bin" ] && [ ! -L "$REQ_ENV" ] && [ ! -L "$REQ_ENV/bin" ] && [ -x "$REQ_ENV/bin/python3" ] || { echo MCP_VERIFY_ENV_STAGE=venv_missing; exit 82; }',
+        "    cat >\"$VERIFY_ROOT/requirements_bootstrap.py\" <<'MCP_REQUIREMENTS_BOOTSTRAP_EOF'",
+        *_REQUIREMENTS_BOOTSTRAP_SOURCE.splitlines(),
+        "MCP_REQUIREMENTS_BOOTSTRAP_EOF",
         '    for req in requirements.txt requirements-dev.txt requirements-test.txt; do',
         '      REQ="$VERIFY_ROOT/repo/$req"',
         '      if [ -f "$REQ" ]; then',
-        '        (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv pip install --python "$REQ_ENV/bin/python3" -r "$REQ") >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=requirements_sync; exit 82; }',
+        '        (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV NO_COLOR=1 UV_NO_PROGRESS=1 '
+        'python3 -I -S "$VERIFY_ROOT/requirements_bootstrap.py" "$req" "$REQ_ENV/bin/python3" "$REQ") '
+        '2>/dev/null || { echo MCP_VERIFY_ENV_STAGE=requirements_sync; exit 82; }',
         '      fi',
         '    done',
         '    MCP_CHECK_PATH="$REQ_ENV/bin:$MCP_TRUSTED_PATH"',

@@ -1652,6 +1652,104 @@ def test_workspace_verifier_forwards_receipt_unchanged(
     assert receipt["checks"][0]["command"] == "true"
 
 
+@pytest.mark.parametrize(("marker", "expected"), [
+    ("requirements-dev.txt:resolution", ("requirements-dev.txt", "resolution")),
+    ("requirements.txt:build", ("requirements.txt", "build")),
+    ("requirements-test.txt:download", ("requirements-test.txt", "download")),
+    ("requirements.txt:install", ("requirements.txt", "install")),
+    ("requirements.txt:unknown", ("requirements.txt", "unknown")),
+    ("requirements.txt:raw-secret", None),
+    ("../private.txt:build", None),
+    ("requirements.txt:build\nMCP_VERIFY_REQUIREMENTS_FAILURE=requirements.txt:resolution", None),
+    ("requirements.txt:build\nMCP_VERIFY_REQUIREMENTS_FAILURE=invalid", None),
+])
+def test_requirements_failure_details_are_fixed_enum_only(marker, expected):
+    err = candidate_verifier_module._structured_verifier_failure(
+        82, ["true"],
+        "MCP_VERIFY_ENV_STAGE=requirements_sync\nMCP_VERIFY_REQUIREMENTS_FAILURE=" + marker + "\n",
+        "arbitrary private diagnostic that is not a recognizable credential\n",
+    )
+    assert err.code == "VERIFIER_ENV_UNAVAILABLE"
+    assert err.details["bootstrap_stage"] == "requirements_sync"
+    assert err.details["mutation_occurred"] is False
+    assert "output_tail" not in err.details
+    if expected is None:
+        assert "requirements_file" not in err.details
+        assert "bootstrap_failure_class" not in err.details
+    else:
+        assert (err.details["requirements_file"], err.details["bootstrap_failure_class"]) == expected
+
+
+def test_requirements_marker_does_not_apply_to_other_bootstrap_stage():
+    err = candidate_verifier_module._structured_verifier_failure(
+        82, ["true"],
+        "MCP_VERIFY_ENV_STAGE=uv_sync\nMCP_VERIFY_REQUIREMENTS_FAILURE=requirements.txt:build\n",
+        "private diagnostic",
+    )
+    assert err.details["bootstrap_stage"] == "uv_sync"
+    assert "bootstrap_failure_class" not in err.details
+    assert "requirements_file" not in err.details
+    assert "output_tail" not in err.details
+
+
+@pytest.mark.parametrize(("diagnostic", "expected"), [
+    ("  × No solution found when resolving dependencies:", "resolution"),
+    ("error: Failed to build package", "build"),
+    ("  × Failed to download package", "download"),
+    ("error: Failed to install package", "install"),
+    ("build log says error: Failed to build package", "unknown"),
+    ("error: Failed to build package\nerror: Failed to download package", "unknown"),
+    ("arbitrary install error", "unknown"),
+])
+def test_requirements_bootstrap_reports_bounded_class_without_raw_diagnostics(
+    tmp_path: Path, diagnostic: str, expected: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    (repo / "requirements-dev.txt").write_text("pytest\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = venv ]; then\n'
+        '  for last do :; done\n'
+        '  mkdir -p "$last/bin"\n'
+        '  ln -s "$(command -v python3)" "$last/bin/python3"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "%s" "private-package-identity" >&2\n'
+        'printf "%09000d\\n" 0 >&2\n'
+        f'printf "%s\\n" {shlex.quote(diagnostic)} >&2\n'
+        'printf "%s\\n" "MCP_VERIFY_ENV_STAGE=spoof" >&2\n'
+        'exit 7\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    script = build_candidate_verifier_script(
+        staging_root=repo, expected_sha=sha, required_checks=["false"],
+    ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(repo))}", 1)
+    env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+    result = subprocess.run(
+        ["sh"], input=script, text=True, capture_output=True, timeout=30, env=env,
+    )
+    assert result.returncode == 82
+    assert result.stdout.splitlines() == [
+        f"MCP_VERIFY_REQUIREMENTS_FAILURE=requirements-dev.txt:{expected}",
+        "MCP_VERIFY_ENV_STAGE=requirements_sync",
+    ]
+    assert result.stderr == ""
+    assert subprocess.check_output(
+        ["git", "-C", str(repo), "status", "--porcelain"], text=True,
+    ) == ""
+
+
 @pytest.mark.parametrize("mode", ["success", "requirements_only", "install_failure", "symlink", "locked"])
 def test_root_requirements_bootstrap_in_disposable_verifier(tmp_path: Path, mode: str) -> None:
     repo = tmp_path / "repo"
@@ -1718,8 +1816,11 @@ def test_root_requirements_bootstrap_in_disposable_verifier(tmp_path: Path, mode
         assert not calls.exists()
     else:
         assert result.returncode == 82
-        assert result.stdout.strip() == "MCP_VERIFY_ENV_STAGE=" + (
-            "requirements_sync" if mode == "install_failure" else "requirements_invalid"
+        assert result.stdout.splitlines() == (
+            ["MCP_VERIFY_REQUIREMENTS_FAILURE=requirements.txt:unknown",
+             "MCP_VERIFY_ENV_STAGE=requirements_sync"]
+            if mode == "install_failure"
+            else ["MCP_VERIFY_ENV_STAGE=requirements_invalid"]
         )
         if mode == "symlink":
             assert not calls.exists()
