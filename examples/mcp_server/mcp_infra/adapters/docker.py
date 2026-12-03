@@ -1955,8 +1955,11 @@ async def _prepare_site_audit_lkg_forensics(
     expected_script_blob_sha: str,
     expected_script_sha256: str,
     historical_revision: str,
+    complete_historical: bool = False,
 ) -> dict[str, Any]:
     """Bind an immutable source-owned forensic helper and fixed state volume."""
+    if type(complete_historical) is not bool:
+        raise ValueError("complete_historical must be boolean")
     for name, value, length in (
         ("expected_head_sha", expected_head_sha, 40),
         ("expected_script_blob_sha", expected_script_blob_sha, 40),
@@ -2053,8 +2056,12 @@ def _site_audit_forensic_refusal_code(run: RunResult) -> str | None:
     return _SITE_AUDIT_FORENSIC_REFUSAL_CODES.get(value["error"])
 
 
-def _verified_forensic_receipt(run: RunResult, historical_revision: str) -> dict[str, Any]:
-    """Accept only the bounded, nonauthorizing source-owned evidence schema."""
+def _verified_forensic_receipt(
+    run: RunResult, historical_revision: str, *, complete_historical: bool = False,
+) -> dict[str, Any]:
+    """Accept only the explicitly selected, nonauthorizing evidence schema."""
+    if type(complete_historical) is not bool:
+        raise ValueError("complete_historical must be boolean")
     if run.exit_code != 0:
         code = _site_audit_forensic_refusal_code(run)
         if code is not None:
@@ -2073,7 +2080,10 @@ def _verified_forensic_receipt(run: RunResult, historical_revision: str) -> dict
         or value.get("accepted_lkg") is not False
         or value.get("authorizes_deployment") is not False
         or value.get("source_revision") != historical_revision
-        or value.get("historically_missing_container") != "site-audit-crm-ingress"
+        or "historically_missing_container" not in value
+        or value["historically_missing_container"] != (
+            None if complete_historical else "site-audit-crm-ingress"
+        )
     ):
         raise RuntimeError("Site Audit forensic evidence attempts to override LKG acceptance")
     if not re.fullmatch(r"[0-9a-f]{64}", str(value.get("historical_state_sha256") or "")):
@@ -2086,7 +2096,9 @@ def _verified_forensic_receipt(run: RunResult, historical_revision: str) -> dict
     if not isinstance(protected, dict) or set(protected) != set(_SITE_AUDIT_PROTECTED_CONTAINERS):
         raise RuntimeError("forensic protected inventory is incomplete")
     drift = value.get("historical_protected_identity_drift")
-    original = set(_SITE_AUDIT_PROTECTED_CONTAINERS) - {"site-audit-crm-ingress"}
+    original = set(_SITE_AUDIT_PROTECTED_CONTAINERS)
+    if not complete_historical:
+        original.remove("site-audit-crm-ingress")
     if (
         not isinstance(drift, list)
         or any(not isinstance(x, str) for x in drift)
@@ -5961,12 +5973,15 @@ async def docker_prepare_site_audit_lkg_recovery(
     expected_script_sha256: str,
     historical_revision: str,
     timeout: int = 240,
+    complete_historical: bool = False,
 ) -> dict[str, Any]:
-    """ADMIN + HIGH-RISK confirmation to preserve an incomplete historical LKG.
+    """ADMIN + HIGH-RISK confirmation to preserve historical LKG evidence.
 
-    This is **not** accepted-LKG recovery or a deployment. An immutable
-    source-pinned forensic helper first proves the fixed live inventory.
-    Confirmation permits only creation of append-only recovery evidence.
+    Default: six historical protected entries, missing ingress. Explicit
+    complete_historical=True requires seven historical protected entries.
+    Neither mode accepts an LKG or deploys anything. The immutable helper
+    must prove the same fixed live inventory; confirmation permits only
+    append-only forensic evidence.
     """
     params = {
         "candidate_project": candidate_project,
@@ -5974,12 +5989,22 @@ async def docker_prepare_site_audit_lkg_recovery(
         "expected_script_blob_sha": expected_script_blob_sha,
         "expected_script_sha256": expected_script_sha256,
         "historical_revision": historical_revision,
+        "complete_historical": complete_historical,
     }
     try:
+        if type(complete_historical) is not bool:
+            raise ValueError("complete_historical must be boolean")
         timeout = int(timeout)
         if not 180 <= timeout <= 900:
             raise ValueError("Site Audit forensic timeout must be 180..900 seconds")
-        plan = await _prepare_site_audit_lkg_forensics(**params)
+        plan = await _prepare_site_audit_lkg_forensics(
+            candidate_project=candidate_project,
+            expected_head_sha=expected_head_sha,
+            expected_script_blob_sha=expected_script_blob_sha,
+            expected_script_sha256=expected_script_sha256,
+            historical_revision=historical_revision,
+            complete_historical=complete_historical,
+        )
         run = await _docker_client().run_site_audit_lkg_forensics(
             helper_image_id=plan["helper_image_id"],
             candidate_root=plan["candidate_root"],
@@ -5989,8 +6014,11 @@ async def docker_prepare_site_audit_lkg_recovery(
             expected_script_sha256=plan["expected_script_sha256"],
             archive=False,
             timeout=timeout,
+            complete_historical=complete_historical,
         )
-        receipt = _verified_forensic_receipt(run, historical_revision)
+        receipt = _verified_forensic_receipt(
+            run, historical_revision, complete_historical=complete_historical,
+        )
     except (ValueError, RuntimeError, OSError) as exc:
         return tool_error(
             tool="docker_prepare_site_audit_lkg_recovery",
@@ -6005,11 +6033,14 @@ async def docker_prepare_site_audit_lkg_recovery(
          "expected_historical_state_sha256": receipt["historical_state_sha256"],
          "expected_receipt_fingerprint": _site_audit_forensic_fingerprint(receipt)},
         "Archive Site Audit historical LKG evidence without changing deploy.json "
-        f"(historical={historical_revision[:12]}, source={expected_head_sha[:12]})",
+        f"(historical={historical_revision[:12]}, source={expected_head_sha[:12]}, "
+        f"mode={'complete-seven' if complete_historical else 'legacy-six'})",
         risk="high",
         required_scope="mcp:docker:admin",
     )
-    return _confirmation_response(action)
+    response = _confirmation_response(action)
+    response["result"]["complete_historical"] = complete_historical
+    return response
 
 
 async def _docker_prepare_site_audit_lkg_recovery_impl(
@@ -6021,14 +6052,18 @@ async def _docker_prepare_site_audit_lkg_recovery_impl(
     expected_historical_state_sha256: str,
     expected_receipt_fingerprint: str,
     timeout: int = 240,
+    complete_historical: bool = False,
 ) -> dict[str, Any]:
     """Exact-lease confirmation handler; never edits accepted LKG or Docker."""
+    if type(complete_historical) is not bool:
+        raise ValueError("complete_historical must be boolean")
     plan = await _prepare_site_audit_lkg_forensics(
         candidate_project=candidate_project,
         expected_head_sha=expected_head_sha,
         expected_script_blob_sha=expected_script_blob_sha,
         expected_script_sha256=expected_script_sha256,
         historical_revision=historical_revision,
+        complete_historical=complete_historical,
     )
     if not re.fullmatch(r"[0-9a-f]{64}", expected_historical_state_sha256):
         raise RuntimeError("forensic historical state digest lease is invalid")
@@ -6043,10 +6078,12 @@ async def _docker_prepare_site_audit_lkg_recovery_impl(
         "historical_revision": historical_revision,
         "expected_script_sha256": plan["expected_script_sha256"],
         "timeout": timeout,
+        "complete_historical": complete_historical,
     }
     fresh = _verified_forensic_receipt(
         await client.run_site_audit_lkg_forensics(**common, archive=False),
         historical_revision,
+        complete_historical=complete_historical,
     )
     if (
         fresh["historical_state_sha256"] != expected_historical_state_sha256
@@ -6056,6 +6093,7 @@ async def _docker_prepare_site_audit_lkg_recovery_impl(
     archived = _verified_forensic_receipt(
         await client.run_site_audit_lkg_forensics(**common, archive=True),
         historical_revision,
+        complete_historical=complete_historical,
     )
     if archived != fresh:
         raise RuntimeError("forensic observations changed while archiving; inspect the evidence before retry")
@@ -6065,6 +6103,8 @@ async def _docker_prepare_site_audit_lkg_recovery_impl(
         "docker_prepare_site_audit_lkg_recovery",
         result={
             "status": "forensic_archive_created",
+            "complete_historical": complete_historical,
+            "historically_missing_container": archived["historically_missing_container"],
             "historical_revision": historical_revision,
             "source_revision": expected_head_sha,
             "historical_state_sha256": archived["historical_state_sha256"],

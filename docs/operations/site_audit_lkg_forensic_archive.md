@@ -1,7 +1,9 @@
 # Site Audit: protected historical LKG forensic archive
 
-The live historical Site Audit deploy-state lacks the original CRM ingress identity.
-This cannot be repaired by adding a current identity to the old record.
+Historical Site Audit deploy-state can contain six protected identities (the
+original legacy record lacked CRM ingress), or all seven protected identities
+whose current runtime identities have since drifted. Neither case permits
+backdating observations or rewriting the historical record.
 
 ## Dedicated operator action
 
@@ -10,6 +12,22 @@ operation. The requesting operator binds a registered **clean exact-head Site Au
 candidate**, its script Git blob and SHA-256, and the exact historical source revision.
 Gateway resolves the fixed deploy-state volume and fixed source-owned script path.
 It rejects mismatched Git state, untrusted volumes and helper images.
+
+Select the historical inventory explicitly:
+- Omit `complete_historical` (or set it to `false`) for the legacy six-entry
+  receipt with `historically_missing_container="site-audit-crm-ingress"`.
+- Set `complete_historical=true` only for an independently reviewed historical
+  seven-entry receipt and a pinned source helper supporting
+  `--complete-historical`. The receipt must contain an explicit
+  `historically_missing_container=null`; all seven current protected
+  observations must carry historical comparison flags, including CRM ingress.
+
+The mode is bound to the high-risk confirmation and repeated helper invocation.
+Gateway never infers it from the historical file or falls back to the other
+mode. Both modes require the fixed canonical live ingress, five audit targets,
+and seven protected containers to pass health and identity observation.
+A separately named recovery ingress does not satisfy this contract. No mode
+permits an accepted LKG or production mutation.
 
 The first read-only Docker helper run checks 12 live containers and the old
 deployment receipt. It reports a forensic snapshot, **not** an accepted LKG.

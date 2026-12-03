@@ -1535,6 +1535,7 @@ class DockerClient:
         expected_script_sha256: str,
         archive: bool,
         timeout: int = 180,
+        complete_historical: bool = False,
     ) -> RunResult:
         """Run only the source-pinned forensic Site Audit LKG helper.
 
@@ -1544,6 +1545,8 @@ class DockerClient:
         The Docker socket is needed for *container inspect* and is therefore
         entrusted only to the exact Git-blob/SHA256 pinned script.
         """
+        if type(complete_historical) is not bool:
+            raise ValueError("complete_historical must be boolean")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", helper_image_id):
             raise ValueError("helper_image_id must be a verified immutable image ID")
         candidate_root = self._validate_deploy_mount_path(candidate_root, "candidate_root")
@@ -1594,6 +1597,8 @@ exec(compile(raw, path, "exec"), {"__name__": "__main__", "__file__": path, "__p
             "--expected-revision", historical_revision,
             "--stability-seconds", "10",
         ]
+        if complete_historical:
+            argv.append("--complete-historical")
         if archive:
             argv.append("--archive")
         return await self._run_with_result(argv, timeout=float(timeout))
