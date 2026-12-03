@@ -2575,7 +2575,7 @@ def git_write_capabilities(
     client: GatewayClient,
     project: str,
 ) -> dict[str, Any]:
-    """Probe index/objects/refs/HEAD/FETCH_HEAD writeability on the Git mutation plane."""
+    """Probe Git metadata writeability, including current tracking ref and reflog."""
     _validate_project(project)
     return probe_git_write_capabilities(client, project)
 
@@ -2679,9 +2679,10 @@ def _git_write_preflight(
     action: str,
     required_components: tuple[str, ...],
     branch: str | None = None,
+    tracking_ref: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Collect and validate one non-mutating capability snapshot."""
-    probe = probe_git_write_capabilities(client, project, branch=branch)
+    probe = probe_git_write_capabilities(client, project, branch=branch, tracking_ref=tracking_ref)
     return (
         _git_write_preflight_from_probe(
             project,
@@ -3228,7 +3229,8 @@ def git_fetch_ref(
         project,
         tool_name="git_fetch_ref",
         action="fetch_guarded_remote_ref",
-        required_components=("objects", "refs", "fetch_head"),
+        required_components=("objects", "refs", "fetch_head", "tracking_refs"),
+        tracking_ref=f"refs/remotes/{remote}/{branch}",
     )
     if preflight_error is not None:
         return preflight_error
