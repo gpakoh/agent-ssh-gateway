@@ -364,6 +364,77 @@ def test_default_import_preserves_clean_local_commits_ahead_of_remote_feature(ma
     assert (m.root / "unpublished.txt").read_text() == "preserve local feature work\n"
 
 
+@pytest.mark.parametrize("status", [404, 403, 500])
+@pytest.mark.parametrize("feature_import", [False, True])
+def test_missing_feature_lease_is_absence_aware(managed, monkeypatch, status, feature_import):
+    import httpx
+
+    m = managed
+    original = git._gitea_get
+    feature_path = "/repos/owner/repo/branches/fix%2Fexisting-work"
+
+    def api(path, *, token):
+        if path == feature_path:
+            request = httpx.Request("GET", "https://git.example.com" + path)
+            response = httpx.Response(status, request=request)
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError("GIT_PUSH_FAILED") from exc
+        return original(path, token=token)
+
+    monkeypatch.setattr(git, "_gitea_get", api)
+    result = fetch(m, branch=m.feature if feature_import else "main",
+                   expected=m.head if feature_import else m.target)
+    if status == 404 and not feature_import:
+        assert result["ok"], result
+        assert result["result"]["remote_feature_head"] is None
+        assert result["result"]["feature_head_relation"] == "remote_feature_absent"
+        assert git._read_ref(m.root, "refs/remotes/origin/main") == m.target
+    else:
+        assert not result["ok"], result
+        assert m.published == []
+        assert git._read_ref(m.root, "refs/remotes/origin/main") == m.base
+        if status == 404:
+            assert result["error"]["code"] == "SOURCE_REF_NOT_AVAILABLE"
+    assert_preserved(m)
+
+
+@pytest.mark.parametrize("initially_absent", [False, True])
+def test_feature_presence_change_invalidates_default_import(managed, monkeypatch, initially_absent):
+    import httpx
+
+    m = managed
+    original = git._gitea_get
+    absent = initially_absent
+
+    def api(path, *, token):
+        if absent and path.endswith("/branches/fix%2Fexisting-work"):
+            request = httpx.Request("GET", "https://git.example.com" + path)
+            response = httpx.Response(404, request=request)
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError("GIT_PUSH_FAILED") from exc
+        return original(path, token=token)
+
+    def publish(*args):
+        nonlocal absent
+        result = m.publish(*args)
+        absent = not absent
+        return result
+
+    monkeypatch.setattr(git, "_gitea_get", api)
+    monkeypatch.setattr(agent_sources, "materialize_trusted_remote_bundle", publish)
+    result = fetch(m)
+    assert not result["ok"], result
+    assert result["error"]["code"] == "HEAD_MISMATCH"
+    assert result["error"]["details"]["stage"] == "remote_lease_recheck"
+    assert result["error"]["details"]["tracking_ref_update_attempted"] is False
+    assert git._read_ref(m.root, "refs/remotes/origin/main") == m.base
+    assert_preserved(m)
+
+
 def test_default_import_rejects_divergent_remote_feature_even_if_local_clean(managed):
     m = managed
     m.head = commit(m.root, "unpublished.txt", "local commit\n")
