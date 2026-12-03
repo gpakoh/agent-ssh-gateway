@@ -50,6 +50,22 @@ def test_case_sensitive_nod_source_repo_pin_is_required_by_deploy():
     assert compare_gitea_only_bindings(expect, yaml.safe_dump(mounted).encode()) == []
 
 
+def test_js_chat_engine_reviewed_catalog_pins_canonical_repo():
+    source = (Path(__file__).resolve().parents[1] / "projects.yaml").read_bytes()
+    entries = _projects(source)
+    entry = entries["js-chat-engine"]
+    assert entry["gitea_repo"] == "gpakoh/js-chat-engine"
+    assert "JS_chat-engine" not in entries
+    mounted = yaml.safe_load(source)
+    mounted["projects"]["JS_chat-engine"] = mounted["projects"].pop("js-chat-engine")
+    assert compare_gitea_only_bindings(source, yaml.safe_dump(mounted).encode()) == [
+        "JS_chat-engine", "js-chat-engine",
+    ]
+    mounted["projects"]["js-chat-engine"] = mounted["projects"].pop("JS_chat-engine")
+    mounted["projects"]["js-chat-engine"]["description"] = "operator-owned description"
+    assert compare_gitea_only_bindings(source, yaml.safe_dump(mounted).encode()) == []
+
+
 def test_extra_or_cross_owner_source_repo_pin_fails_closed():
     source = yaml.safe_load(registry())
     mounted = yaml.safe_load(registry())
