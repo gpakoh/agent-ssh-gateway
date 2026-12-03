@@ -261,10 +261,28 @@ def test_both_verifier_paths_guard_all_uv_commands():
                 and ("uv run " in line or "uv sync " in line or "uv pip " in line)
             ]
             assert commands
+            # The coverage cleanup needs the real child status. Accept the
+            # exact conditional launcher shape as well as a direct launcher;
+            # never accept a bare uv command inside a conditional.
             assert all(
-                line.startswith("verifier_uv uv ") or line.startswith("verifier_uv uv")
+                line.startswith("verifier_uv uv ")
+                or (
+                    tool == "pytest"
+                    and line.startswith("if verifier_uv uv run ")
+                    and line.endswith(" 2>&1; then")
+                )
                 for line in commands
             ), commands
+            assert all(
+                script.index("flock -n 9") < script.index(line)
+                for line in commands
+            ), commands
+            if tool == "pytest":
+                assert sum(
+                    line.startswith("if verifier_uv uv run ")
+                    for line in commands
+                ) == 1
+                assert 'exit "$_MCP_COVERAGE_CHECK_STATUS"' in script
     primary_compileall = _build_primary_script("compileall", "/safe/project", ["tests"])
     assert "verifier_uv uv run --no-project" in primary_compileall
     fallback = _build_readonly_fallback_script("pytest", "/safe/project", ["tests"])
