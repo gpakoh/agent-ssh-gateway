@@ -1500,6 +1500,29 @@ def _run_uv_tool(
     if project_dir.is_dir():
         for selected in targets:
             source = selected.partition("::")[0]
+            if tool_key == "pytest" and "::" in selected:
+                # A node ID is not a filesystem name. Validate the real
+                # source before stat or SSH submission, including symlinks.
+                if not source:
+                    return tool_error(
+                        code="INVALID_INPUT",
+                        message="A pytest node ID must include a source path",
+                        tool_name=tool_name,
+                    )
+                try:
+                    (project_dir / source).resolve().relative_to(project_dir.resolve())
+                except ValueError:
+                    return tool_error(
+                        code="POLICY_DENIED",
+                        message="Pytest node ID source is outside the registered project",
+                        tool_name=tool_name,
+                    )
+                except (OSError, RuntimeError):
+                    return tool_error(
+                        code="INVALID_INPUT",
+                        message="Pytest node ID source could not be resolved safely",
+                        tool_name=tool_name,
+                    )
             if source.endswith(".py") and not any(char in source for char in "*?[]"):
                 try:
                     (project_dir / source).stat()
@@ -4254,13 +4277,26 @@ def git_push(
     return git_push_control_plane(project=project, remote=remote, branch=branch)
 
 
-def run_tests(client: GatewayClient, project: str) -> dict[str, Any]:
-    """Submit the full test suite (pytest -q) as a background job.
+def run_tests(
+    client: GatewayClient, project: str, target: list[str] | str | None = None,
+) -> dict[str, Any]:
+    """Submit all or selected pytest tests as a background job.
 
-    Returns immediately with the job_id; poll via gateway_job_status /
-    gateway_job_result. run_pytest() covers targeted synchronous runs.
+    Returns the job_id; poll via gateway_job_status / gateway_job_result.
+    Omitting target preserves the full-suite behavior.
     """
-    return _run_uv_tool(client, project, "pytest", "run_tests", ["."], async_submit=True)
+    if target is not None:
+        selected = [target] if isinstance(target, str) else target
+        if not selected or any(
+            not item.strip() or item.lstrip().startswith("-") or Path(item).is_absolute()
+            for item in selected
+        ):
+            return tool_error(
+                code="INVALID_INPUT",
+                message="Explicit test targets must be nonempty relative paths or pytest node IDs, not options",
+                tool_name="run_tests",
+            )
+    return _run_uv_tool(client, project, "pytest", "run_tests", target, async_submit=True)
 
 
 def run_lint(client: GatewayClient, project: str) -> dict[str, Any]:

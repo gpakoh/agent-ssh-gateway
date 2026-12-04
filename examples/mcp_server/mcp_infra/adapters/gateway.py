@@ -1430,18 +1430,18 @@ def gateway_git_push(
     )
 
 
-def gateway_run_tests(project: str) -> dict[str, Any]:
-    """Submit the project's full test suite (pytest -q) as a background job.
+def gateway_run_tests(project: str, target: list[str] | str | None = None) -> dict[str, Any]:
+    """Submit all or selected pytest tests as a background job.
 
-    Returns immediately with the job_id (status running); poll with
-    gateway_job_status / gateway_job_result. Use run_pytest for a targeted
-    synchronous run.
+    Target is a project-relative file, directory, pytest node ID or list.
+    Omit target for the full suite. Poll the returned job_id with
+    gateway_job_status / gateway_job_result; use run_pytest for synchronous runs.
     """
     return run_tool(
         tool="run_tests",
         title="run tests",
-        fn=lambda: run_tests(_server_client(), project),
-        success_text="Submitted project test suite.",
+        fn=lambda: run_tests(_server_client(), project, target),
+        success_text="Submitted project tests.",
     )
 
 
