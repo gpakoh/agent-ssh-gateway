@@ -1063,6 +1063,114 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("directive", ["-r", "--requirement", "-c", "--constraint"])
+def test_real_uv_requirements_include_change_invalidates_cached_environment(
+    tmp_path, trusted_verifier_root, directive,
+):
+    """Use real uv, local wheel fixtures and no index/network dependencies."""
+    import subprocess
+    import zipfile
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    if shutil.which("uv") is None:
+        pytest.skip("actual uv executable required")
+    project = tmp_path / "requirements-project"
+    project.mkdir()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    for version in ("1.0", "2.0"):
+        dist = f"verifier_fixture-{version}.dist-info"
+        with zipfile.ZipFile(wheels / f"verifier_fixture-{version}-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                "verifier_fixture.py",
+                "def main():\n"
+                "    import os\n"
+                "    from pathlib import Path\n"
+                "    payload = Path(__file__).with_name('verifier_fixture_payload.py')\n"
+                "    os.utime(payload, (1735689600, 1735689600))\n"
+                "    print('FIXTURE_SOURCE=' + payload.read_text().strip())\n"
+                "    from verifier_fixture_payload import VERSION\n"
+                "    print('FIXTURE_VERSION=' + VERSION)\n",
+            )
+            # Deliberately equal length and mtime after import, as can occur
+            # when two wheel versions are installed in the same second.
+            wheel.writestr("verifier_fixture_payload.py", f"VERSION = '{version}'\n")
+            wheel.writestr(
+                f"{dist}/METADATA",
+                f"Metadata-Version: 2.1\nName: verifier-fixture\nVersion: {version}\n",
+            )
+            wheel.writestr(
+                f"{dist}/WHEEL",
+                "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            # A tiny deterministic stand-in check; real uv installs/launches it.
+            wheel.writestr(f"{dist}/entry_points.txt", "[console_scripts]\npytest = verifier_fixture:main\n")
+            wheel.writestr(f"{dist}/RECORD", "")
+    top = project / "requirements.txt"
+    nested = project / "selected.txt"
+    is_constraint = directive in {"-c", "--constraint"}
+    top_content = (
+        f"verifier-fixture\n{directive} selected.txt\n"
+        if is_constraint else f"{directive} selected.txt\n"
+    )
+    top.write_text(top_content, encoding="utf-8")
+
+    def selection(version):
+        if is_constraint:
+            return f"verifier-fixture=={version}\n"
+        return str(wheels / f"verifier_fixture-{version}-py3-none-any.whl") + "\n"
+
+    nested.write_text(selection("1.0"), encoding="utf-8")
+    script = _build_readonly_fallback_script("pytest", str(project), ["."])
+    env = dict(
+        os.environ, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        UV_NO_INDEX="1", UV_LINK_MODE="copy", UV_FIND_LINKS=str(wheels),
+    )
+
+    def run():
+        before = {path.name: path.read_bytes() for path in project.iterdir()}
+        result = subprocess.run(
+            ["sh", "-c", script], env=env, text=True, capture_output=True,
+            timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert {path.name: path.read_bytes() for path in project.iterdir()} == before
+        return result
+
+    first = run()
+    assert "FIXTURE_VERSION=1.0" in first.stdout
+    fallback = next(trusted_verifier_root.glob("*/fallback-u*"))
+    # Simulate a pre-existing, owned fallback root with inherited group
+    # write permissions. Migration must not refuse a valid old environment.
+    fallback.chmod(stat.S_IMODE(fallback.stat().st_mode) | 0o020)
+    nested.write_text(selection("2.0"), encoding="utf-8")
+    second = run()
+    assert "FIXTURE_SOURCE=VERSION = '2.0'" in second.stdout
+    assert "FIXTURE_VERSION=2.0" in second.stdout, second.stdout + second.stderr
+    assert "VERIFIER_CHECK_PHASE: sync" in second.stderr
+    assert top.read_text(encoding="utf-8") == top_content
+    assert not fallback.stat().st_mode & 0o022
+
+    # A symlink at the owned bytecode-cache path must fail closed, not
+    # redirect cache invalidation or Python writes to another directory.
+    cache = fallback / ".pycache"
+    assert cache.is_dir()
+    cache.rename(fallback / ".saved-pycache")
+    sentinel = tmp_path / "unrelated-cache"
+    sentinel.mkdir()
+    (sentinel / "keep").write_text("unchanged", encoding="utf-8")
+    cache.symlink_to(sentinel, target_is_directory=True)
+    rejected = subprocess.run(
+        ["sh", "-c", script], env=env, text=True, capture_output=True,
+        timeout=15, check=False,
+    )
+    assert rejected.returncode == 90, rejected.stdout + rejected.stderr
+    assert "VERIFIER_ROOT_UNSAFE: invalid fallback bytecode cache" in rejected.stderr
+    assert (sentinel / "keep").read_text(encoding="utf-8") == "unchanged"
+    assert cache.is_symlink()
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_readonly_fallback_does_not_reuse_interrupted_sync_after_source_revert(
     tmp_path, trusted_verifier_root, locked,

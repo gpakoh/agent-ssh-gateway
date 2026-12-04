@@ -1201,6 +1201,54 @@ def _verifier_requirement_paths(targets: list[str]) -> tuple[str, ...]:
     return (*req_names, *(f"{directory}/{req}" for directory in sorted(scoped_dirs) for req in req_names))
 
 
+def _fallback_bytecode_cache_command(*, invalidate: bool = False) -> str:
+    """Prepare or reset only the owned fallback cache, under the verifier lock."""
+    # Existing fallback roots may inherit group-write ACLs despite umask.
+    # Normalize only the owned user-specific directory, not the shared
+    # verifier root, source tree, or another user's environment. Directory
+    # descriptors prevent a symlink substitution from redirecting cleanup.
+    source = """
+import os
+import shutil
+import stat
+import sys
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root = os.fstat(fd)
+        if root.st_uid != os.geteuid():
+            raise OSError("wrong fallback owner")
+        if root.st_mode & 0o022:
+            os.fchmod(fd, stat.S_IMODE(root.st_mode) & ~0o022)
+        if os.fstat(fd).st_mode & 0o022:
+            raise OSError("unsafe fallback permissions")
+        try:
+            cache = os.stat(".pycache", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            cache = None
+        if cache is not None:
+            if not stat.S_ISDIR(cache.st_mode) or cache.st_uid != os.geteuid():
+                raise OSError("invalid cache")
+            if sys.argv[2] == "reset":
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise OSError("safe cache removal unavailable")
+                shutil.rmtree(".pycache", dir_fd=fd)
+                cache = None
+            elif cache.st_mode & 0o077:
+                raise OSError("unsafe cache permissions")
+        if cache is None:
+            os.mkdir(".pycache", mode=0o700, dir_fd=fd)
+    finally:
+        os.close(fd)
+except OSError:
+    print("VERIFIER_ROOT_UNSAFE: invalid fallback bytecode cache", file=sys.stderr)
+    raise SystemExit(90)
+"""
+    action = "reset" if invalidate else "prepare"
+    return f'python3 -c {shlex.quote(source)} "$TMP_ROOT" {action}'
+
+
 def _build_readonly_fallback_script(
     tool_key: str,
     project_dir: str,
@@ -1257,10 +1305,13 @@ def _build_readonly_fallback_script(
         f"TMP_ROOT={tmp_root}",
         'export WORKSPACE_REGISTRY_ROOT="$PROJECT_DIR"',
         'export UV_PROJECT_ENVIRONMENT="$TMP_ROOT/.venv"',
-        f"export PYTHONPYCACHEPREFIX={shlex.quote(_verifier_project_cache_root(project_dir) + '/pycache')}",
         'if [ -L "$TMP_ROOT" ]; then echo "VERIFIER_ROOT_UNSAFE: fallback root is a symlink" >&2; exit 90; fi',
-        'if [ ! -e "$TMP_ROOT" ]; then mkdir -p "$TMP_ROOT"; fi',
+        'if [ ! -e "$TMP_ROOT" ]; then mkdir -m 700 "$TMP_ROOT"; fi',
         'if [ ! -d "$TMP_ROOT" ]; then echo "VERIFIER_ROOT_UNSAFE: fallback root is not a directory" >&2; exit 90; fi',
+        # Keep fallback bytecode separate from primary checks and other
+        # users. Use one fixed private cache, not per-run cache directories.
+        _fallback_bytecode_cache_command(),
+        'export PYTHONPYCACHEPREFIX="$TMP_ROOT/.pycache"',
         'SOURCE_META="$TMP_ROOT/.source-pyproject.toml"',
         'SOURCE_META_NEW="$TMP_ROOT/.source-pyproject.toml.new"',
         'SOURCE_LOCK="$TMP_ROOT/.source-uv.lock"',
@@ -1302,6 +1353,15 @@ def _build_readonly_fallback_script(
         '    if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
         '    if [ -f "$req_src" ]; then',
         '      if [ ! -f "$req_cache" ] || ! diff -q "$req_src" "$req_cache" >/dev/null 2>&1; then NEED_SYNC=1; fi',
+        # A flat file snapshot does not attest included requirements or
+        # constraints. Do not parse or traverse arbitrary pip directives:
+        # conservatively resync on option/path-like lines or continuations.
+        # Unknown read failures also invalidate the reuse decision.
+        '      if LC_ALL=C grep -Eq \'^[[:space:]]*[^[:alnum:]#[:space:]]|\\\\\' "$req_src"; then',
+        '        NEED_SYNC=1',
+        '      else',
+        '        if [ "$?" -ne 1 ]; then NEED_SYNC=1; fi',
+        '      fi',
         '    elif [ -f "$req_cache" ]; then',
         "      NEED_SYNC=1",
         "    fi",
@@ -1321,6 +1381,10 @@ def _build_readonly_fallback_script(
         # Publish a new stamp only after all installs and snapshots succeed.
         '  rm -f "$STAMP"',
         '  echo "VERIFIER_CHECK_PHASE: sync" >&2',
+        # Reinstalled wheels can have identical file size and integer mtime.
+        # Python's timestamp-based bytecode would then accept stale code.
+        # Invalidate only this fallback's owned cache while FD9 is held.
+        "  " + _fallback_bytecode_cache_command(invalidate=True),
         "  if [ $HAS_LOCK -eq 1 ]; then",
         # Sync the locked dependency graph without editable-installing the
         # source project. --frozen forbids lock writes and the external venv
