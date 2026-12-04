@@ -62,6 +62,13 @@ services:
       - OPENCODE_ADMISSION_POLL_SECONDS=${OPENCODE_ADMISSION_POLL_SECONDS:-2}
     volumes:
       - ${WORKSPACE_HOST_PATH:-..}:${WORKSPACE_CONTAINER_PATH:-/workspace}:rw
+      # Exact existing configuration checkout only (no models, user data or parent tree).
+      - type: bind
+        source: /media/confyui/Docker
+        target: /media/confyui/Docker
+        read_only: false
+        bind:
+          create_host_path: false
       # Operator-installed Android SDK, exposed read-only to the executor.
       - ${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}:/opt/android-sdk:ro
       - agent_runtime:/var/lib/mcp-agent
@@ -459,6 +466,13 @@ services:
       # project volumes mounted :ro") -- read access for search_text/
       # read_file/run_tests/etc., no write path opened by this mount.
       - ${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:rw
+      # Exact existing configuration checkout only (no models, user data or parent tree).
+      - type: bind
+        source: /media/confyui/Docker
+        target: /media/confyui/Docker
+        read_only: false
+        bind:
+          create_host_path: false
       # Explicit Astra source-tree bind: must already exist on host. Compose's
       # short syntax could silently create a fresh empty directory, hiding a
       # wrong site root and exposing a false-success project registry.

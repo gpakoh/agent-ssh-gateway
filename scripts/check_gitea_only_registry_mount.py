@@ -44,7 +44,7 @@ _UniqueKeysLoader.add_constructor(
 )
 
 
-def _projects(raw: bytes) -> dict[str, dict[str, Any]]:
+def _registry_document(raw: bytes) -> dict[str, Any]:
     if len(raw) > _MAX_CONFIG_BYTES:
         raise RegistryDrift("registry config exceeds size limit")
     try:
@@ -56,17 +56,24 @@ def _projects(raw: bytes) -> dict[str, dict[str, Any]]:
     entries = doc["projects"]
     if any(not isinstance(k, str) or not isinstance(v, dict) for k, v in entries.items()):
         raise RegistryDrift("registry contains malformed project")
-    return entries
+    return doc
+
+
+def _projects(raw: bytes) -> dict[str, dict[str, Any]]:
+    return _registry_document(raw)["projects"]
 
 
 def compare_gitea_only_bindings(expected: bytes, mounted: bytes) -> list[str]:
     """Return IDs with missing/changed explicit coordination repo contracts; no secrets.
 
-    Compare only the source-controlled Gitea-only contracts. Unrelated host
-    project entries may differ independently and must never be overwritten.
+    Compare source-controlled Gitea-only and explicitly pinned contracts.
+    For named-root pins, also require the exact reviewed checkout location.
+    Unrelated host project entries may differ and must never be overwritten.
     """
-    source_projects = _projects(expected)
-    host_projects = _projects(mounted)
+    source_doc = _registry_document(expected)
+    host_doc = _registry_document(mounted)
+    source_projects = source_doc["projects"]
+    host_projects = host_doc["projects"]
     source_only = {
         key: cfg for key, cfg in source_projects.items()
         if cfg.get("type") == "coordination-only"
@@ -122,6 +129,25 @@ def compare_gitea_only_bindings(expected: bytes, mounted: bytes) -> list[str]:
             or have.get("type") != want.get("type")
         ):
             changed.append(project_id)
+            continue
+        # A reviewed named root is part of the pinned checkout identity.
+        # Do not silently use the default root or a different host directory.
+        selector = want.get("root_selector")
+        if selector is not None:
+            source_roots = source_doc.get("registry_roots")
+            host_roots = host_doc.get("registry_roots")
+            if (
+                not isinstance(selector, str)
+                or not isinstance(source_roots, dict)
+                or not isinstance(host_roots, dict)
+                or not isinstance(source_roots.get(selector), str)
+                or not Path(source_roots[selector]).is_absolute()
+                or host_roots.get(selector) != source_roots[selector]
+                or have.get("root_selector") != selector
+                or have.get("root") != want.get("root")
+                or have.get("parent") != want.get("parent")
+            ):
+                changed.append(project_id)
     return sorted(set(changed))
 
 

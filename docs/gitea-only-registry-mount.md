@@ -55,3 +55,41 @@ rewrite the host file or bypass the guard. Running services stay unchanged.
    artificial Issue in the target repository as a smoke test.
 
 Close #703 only after the full runtime contract has passed.
+
+## ComfyUI configuration checkout (infra-quart #910)
+
+The registered project `comfyui-config` pins `gpakoh/comfyui-config` and the
+existing named root `/media/confyui/Docker`. Its source-controlled relative
+root is `.` (the named root itself). The generic runtime registration tool
+continues to require a safe nonempty child path; no expansion of that API is
+needed. The parent tree, model weights, user files and build context outside
+the checkout are deliberately not mounted. The checkout is mounted at the
+identical absolute path, read-write, only for the OAuth/admin and ordinary
+project SSH executor planes. The separate OpenCode executor and bearer-only
+MCP service gain no mount. No new Docker Compose execution allowlist is granted.
+
+Before deployment, verify the existing host directory is a real directory
+and is the canonical Git checkout for the pinned repository. Ensure the local
+Git remote does not embed credentials before exposing the checkout to the
+project SSH executor. Check narrow file and Git metadata permissions for the
+actual execution UID; do not recursively change ownership or modes. The
+Compose binds set `create_host_path: false`; an absent source must not
+silently become a new empty directory.
+
+Reconcile only the new named-root and project stanzas in the actual mounted
+operator registry using the exact-hash procedure above, preserving all other
+entries. The predeploy guard compares the pinned repo, type, selector,
+relative root and exact named-root location. Missing or divergent mappings
+refuse deployment. Verify the approved source and current operator registry
+before recreation; do not bypass the guard by copying the full source YAML.
+
+After the reviewed Gateway deployment, require read-only `project_list`,
+`info` and `git_status` on `comfyui-config` to resolve the existing checkout,
+verify the approved Git branch/HEAD, and use `read_file` on its Compose
+configuration. Check `git_write_capabilities` separately. Confirm the
+ComfyUI image, container and restart count are unchanged. This registration
+does not authorize GPU switching, ComfyUI build/up or deployment.
+
+Rollback uses the reviewed source revert and the exact-hash removal of only
+these new operator-registry stanzas, followed by the approved Gateway
+deployment. Never remove the ComfyUI directory or its contents.
