@@ -503,7 +503,9 @@ def _uv_selected_executable_missing(tool: str, raw: dict[str, Any]) -> bool:
     ]
 
 
-def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
+def _verifier_environment_failure(
+    tool: str, raw: dict[str, Any], *, allow_external_fallback: bool = False,
+) -> str | None:
     """Share environment diagnostics across primary and fallback runners."""
     env_failure = _classify_env_failure(
         (raw.get("stderr") or "") + "\n" + (
@@ -516,7 +518,31 @@ def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
         return "VERIFIER_ENV_UNAVAILABLE"
     if _uv_selected_executable_missing(tool, raw):
         return "VERIFIER_BOOTSTRAP_FAILED"
-    return env_failure
+    if env_failure is not None:
+        return env_failure
+    # uv sync and the actual check share exit codes 1 and 2. Only a
+    # sync-only phase can refine this diagnostic: once execute was reached,
+    # preserve the check's exit status. Keep the existing primary missing-
+    # lock/project fallback eligibility; a failed fallback is terminal.
+    # This classification does not authorize another execution.
+    phases = [
+        line
+        for line in str(raw.get("stderr") or "").splitlines()
+        if line.startswith("VERIFIER_CHECK_PHASE:")
+    ]
+    if phases == ["VERIFIER_CHECK_PHASE: sync"]:
+        if raw.get("exit_code") == 1:
+            return "VERIFIER_BOOTSTRAP_FAILED"
+        if raw.get("exit_code") == 2:
+            if allow_external_fallback and _uv_run_needs_external_fallback(raw):
+                return None
+            if not raw.get("wait_timed_out") and raw.get("status") not in {
+                "pending", "running", "cancelling", "cancelled", "ambiguous",
+            }:
+                stdout = str(raw.get("stdout") or raw.get("output") or "").lower()
+                if "test session starts" not in stdout and "collected " not in stdout:
+                    return "VERIFIER_BOOTSTRAP_FAILED"
+    return None
 
 
 def _verifier_environment_hint(code: str) -> str | None:
@@ -1175,6 +1201,54 @@ def _verifier_requirement_paths(targets: list[str]) -> tuple[str, ...]:
     return (*req_names, *(f"{directory}/{req}" for directory in sorted(scoped_dirs) for req in req_names))
 
 
+def _fallback_bytecode_cache_command(*, invalidate: bool = False) -> str:
+    """Prepare or reset only the owned fallback cache, under the verifier lock."""
+    # Existing fallback roots may inherit group-write ACLs despite umask.
+    # Normalize only the owned user-specific directory, not the shared
+    # verifier root, source tree, or another user's environment. Directory
+    # descriptors prevent a symlink substitution from redirecting cleanup.
+    source = """
+import os
+import shutil
+import stat
+import sys
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root = os.fstat(fd)
+        if root.st_uid != os.geteuid():
+            raise OSError("wrong fallback owner")
+        if root.st_mode & 0o022:
+            os.fchmod(fd, stat.S_IMODE(root.st_mode) & ~0o022)
+        if os.fstat(fd).st_mode & 0o022:
+            raise OSError("unsafe fallback permissions")
+        try:
+            cache = os.stat(".pycache", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            cache = None
+        if cache is not None:
+            if not stat.S_ISDIR(cache.st_mode) or cache.st_uid != os.geteuid():
+                raise OSError("invalid cache")
+            if sys.argv[2] == "reset":
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise OSError("safe cache removal unavailable")
+                shutil.rmtree(".pycache", dir_fd=fd)
+                cache = None
+            elif cache.st_mode & 0o077:
+                raise OSError("unsafe cache permissions")
+        if cache is None:
+            os.mkdir(".pycache", mode=0o700, dir_fd=fd)
+    finally:
+        os.close(fd)
+except OSError:
+    print("VERIFIER_ROOT_UNSAFE: invalid fallback bytecode cache", file=sys.stderr)
+    raise SystemExit(90)
+"""
+    action = "reset" if invalidate else "prepare"
+    return f'python3 -c {shlex.quote(source)} "$TMP_ROOT" {action}'
+
+
 def _build_readonly_fallback_script(
     tool_key: str,
     project_dir: str,
@@ -1231,26 +1305,37 @@ def _build_readonly_fallback_script(
         f"TMP_ROOT={tmp_root}",
         'export WORKSPACE_REGISTRY_ROOT="$PROJECT_DIR"',
         'export UV_PROJECT_ENVIRONMENT="$TMP_ROOT/.venv"',
-        f"export PYTHONPYCACHEPREFIX={shlex.quote(_verifier_project_cache_root(project_dir) + '/pycache')}",
         'if [ -L "$TMP_ROOT" ]; then echo "VERIFIER_ROOT_UNSAFE: fallback root is a symlink" >&2; exit 90; fi',
-        'if [ ! -e "$TMP_ROOT" ]; then mkdir -p "$TMP_ROOT"; fi',
+        'if [ ! -e "$TMP_ROOT" ]; then mkdir -m 700 "$TMP_ROOT"; fi',
         'if [ ! -d "$TMP_ROOT" ]; then echo "VERIFIER_ROOT_UNSAFE: fallback root is not a directory" >&2; exit 90; fi',
+        # Keep fallback bytecode separate from primary checks and other
+        # users. Use one fixed private cache, not per-run cache directories.
+        _fallback_bytecode_cache_command(),
+        'export PYTHONPYCACHEPREFIX="$TMP_ROOT/.pycache"',
         'SOURCE_META="$TMP_ROOT/.source-pyproject.toml"',
         'SOURCE_META_NEW="$TMP_ROOT/.source-pyproject.toml.new"',
         'SOURCE_LOCK="$TMP_ROOT/.source-uv.lock"',
         'STAMP="$TMP_ROOT/.uv_sync_stamp"',
         'REQ_SET="$TMP_ROOT/.source-requirement-set"',
         f"REQ_SET_SHA={shlex.quote(requirement_set_sha)}",
-        # A registered requirements-only service may have no pyproject.toml.
-        # Generate metadata only under the trusted external verifier root;
-        # never invent a source-local pyproject or uv.lock.
+        # A requirements-only root or explicitly selected service may have
+        # no pyproject.toml. Use exactly the same scoped manifest set as
+        # dependency installation, without scanning sibling services.
+        # Generate metadata only under the trusted external verifier root.
         'if [ -f "$PROJECT_DIR/pyproject.toml" ]; then',
         '  cp "$PROJECT_DIR/pyproject.toml" "$SOURCE_META_NEW"',
-        'elif [ -f "$PROJECT_DIR/requirements.txt" ] || [ -f "$PROJECT_DIR/requirements-dev.txt" ] || [ -f "$PROJECT_DIR/requirements-test.txt" ]; then',
-        '  printf \'[project]\\nname = "mcp-verifier-requirements-only"\\nversion = "0.0.0"\\n\' > "$SOURCE_META_NEW"',
         "else",
-        '  echo "VERIFIER_BOOTSTRAP_FAILED: no pyproject.toml or supported requirements file" >&2',
-        "  exit 90",
+        "  HAS_REQUIREMENTS=0",
+        f"  for req in {requirement_args}; do",
+        '    req_src="$PROJECT_DIR/$req"',
+        '    if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
+        '    if [ -f "$req_src" ]; then HAS_REQUIREMENTS=1; fi',
+        "  done",
+        '  if [ "$HAS_REQUIREMENTS" -ne 1 ]; then',
+        '    echo "VERIFIER_BOOTSTRAP_FAILED: no pyproject.toml or supported requirements file" >&2',
+        "    exit 90",
+        "  fi",
+        '  printf \'[project]\\nname = "mcp-verifier-requirements-only"\\nversion = "0.0.0"\\n\' > "$SOURCE_META_NEW"',
         "fi",
         "NEED_SYNC=0",
         'if [ ! -f "$STAMP" ]; then NEED_SYNC=1; fi',
@@ -1268,6 +1353,15 @@ def _build_readonly_fallback_script(
         '    if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
         '    if [ -f "$req_src" ]; then',
         '      if [ ! -f "$req_cache" ] || ! diff -q "$req_src" "$req_cache" >/dev/null 2>&1; then NEED_SYNC=1; fi',
+        # A flat file snapshot does not attest included requirements or
+        # constraints. Do not parse or traverse arbitrary pip directives:
+        # conservatively resync on option/path-like lines or continuations.
+        # Unknown read failures also invalidate the reuse decision.
+        '      if LC_ALL=C grep -Eq \'^[[:space:]]*[^[:alnum:]#[:space:]]|\\\\\' "$req_src"; then',
+        '        NEED_SYNC=1',
+        '      else',
+        '        if [ "$?" -ne 1 ]; then NEED_SYNC=1; fi',
+        '      fi',
         '    elif [ -f "$req_cache" ]; then',
         "      NEED_SYNC=1",
         "    fi",
@@ -1281,7 +1375,16 @@ def _build_readonly_fallback_script(
         '  rm -f "$STAMP"',
         "fi",
         "if [ $NEED_SYNC -eq 1 ]; then",
+        # Invalidate the previous successful snapshot BEFORE changing the
+        # environment. A failed/interrupted sync may modify packages even
+        # if the source manifest later returns to its former bytes.
+        # Publish a new stamp only after all installs and snapshots succeed.
+        '  rm -f "$STAMP"',
         '  echo "VERIFIER_CHECK_PHASE: sync" >&2',
+        # Reinstalled wheels can have identical file size and integer mtime.
+        # Python's timestamp-based bytecode would then accept stale code.
+        # Invalidate only this fallback's owned cache while FD9 is held.
+        "  " + _fallback_bytecode_cache_command(invalidate=True),
         "  if [ $HAS_LOCK -eq 1 ]; then",
         # Sync the locked dependency graph without editable-installing the
         # source project. --frozen forbids lock writes and the external venv
@@ -1368,6 +1471,19 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
         line for line in stderr_lower.splitlines()
         if line.startswith("verifier_check_phase:")
     ]
+    # Every current primary script emits a phase before invoking the tool.
+    # An execute marker (or any unexpected phase sequence) overrides all
+    # textual fallback diagnostics: those can come from the tool itself.
+    # Retain legacy markerless bootstrap compatibility, but never replay
+    # after observable pytest collection or an ambiguous/nonterminal job.
+    if phases and phases != ["verifier_check_phase: sync"]:
+        return False
+    if "test session starts" in stdout_lower or "collected " in stdout_lower:
+        return False
+    if raw.get("wait_timed_out") or raw.get("status") in {
+        "pending", "running", "cancelling", "cancelled", "ambiguous",
+    }:
+        return False
     missing_project = (
         raw.get("exit_code") == 2
         and phases == ["verifier_check_phase: sync"]
@@ -1500,6 +1616,29 @@ def _run_uv_tool(
     if project_dir.is_dir():
         for selected in targets:
             source = selected.partition("::")[0]
+            if tool_key == "pytest" and "::" in selected:
+                # A node ID is not a filesystem name. Validate the real
+                # source before stat or SSH submission, including symlinks.
+                if not source:
+                    return tool_error(
+                        code="INVALID_INPUT",
+                        message="A pytest node ID must include a source path",
+                        tool_name=tool_name,
+                    )
+                try:
+                    (project_dir / source).resolve().relative_to(project_dir.resolve())
+                except ValueError:
+                    return tool_error(
+                        code="POLICY_DENIED",
+                        message="Pytest node ID source is outside the registered project",
+                        tool_name=tool_name,
+                    )
+                except (OSError, RuntimeError):
+                    return tool_error(
+                        code="INVALID_INPUT",
+                        message="Pytest node ID source could not be resolved safely",
+                        tool_name=tool_name,
+                    )
             if source.endswith(".py") and not any(char in source for char in "*?[]"):
                 try:
                     (project_dir / source).stat()
@@ -1669,7 +1808,9 @@ def _run_uv_tool(
             tool_name=tool_name,
         )
 
-    env_failure = _verifier_environment_failure(tool_key, raw)
+    env_failure = _verifier_environment_failure(
+        tool_key, raw, allow_external_fallback=True,
+    )
     if env_failure:
         return tool_error(
             code=env_failure,
@@ -2314,6 +2455,34 @@ def _project_verification_hints(resolved: Path) -> dict[str, Any]:
         "cwd_required": True,
         "note": "Run verification commands from the registered project root; do not use --project as a cwd substitute.",
         "commands": [],
+        # Source-derived argv is not a runtime capability probe. In particular,
+        # the SSH runner and the isolated delivery image may have different
+        # interpreters and dependencies from the repository's Actions jobs.
+        "capability_provenance": {
+            "commands_source": "local_project_metadata",
+            "ci_equivalence": "unverified",
+            "planes": {
+                "ssh_project": {
+                    "status": "not_probed",
+                    "evidence_tools": ["run_pytest", "run_ruff", "run_mypy"],
+                    "evidence_required": "Actual job result and selected interpreter/tool versions for the same source revision.",
+                },
+                "isolated_candidate_verifier": {
+                    "status": "not_probed",
+                    "evidence_tools": ["gitea_push_verified_commit"],
+                    "evidence_required": "Existing exact-head verifier receipt with image and per-check tool provenance; do not publish just to probe capabilities.",
+                },
+                "gitea_actions": {
+                    "status": "not_probed",
+                    "evidence_tools": [
+                        "gitea_get_action_run",
+                        "gitea_list_action_run_jobs",
+                        "gitea_get_action_job_logs",
+                    ],
+                    "evidence_required": "Exact-head workflow attempt, check results, interpreter and dependency setup from job evidence.",
+                },
+            },
+        },
     }
     pyproject = resolved / "pyproject.toml"
     if not pyproject.is_file():
@@ -4254,13 +4423,26 @@ def git_push(
     return git_push_control_plane(project=project, remote=remote, branch=branch)
 
 
-def run_tests(client: GatewayClient, project: str) -> dict[str, Any]:
-    """Submit the full test suite (pytest -q) as a background job.
+def run_tests(
+    client: GatewayClient, project: str, target: list[str] | str | None = None,
+) -> dict[str, Any]:
+    """Submit all or selected pytest tests as a background job.
 
-    Returns immediately with the job_id; poll via gateway_job_status /
-    gateway_job_result. run_pytest() covers targeted synchronous runs.
+    Returns the job_id; poll via gateway_job_status / gateway_job_result.
+    Omitting target preserves the full-suite behavior.
     """
-    return _run_uv_tool(client, project, "pytest", "run_tests", ["."], async_submit=True)
+    if target is not None:
+        selected = [target] if isinstance(target, str) else target
+        if not selected or any(
+            not item.strip() or item.lstrip().startswith("-") or Path(item).is_absolute()
+            for item in selected
+        ):
+            return tool_error(
+                code="INVALID_INPUT",
+                message="Explicit test targets must be nonempty relative paths or pytest node IDs, not options",
+                tool_name="run_tests",
+            )
+    return _run_uv_tool(client, project, "pytest", "run_tests", target, async_submit=True)
 
 
 def run_lint(client: GatewayClient, project: str) -> dict[str, Any]:

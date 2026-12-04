@@ -1143,6 +1143,34 @@ def _advertised_verification_round_trip(
 
 
 class TestProjectInfoVerificationHints:
+    @pytest.mark.parametrize("metadata", ["declared", "configuration_only", "absent"])
+    def test_info_distinguishes_verification_capability_planes(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, metadata: str
+    ) -> None:
+        mod = import_example_module(monkeypatch, "mcp_client_tools")
+        if metadata == "declared":
+            (tmp_path / "pyproject.toml").write_text(_DEV_MYPY_PYPROJECT, encoding="utf-8")
+            (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        elif metadata == "configuration_only":
+            (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+        monkeypatch.setattr(mod, "_resolve_project", lambda project: tmp_path)
+
+        verification = mod.info(None, "demo")["verification"]
+        provenance = verification["capability_provenance"]
+        assert provenance["commands_source"] == "local_project_metadata"
+        assert provenance["ci_equivalence"] == "unverified"
+        planes = provenance["planes"]
+        assert set(planes) == {"ssh_project", "isolated_candidate_verifier", "gitea_actions"}
+        assert all(plane["status"] == "not_probed" for plane in planes.values())
+        assert planes["ssh_project"]["evidence_tools"] == ["run_pytest", "run_ruff", "run_mypy"]
+        assert planes["isolated_candidate_verifier"]["evidence_tools"] == ["gitea_push_verified_commit"]
+        assert planes["gitea_actions"]["evidence_tools"] == [
+            "gitea_get_action_run", "gitea_list_action_run_jobs", "gitea_get_action_job_logs",
+        ]
+        assert all(plane["evidence_required"] for plane in planes.values())
+        assert bool(verification["commands"]) is (metadata == "declared")
+        assert str(tmp_path) not in str(provenance)
+
     def test_config_only_pyproject_does_not_advertise_unbound_uv_tools(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

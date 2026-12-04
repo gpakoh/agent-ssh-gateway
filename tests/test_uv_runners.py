@@ -94,6 +94,7 @@ def test_build_compileall_argv():
         ("wrong_tool", "TOOL_EXECUTION_FAILED"),
         ("wrong_errno", "TOOL_EXECUTION_FAILED"),
         ("no_phase", "TOOL_EXECUTION_FAILED"),
+        ("sync_only", "VERIFIER_BOOTSTRAP_FAILED"),
         ("after_collection", "TOOL_EXECUTION_FAILED"),
         ("check_failed", "CHECK_FAILED"),
     ],
@@ -118,8 +119,10 @@ def test_missing_verifier_executable_is_typed_without_replaying_check(
         "exit_code": 1 if case == "check_failed" else 2,
         "stdout": prefix + f"error: Failed to spawn: `{executable}`\n  Caused by: {cause}\n",
         "stderr": (
-            "VERIFIER_CHECK_PHASE: sync\n"
+            ""
             if case == "no_phase"
+            else "VERIFIER_CHECK_PHASE: sync\n"
+            if case == "sync_only"
             else "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
         ),
         "job_id": "check",
@@ -155,6 +158,202 @@ def test_missing_verifier_executable_is_typed_without_replaying_check(
             assert response["error"]["retryable"] is False
             assert response["result"]["outcome"] == "error"
             assert "CI" in response["error"]["hint"]
+
+
+@pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy"])
+@pytest.mark.parametrize("phase", ["sync", "execute", "sync_then_execute"])
+def test_failed_sync_is_not_reported_as_a_failed_code_check(monkeypatch, tool, phase):
+    from mcp_client_tools import _fallback_result, _run_uv_tool
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    phases = (
+        "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
+        if phase == "sync_then_execute"
+        else f"VERIFIER_CHECK_PHASE: {phase}\n"
+    )
+    raw = {
+        "exit_code": 1,
+        "stdout": "error: No solution found when resolving dependencies\n",
+        "stderr": phases,
+        "job_id": "verifier-job",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else "verifier-job"}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("This failure must not trigger a replay")
+
+    primary = _run_uv_tool(Client(), "proj", tool, f"run_{tool}", target=["."])
+    fallback = _fallback_result(tool, f"run_{tool}", raw, "/project")
+    for response in (primary, fallback):
+        assert response["ok"] is False
+        assert response["result"]["exit_code"] == 1
+        assert response["result"]["job_id"] == "verifier-job"
+        if phase == "sync":
+            assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+            assert response["result"]["outcome"] == "error"
+            assert response["error"]["retryable"] is False
+        else:
+            assert response["error"]["code"] == "CHECK_FAILED"
+            assert response["result"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_real_uv_invalid_manifest_is_typed_bootstrap_failure(
+    tmp_path, trusted_verifier_root, monkeypatch, primary,
+):
+    """Run the actual uv binary and verifier shell, offline, before any check."""
+    import subprocess
+
+    from mcp_client_tools import (
+        _build_primary_script,
+        _build_readonly_fallback_script,
+        _fallback_result,
+        _run_uv_tool,
+    )
+
+    if shutil.which("uv") is None:
+        pytest.skip("actual uv executable required")
+    project = tmp_path / "invalid-manifest"
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    original = b"[project\nname = 'invalid'\n"
+    manifest.write_bytes(original)
+    if primary:
+        (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in project.iterdir()}
+    builder = _build_primary_script if primary else _build_readonly_fallback_script
+    script = builder("pytest", str(project), ["."])
+    env = dict(os.environ, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+    completed = subprocess.run(
+        ["sh", "-c", script], env=env, text=True, capture_output=True,
+        timeout=15, check=False,
+    )
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert "VERIFIER_CHECK_PHASE: sync" in completed.stderr
+    assert "VERIFIER_CHECK_PHASE: execute" not in completed.stderr
+    assert "pyproject.toml" in completed.stdout
+    raw = {
+        "exit_code": completed.returncode,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+        "job_id": "invalid-manifest-check",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else raw["job_id"]}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("Invalid metadata is not a reason to replay the check")
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project)
+    response = (
+        _run_uv_tool(Client(), "proj", "pytest", "run_pytest", ["."])
+        if primary else _fallback_result("pytest", "run_pytest", raw, str(project))
+    )
+    assert response["ok"] is False
+    assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+    assert response["error"]["retryable"] is False
+    assert response["result"]["outcome"] == "error"
+    assert response["result"]["exit_code"] == 2
+    assert response["result"]["job_id"] == raw["job_id"]
+    assert {path.name: path.read_bytes() for path in project.iterdir()} == before
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.",
+    "error: No `pyproject.toml` found in current directory or any parent directory",
+])
+def test_sync_exit_two_preserves_primary_fallback_but_not_fallback_replay(diagnostic):
+    from mcp_client_tools import _fallback_result, _verifier_environment_failure
+
+    raw = {
+        "exit_code": 2,
+        "stderr": "VERIFIER_CHECK_PHASE: sync\n",
+        "stdout": diagnostic,
+        "job_id": "sync-failed",
+    }
+    assert _verifier_environment_failure(
+        "pytest", raw, allow_external_fallback=True,
+    ) is None
+    response = _fallback_result("pytest", "run_pytest", raw)
+    assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+    assert response["result"]["job_id"] == "sync-failed"
+    assert response["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy", "compileall"])
+@pytest.mark.parametrize("diagnostic_stream", ["stdout", "stderr"])
+def test_execute_phase_lockfile_diagnostic_does_not_replay_check(
+    monkeypatch, tool, diagnostic_stream,
+):
+    """Even exact uv text can originate from an already running check."""
+    from mcp_client_tools import _run_uv_tool
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    diagnostic = "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n"
+    raw = {
+        "exit_code": 2,
+        "stdout": diagnostic if diagnostic_stream == "stdout" else "",
+        "stderr": (
+            "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
+            + (diagnostic if diagnostic_stream == "stderr" else "")
+        ),
+        "job_id": "original-check",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else "original-check"}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("A check that reached execute must not be replayed")
+
+    response = _run_uv_tool(Client(), "proj", tool, f"run_{tool}", target=["."])
+    assert response["ok"] is False
+    assert response["error"]["code"] == "TOOL_EXECUTION_FAILED"
+    assert response["result"]["exit_code"] == 2
+    assert response["result"]["job_id"] == "original-check"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout_prefix", "status", "wait_timed_out", "expected"),
+    [
+        ("VERIFIER_CHECK_PHASE: sync\n", "", "failed", False, True),
+        ("VERIFIER_CHECK_PHASE: execute\n", "", "failed", False, False),
+        ("VERIFIER_CHECK_PHASE: unknown\n", "", "failed", False, False),
+        ("", "collected 1 item\n", "failed", False, False),
+        ("", "", "ambiguous", False, False),
+        ("", "", "cancelling", False, False),
+        ("", "", "running", True, False),
+        ("VERIFIER_CHECK_PHASE: sync\n", "", "failed", True, False),
+    ],
+)
+def test_fallback_requires_consistent_pre_execution_evidence(
+    stderr, stdout_prefix, status, wait_timed_out, expected,
+):
+    from mcp_client_tools import _uv_run_needs_external_fallback
+
+    assert _uv_run_needs_external_fallback({
+        "exit_code": 2,
+        "stderr": stderr,
+        "stdout": stdout_prefix
+        + "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n",
+        "status": status,
+        "wait_timed_out": wait_timed_out,
+    }) is expected
 
 
 def test_compileall_uses_stdlib_without_source_dependency_bootstrap(tmp_path):
@@ -769,8 +968,9 @@ def test_target_scoped_requirement_paths_do_not_include_sibling_services():
     )
 
 
+@pytest.mark.parametrize("root_metadata", [False, True])
 def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
-    tmp_path, trusted_verifier_root
+    tmp_path, trusted_verifier_root, root_metadata
 ):
     """Only the requested service gets installed, and its manifest changes resync."""
     import os
@@ -783,10 +983,11 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     sibling = project / "payment_service"
     (service / "tests").mkdir(parents=True)
     sibling.mkdir()
-    (project / "pyproject.toml").write_text(
-        '[project]\nname = "monorepo"\nversion = "0.0.0"\n', encoding="utf-8"
-    )
-    (project / "requirements-dev.txt").write_text("pytest>=8\n", encoding="utf-8")
+    if root_metadata:
+        (project / "pyproject.toml").write_text(
+            '[project]\nname = "monorepo"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
+        (project / "requirements-dev.txt").write_text("pytest>=8\n", encoding="utf-8")
     (service / "requirements.txt").write_text("pydantic==2.10.6\n", encoding="utf-8")
     (service / "requirements-dev.txt").write_text("fakeredis\n", encoding="utf-8")
     (sibling / "requirements.txt").write_text("not-requested\n", encoding="utf-8")
@@ -823,6 +1024,17 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
         assert result.returncode == 0, result.stderr or result.stdout
         return log_path.read_text(encoding="utf-8").splitlines()
 
+    if not root_metadata:
+        # A service-only manifest is selected only by an explicit target.
+        # Full-root checks must not guess among sibling dependency graphs.
+        rejected = subprocess.run(
+            ["sh", "-c", _build_readonly_fallback_script("pytest", str(project), ["."])],
+            env=env, capture_output=True, text=True, check=False, timeout=10,
+        )
+        assert rejected.returncode == 90
+        assert "VERIFIER_BOOTSTRAP_FAILED" in rejected.stderr
+        assert not log_path.exists()
+
     log = run("master_server/tests/test_config.py")
     assert any(f"-r {service}/requirements.txt" in line for line in log)
     assert any(f"-r {service}/requirements-dev.txt" in line for line in log)
@@ -851,8 +1063,194 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("directive", ["-r", "--requirement", "-c", "--constraint"])
+def test_real_uv_requirements_include_change_invalidates_cached_environment(
+    tmp_path, trusted_verifier_root, directive,
+):
+    """Use real uv, local wheel fixtures and no index/network dependencies."""
+    import subprocess
+    import zipfile
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    if shutil.which("uv") is None:
+        pytest.skip("actual uv executable required")
+    project = tmp_path / "requirements-project"
+    project.mkdir()
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    for version in ("1.0", "2.0"):
+        dist = f"verifier_fixture-{version}.dist-info"
+        with zipfile.ZipFile(wheels / f"verifier_fixture-{version}-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                "verifier_fixture.py",
+                "def main():\n"
+                "    import os\n"
+                "    from pathlib import Path\n"
+                "    payload = Path(__file__).with_name('verifier_fixture_payload.py')\n"
+                "    os.utime(payload, (1735689600, 1735689600))\n"
+                "    print('FIXTURE_SOURCE=' + payload.read_text().strip())\n"
+                "    from verifier_fixture_payload import VERSION\n"
+                "    print('FIXTURE_VERSION=' + VERSION)\n",
+            )
+            # Deliberately equal length and mtime after import, as can occur
+            # when two wheel versions are installed in the same second.
+            wheel.writestr("verifier_fixture_payload.py", f"VERSION = '{version}'\n")
+            wheel.writestr(
+                f"{dist}/METADATA",
+                f"Metadata-Version: 2.1\nName: verifier-fixture\nVersion: {version}\n",
+            )
+            wheel.writestr(
+                f"{dist}/WHEEL",
+                "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            # A tiny deterministic stand-in check; real uv installs/launches it.
+            wheel.writestr(f"{dist}/entry_points.txt", "[console_scripts]\npytest = verifier_fixture:main\n")
+            wheel.writestr(f"{dist}/RECORD", "")
+    top = project / "requirements.txt"
+    nested = project / "selected.txt"
+    is_constraint = directive in {"-c", "--constraint"}
+    top_content = (
+        f"verifier-fixture\n{directive} selected.txt\n"
+        if is_constraint else f"{directive} selected.txt\n"
+    )
+    top.write_text(top_content, encoding="utf-8")
+
+    def selection(version):
+        if is_constraint:
+            return f"verifier-fixture=={version}\n"
+        return str(wheels / f"verifier_fixture-{version}-py3-none-any.whl") + "\n"
+
+    nested.write_text(selection("1.0"), encoding="utf-8")
+    script = _build_readonly_fallback_script("pytest", str(project), ["."])
+    env = dict(
+        os.environ, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        UV_NO_INDEX="1", UV_LINK_MODE="copy", UV_FIND_LINKS=str(wheels),
+    )
+
+    def run():
+        before = {path.name: path.read_bytes() for path in project.iterdir()}
+        result = subprocess.run(
+            ["sh", "-c", script], env=env, text=True, capture_output=True,
+            timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert {path.name: path.read_bytes() for path in project.iterdir()} == before
+        return result
+
+    first = run()
+    assert "FIXTURE_VERSION=1.0" in first.stdout
+    fallback = next(trusted_verifier_root.glob("*/fallback-u*"))
+    # Simulate a pre-existing, owned fallback root with inherited group
+    # write permissions. Migration must not refuse a valid old environment.
+    fallback.chmod(stat.S_IMODE(fallback.stat().st_mode) | 0o020)
+    nested.write_text(selection("2.0"), encoding="utf-8")
+    second = run()
+    assert "FIXTURE_SOURCE=VERSION = '2.0'" in second.stdout
+    assert "FIXTURE_VERSION=2.0" in second.stdout, second.stdout + second.stderr
+    assert "VERIFIER_CHECK_PHASE: sync" in second.stderr
+    assert top.read_text(encoding="utf-8") == top_content
+    assert not fallback.stat().st_mode & 0o022
+
+    # A symlink at the owned bytecode-cache path must fail closed, not
+    # redirect cache invalidation or Python writes to another directory.
+    cache = fallback / ".pycache"
+    assert cache.is_dir()
+    cache.rename(fallback / ".saved-pycache")
+    sentinel = tmp_path / "unrelated-cache"
+    sentinel.mkdir()
+    (sentinel / "keep").write_text("unchanged", encoding="utf-8")
+    cache.symlink_to(sentinel, target_is_directory=True)
+    rejected = subprocess.run(
+        ["sh", "-c", script], env=env, text=True, capture_output=True,
+        timeout=15, check=False,
+    )
+    assert rejected.returncode == 90, rejected.stdout + rejected.stderr
+    assert "VERIFIER_ROOT_UNSAFE: invalid fallback bytecode cache" in rejected.stderr
+    assert (sentinel / "keep").read_text(encoding="utf-8") == "unchanged"
+    assert cache.is_symlink()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_readonly_fallback_does_not_reuse_interrupted_sync_after_source_revert(
+    tmp_path, trusted_verifier_root, locked,
+):
+    """A previous success stamp must not bless a partly mutated environment."""
+    import os
+    import subprocess
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    project = tmp_path / "interrupted-fallback"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.0.0"\n', encoding="utf-8",
+    )
+    manifest = project / ("uv.lock" if locked else "requirements.txt")
+    old = "version = 1\n" if locked else "pytest==8.3.3\n"
+    new = "version = 2\n" if locked else "pytest==9.1.1\n"
+    manifest.write_text(old, encoding="utf-8")
+    (project / "tests").mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "case \"$1\" in\n"
+        "  sync)\n"
+        "    mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "    printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
+        "    chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
+        "    printf 'sync\\n' >> \"$UV_LOG\"\n"
+        "    if [ \"$FAIL_PHASE\" = sync ]; then\n"
+        "      touch \"$UV_PROJECT_ENVIRONMENT/partial\"; exit 7\n"
+        "    fi\n"
+        "    rm -f \"$UV_PROJECT_ENVIRONMENT/partial\" ;;\n"
+        "  pip)\n"
+        "    if [ \"$FAIL_PHASE\" = pip ]; then\n"
+        "      touch \"$UV_PROJECT_ENVIRONMENT/partial\"; exit 7\n"
+        "    fi ;;\n"
+        "  run) test ! -e \"$UV_PROJECT_ENVIRONMENT/partial\" ;;\n"
+        "  *) exit 99 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    log = tmp_path / "sync.log"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["UV_LOG"] = str(log)
+    script = _build_readonly_fallback_script("pytest", str(project), ["tests"])
+
+    def run(fail_phase=""):
+        return subprocess.run(
+            ["sh", "-c", script], env={**env, "FAIL_PHASE": fail_phase},
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+
+    initial = run()
+    assert initial.returncode == 0, initial.stderr
+    manifest.write_text(new, encoding="utf-8")
+    interrupted = run("sync" if locked else "pip")
+    assert interrupted.returncode == 7, interrupted.stderr
+    manifest.write_text(old, encoding="utf-8")
+    # The source bytes match the OLD successful snapshot again, but the
+    # environment was partially modified by the failed update.
+    recovered = run()
+    assert recovered.returncode == 0, recovered.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["sync", "sync", "sync"]
+    reused = run()
+    assert reused.returncode == 0, reused.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["sync", "sync", "sync"]
+    assert manifest.read_text(encoding="utf-8") == old
+    assert not (project / ".venv").exists()
+    assert (project / "uv.lock").exists() is locked
+
+
+@pytest.mark.parametrize("root_metadata", [False, True])
 def test_readonly_fallback_rejects_symlinked_scoped_requirements(
-    tmp_path, trusted_verifier_root
+    tmp_path, trusted_verifier_root, root_metadata
 ):
     """Subproject manifest selection must not read requirements outside source."""
     import subprocess
@@ -862,9 +1260,10 @@ def test_readonly_fallback_rejects_symlinked_scoped_requirements(
     project = tmp_path / "scoped-project"
     service = project / "master_server"
     service.mkdir(parents=True)
-    (project / "pyproject.toml").write_text(
-        '[project]\nname = "scoped-project"\nversion = "0.0.0"\n', encoding="utf-8"
-    )
+    if root_metadata:
+        (project / "pyproject.toml").write_text(
+            '[project]\nname = "scoped-project"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
     outside = tmp_path / "external-credentials"
     outside.write_text("not-a-dependency\n", encoding="utf-8")
     (service / "requirements.txt").symlink_to(outside)

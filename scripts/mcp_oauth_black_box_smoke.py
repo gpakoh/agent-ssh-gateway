@@ -22,7 +22,8 @@ proxy) or on the host against 127.0.0.1:8788 with the same env.
 
 Exit code:
     0 - full flow completed, git_status returned isError=false and
-        exit_code=0 with non-empty stdout
+        exit_code=0 (clean checkout may have empty stdout); when
+        MCP_SMOKE_DOCKER=1, docker_ps must also return one inventory row
     1 - missing env, transport error, consent/token failure, JSON-RPC
         error, or git_status did not produce the exact result
 """
@@ -55,6 +56,16 @@ PROJECT = os.environ.get("MCP_SMOKE_PROJECT", DEFAULT_PROJECT)
 
 class SmokeError(RuntimeError):
     pass
+
+
+def _docker_probe_enabled() -> bool:
+    return os.environ.get("MCP_SMOKE_DOCKER", "") == "1"
+
+
+def _smoke_scope() -> str:
+    # Production host-smoke requests the existing Docker scope only for
+    # one read-only inventory call. Keep the standalone default unchanged.
+    return SCOPE + " mcp:docker" if _docker_probe_enabled() else SCOPE
 
 
 def _required_schema() -> tuple[str, tuple[str, ...]]:
@@ -154,6 +165,10 @@ def _http_stage(method: str, path: str, body: dict[str, Any] | None) -> str:
     if method == "POST" and path == "/mcp":
         raw_name = (body or {}).get("method")
         name = raw_name if isinstance(raw_name, str) else ""
+        if name == "tools/call":
+            params = (body or {}).get("params")
+            if isinstance(params, dict) and params.get("name") == "docker_ps":
+                return "docker_ps"
         return {
             "initialize": "initialize",
             "tools/list": "tools_list",
@@ -281,7 +296,7 @@ def _register_client() -> str:
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
-        "scope": SCOPE,
+        "scope": _smoke_scope(),
     })
     if status != 201 or "client_id" not in payload:
         raise SmokeError(f"register failed: {status} {payload}")
@@ -298,7 +313,7 @@ def _oauth_flow(client_id: str, password: str) -> str:
         "response_type": "code",
         "client_id": client_id,
         "redirect_uri": REDIRECT_URI,
-        "scope": SCOPE,
+        "scope": _smoke_scope(),
         "state": "bb-smoke",
         "code_challenge": challenge,
         "code_challenge_method": "S256",
@@ -356,6 +371,38 @@ def _mcp_call(token: str, method: str, params: dict[str, Any], sid: str | None =
     if not isinstance(result, dict):
         raise SmokeError(f"mcp {method}: missing result object")
     return result, ret_sid
+
+
+def _validate_docker_probe(response: dict[str, Any]) -> None:
+    # A transport-level success is insufficient: this was the actual
+    # incident signature. Expect one row because the OAuth service itself
+    # must be running on the configured production daemon.
+    if response.get("isError") is not False:
+        raise SmokeError("docker_ps failed")
+    content = response.get("content")
+    if not isinstance(content, list):
+        raise SmokeError("docker_ps missing content")
+    texts = [
+        item.get("text") for item in content
+        if isinstance(item, dict) and item.get("type") == "text"
+    ]
+    if len(texts) != 1 or not isinstance(texts[0], str):
+        raise SmokeError("docker_ps invalid content")
+    try:
+        payload = json.loads(texts[0])
+    except ValueError as exc:
+        raise SmokeError("docker_ps malformed payload") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("tool") != "docker_ps":
+        raise SmokeError("docker_ps unsuccessful payload")
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        raise SmokeError("docker_ps missing inventory")
+    rows = result.get("containers")
+    count = result.get("count")
+    if type(count) is not int or count != 1 or not isinstance(rows, list) or len(rows) != 1:
+        raise SmokeError("docker_ps unexpected inventory")
+    if not isinstance(rows[0], dict) or not rows[0]:
+        raise SmokeError("docker_ps invalid inventory row")
 
 
 def _terminate_session(token: str, sid: str) -> None:
@@ -423,6 +470,12 @@ def main() -> int:
         # + exit_code=0 (executed via /api/ssh/execute-argv -> sshd).
         if outcome != "passed" or exit_code != 0:
             raise SmokeError(f"git_status unexpected result: {payload}")
+        if _docker_probe_enabled():
+            docker_result, _ = _mcp_call(token, "tools/call", {
+                "name": "docker_ps",
+                "arguments": {"limit": 1},
+            }, sid=sid)
+            _validate_docker_probe(docker_result)
         rc = 0
     except SmokeError:
         # Error payloads (including raw upstream JSON) are not safe to echo.

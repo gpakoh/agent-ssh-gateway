@@ -515,11 +515,19 @@ def test_rollback_smoke_failure_is_captured_fail_closed() -> None:
     assert "exit 1" in rollback_tail
 
 
-def test_rollback_smoke_accepts_previous_sha_when_new_deploy_sha_differs(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("socket_mount", "expected"), [
+    ("bind|/run/docker.sock", 0),
+    ("bind|/runner/temporary/docker.sock", 1),
+])
+def test_rollback_smoke_accepts_previous_sha_when_new_deploy_sha_differs(
+    tmp_path: Path, socket_mount: str, expected: int,
+) -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     funcs = "".join(
         _extract_bash_function(text, name)
-        for name in ("wait_docker_health", "smoke", "verify_provenance")
+        for name in (
+            "wait_docker_health", "smoke", "verify_provenance", "verify_oauth_docker_socket",
+        )
     )
     fake_dir = tmp_path / "fake-bin"
     fake_dir.mkdir()
@@ -533,6 +541,7 @@ case "$1" in
     case "$fmt" in
       *Health.Status*) echo "healthy" ;;
       *HostConfig.Memory*) echo "17179869184" ;;
+      *Mounts*) echo "$SOCKET_MOUNT" ;;
       *) echo "unknown" ;;
     esac
     ;;
@@ -542,6 +551,10 @@ case "$1" in
     container="$1"; shift
     if [ "${1:-}" = "printenv" ] && [ "${2:-}" = "BUILD_SHA" ]; then
       echo "$OLD_SHA"
+      exit 0
+    fi
+    if [ "$container" = "mcp-oauth" ] && [ "${1:-}" = "docker" ] && [ "${2:-}" = "version" ]; then
+      echo "26.1.5"
       exit 0
     fi
     exit 0
@@ -571,12 +584,14 @@ esac
             "PATH": f"{fake_dir}:/usr/bin:/bin",
             "OLD_SHA": old_sha,
             "NEW_SHA": new_sha,
+            "SOCKET_MOUNT": socket_mount,
         },
         text=True,
         capture_output=True,
         check=False,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert ("Docker mount and server: OK" in result.stdout) == (expected == 0)
     assert f"provenance OK ({old_sha})" in result.stdout
     assert f"expected '{new_sha}'" not in result.stdout
 

@@ -51,7 +51,7 @@ def _docker_exec(*args: str) -> str:
 
 _SAFE_SMOKE_STAGES = frozenset({
     "register", "authorize", "consent", "token", "initialize",
-    "tools_list", "git_status", "cleanup", "mcp_other",
+    "tools_list", "git_status", "docker_ps", "cleanup", "mcp_other",
 })
 
 
@@ -103,7 +103,7 @@ def _last_safe_http_phase(output: bytes | str | None) -> str:
 
 
 def test_mcp_oauth_black_box_smoke_full_flow():
-    """Full OAuth flow + git_status must succeed against the live stack."""
+    """Full OAuth flow + git_status + docker_ps must succeed against the live stack."""
     if not _docker_available():
         pytest.skip("docker CLI not available on this runner")
     password = _docker_exec("printenv", "MCP_AUTHORIZE_PASSWORD")
@@ -113,6 +113,9 @@ def test_mcp_oauth_black_box_smoke_full_flow():
     env = dict(os.environ)
     env["MCP_AUTHORIZE_PASSWORD"] = password
     env.setdefault("MCP_SMOKE_TIMEOUT", "90")
+    # The production OAuth service is explicitly Docker-enabled. Exercise
+    # one real read-only call in addition to the SSH smoke.
+    env["MCP_SMOKE_DOCKER"] = "1"
     env["MCP_SMOKE_REQUIRED_TOOL"] = "gitea_rerun_action_job"
     env["MCP_SMOKE_REQUIRED_INPUTS"] = "owner,repo,run_id,job_id,expected_head_sha"
     try:

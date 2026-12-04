@@ -564,6 +564,38 @@ class TestRunTestsAsyncSubmit:
     the full-suite tool.
     """
 
+    @pytest.mark.asyncio
+    async def test_registered_run_tests_schema_accepts_optional_selected_targets(self, monkeypatch):
+        """Check the FastMCP contract, not only direct Python adapter calls."""
+        from mcp.server.fastmcp import FastMCP
+
+        from examples.mcp_server.mcp_infra.adapters import gateway
+
+        mcp = FastMCP("run-tests-target-schema")
+
+        def register(name):
+            def decorator(fn):
+                if name == "run_tests":
+                    mcp.add_tool(fn, name=name)
+                return fn
+            return decorator
+
+        monkeypatch.setattr(gateway, "register_tool", register)
+        gateway.register_all()
+        tools = await mcp.list_tools()
+        schema = next(tool.inputSchema for tool in tools if tool.name == "run_tests")
+        assert schema["required"] == ["project"]
+        assert schema["properties"]["target"]["default"] is None
+        variants = schema["properties"]["target"]["anyOf"]
+        assert {variant["type"] for variant in variants} == {"string", "array", "null"}
+        assert next(variant for variant in variants if variant["type"] == "array")["items"] == {
+            "type": "string",
+        }
+        args = mcp._tool_manager.get_tool("run_tests").fn_metadata.arg_model
+        assert args.model_validate({"project": "demo"}).target is None
+        for target in ("tests/test_example.py::test_case", ["tests/test_example.py", "tests/test_other.py"]):
+            assert args.model_validate({"project": "demo", "target": target}).target == target
+
     def test_run_tests_returns_job_id_immediately(self, monkeypatch):
         from pathlib import Path
 
@@ -597,6 +629,98 @@ class TestRunTestsAsyncSubmit:
         assert result["result"]["job_id"] == "j2"
         assert result["result"]["status"] == "running"
         assert "job_status" in result["meta"]["warnings"][0]
+
+    @pytest.mark.parametrize("target", ["tests/test_example.py::test_case", ["tests/test_example.py::test_case", "tests/test_other.py"]])
+    @pytest.mark.parametrize("locked", [True, False])
+    def test_run_tests_targets_only_requested_checks(self, monkeypatch, tmp_path, target, locked):
+        import mcp_client_tools
+
+        from examples.mcp_server import server as mcp_server_mod
+
+        (tmp_path / "tests").mkdir()
+        for name in ("test_example.py", "test_other.py"):
+            (tmp_path / "tests" / name).touch()
+        monkeypatch.setattr(mcp_client_tools, "_resolve_project", lambda _: tmp_path)
+        monkeypatch.setattr(mcp_client_tools, "_project_has_uv_lock", lambda _: locked)
+        submitted = []
+
+        def execute_raw(cmd, **kw):
+            if cmd == "command -v uv":
+                return {"job_id": "precheck"}
+            assert locked
+            submitted.append(kw["stdin"])
+            return {"job_id": "selected"}
+
+        def execute_fallback(project, script):
+            assert not locked
+            submitted.append(script)
+            return {"job_id": "selected"}
+
+        def wait_job(job_id, **kw):
+            assert job_id == "precheck", "must not wait for the test job"
+            return {"exit_code": 0}
+
+        monkeypatch.setattr(mcp_server_mod.client, "execute_raw", execute_raw)
+        monkeypatch.setattr(mcp_server_mod.client, "execute_project_script_async", execute_fallback)
+        monkeypatch.setattr(mcp_server_mod.client, "wait_job", wait_job)
+        result = mcp_server_mod.gateway_run_tests("proj", target=target)
+        assert result["ok"] is True
+        assert result["result"]["job_id"] == "selected"
+        assert len(submitted) == 1
+        assert "tests/test_example.py::test_case" in submitted[0]
+        assert ("tests/test_other.py" in submitted[0]) == isinstance(target, list)
+
+    @pytest.mark.parametrize(("target", "code"), [
+        ("../outside.py", "POLICY_DENIED"),
+        ("tests/missing.py", "INVALID_INPUT"),
+        ("--help", "INVALID_INPUT"),
+        ("/--help", "INVALID_INPUT"),
+        ("/tests/test_example.py", "INVALID_INPUT"),
+        ("", "INVALID_INPUT"),
+        ([], "INVALID_INPUT"),
+        (["tests", "-k"], "INVALID_INPUT"),
+        ([" "], "INVALID_INPUT"),
+    ])
+    def test_run_tests_invalid_target_never_submits(self, monkeypatch, tmp_path, target, code):
+        import mcp_client_tools
+
+        from examples.mcp_server import server as mcp_server_mod
+
+        monkeypatch.setattr(mcp_client_tools, "_resolve_project", lambda _: tmp_path)
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("invalid target reached the execution plane")
+
+        monkeypatch.setattr(mcp_server_mod.client, "execute_raw", unexpected)
+        monkeypatch.setattr(mcp_server_mod.client, "execute_project_script_async", unexpected)
+        result = mcp_server_mod.gateway_run_tests("proj", target=target)
+        assert result["ok"] is False
+        assert result["error"]["code"] == code
+
+    @pytest.mark.parametrize("async_run", [True, False])
+    def test_pytest_node_id_cannot_follow_source_symlink_outside_project(
+        self, monkeypatch, tmp_path, async_run,
+    ):
+        import mcp_client_tools
+
+        from examples.mcp_server import server as mcp_server_mod
+
+        project = tmp_path / "project"
+        project.mkdir()
+        outside = tmp_path / "test_outside.py"
+        outside.touch()
+        (project / "test_link.py").symlink_to(outside)
+        monkeypatch.setattr(mcp_client_tools, "_resolve_project", lambda _: project)
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("out-of-project node ID reached the execution plane")
+
+        monkeypatch.setattr(mcp_server_mod.client, "execute_raw", unexpected)
+        monkeypatch.setattr(mcp_server_mod.client, "execute_project_script_async", unexpected)
+        runner = mcp_server_mod.gateway_run_tests if async_run else mcp_server_mod.gateway_run_pytest
+        result = runner("proj", target="test_link.py::test_case")
+        assert result["ok"] is False
+        assert result["error"]["code"] == "POLICY_DENIED"
 
     def test_run_pytest_keeps_sync_wait_timeout_surface(self, monkeypatch):
         """The targeted run_pytest path keeps waiting; a suite that

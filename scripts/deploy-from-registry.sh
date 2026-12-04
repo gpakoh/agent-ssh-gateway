@@ -315,6 +315,29 @@ wait_docker_health() {
   done
 }
 
+verify_oauth_docker_socket() {
+  local mount version
+  # The Actions job's Docker CLI may work even when its temporary socket
+  # was mistakenly bound into the long-lived OAuth service. Inspect the
+  # daemon's actual mount, then probe it as the configured container user.
+  if ! mount=$(timeout 15s docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/docker.sock"}}{{.Type}}|{{.Source}}{{end}}{{end}}' mcp-oauth 2>/dev/null); then
+    echo "  mcp-oauth Docker mount: FAIL (inspect unavailable)"
+    return 1
+  fi
+  case "$mount" in
+    "bind|/run/docker.sock"|"bind|/var/run/docker.sock") ;;
+    *)
+      echo "  mcp-oauth Docker mount: FAIL (not the permanent host socket)"
+      return 1
+      ;;
+  esac
+  if ! version=$(timeout 15s docker exec mcp-oauth docker version --format '{{.Server.Version}}' 2>/dev/null) || [ -z "$version" ]; then
+    echo "  mcp-oauth Docker server: FAIL (unavailable)"
+    return 1
+  fi
+  echo "  mcp-oauth Docker mount and server: OK"
+}
+
 smoke() {
   local expected_sha="${1:-$DEPLOY_TAG}"
   local ok=true
@@ -356,7 +379,8 @@ smoke() {
   # authenticated MCP initialize+tools/list through the OAuth provider --
   # unlike mcp-server's HEALTHCHECK, which deliberately hits an
   # auth-exempt /healthz -- so wait_docker_health here is already a
-  # meaningful smoke check, no separate docker-exec step needed.
+  # meaningful OAuth readiness check, but it does not exercise the host
+  # Docker connection. The socket-specific gate below checks that separately.
   wait_docker_health "mcp-oauth"       mcp-oauth       "${MCP_OAUTH_DEPLOY_HEALTH_TIMEOUT_SECONDS:-180}" || ok=false
 
   # P1 BLOCKER audit finding: wait_docker_health above only proves each
@@ -407,6 +431,7 @@ smoke() {
       ok=false
     fi
     verify_provenance "$expected_sha" || ok=false
+    verify_oauth_docker_socket || ok=false
     if $ok && [ "$expected_sha" = "$DEPLOY_TAG" ] && [ "${PRIVATE_MCP_TARGET_OWNER:-}" = "mcp-oauth" ]; then
       echo -n "  private MCP (shared executor listener): "
       local observed_private_plan
