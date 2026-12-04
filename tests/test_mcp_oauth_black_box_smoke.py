@@ -98,6 +98,7 @@ def _required_job_tool(*, include_expected_head: bool = True) -> dict:
 def _clear_schema_requirement(monkeypatch):
     monkeypatch.delenv("MCP_SMOKE_REQUIRED_TOOL", raising=False)
     monkeypatch.delenv("MCP_SMOKE_REQUIRED_INPUTS", raising=False)
+    monkeypatch.delenv("MCP_SMOKE_DOCKER", raising=False)
 
 
 class TestSmokeStageDeadlines:
@@ -443,6 +444,55 @@ class TestMcpOauthBlackBoxSmoke:
         assert (method, path) == ("DELETE", "/mcp")
         assert headers["Mcp-Session-Id"] == "sid-1"
         assert headers["Authorization"] == "Bearer at-1"
+
+    @pytest.mark.parametrize(("docker_result", "expected"), [
+        ({"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "ok": True, "tool": "docker_ps", "result": {"count": 1, "containers": [{"name": "mcp-oauth"}]},
+        })}]}, 0),
+        ({"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "ok": False, "tool": "docker_ps", "error": {"code": "DOCKER_COMMAND_FAILED"},
+        })}]}, 1),
+        ({"isError": True, "content": []}, 1),
+        ({"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "ok": True, "tool": "docker_ps", "result": {"count": 0, "containers": []},
+        })}]}, 1),
+        ({"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "ok": True, "tool": "git_status", "result": {"count": 1, "containers": [{}]},
+        })}]}, 1),
+    ])
+    def test_opt_in_docker_probe_requires_exact_success(self, monkeypatch, capsys, docker_result, expected):
+        monkeypatch.setenv("MCP_AUTHORIZE_PASSWORD", "secret")
+        monkeypatch.setenv("MCP_SMOKE_DOCKER", "1")
+        responses = [
+            _json(201, {"client_id": "cid"}),
+            _FakeResponse(302, b"", location="http://localhost" + CONSENT_URL.replace(
+                "mcp%3Aproject", "mcp%3Aproject%20mcp%3Adocker",
+            )),
+            _FakeResponse(303, b"", location=CALLBACK_URL),
+            _json(200, {"access_token": "at-1"}),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": {}}, sid="sid-1"),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": {
+                "isError": False, "content": [{"type": "text", "text": GIT_STATUS_TEXT}],
+            }}),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": docker_result}),
+            _FakeResponse(204, b""),
+        ]
+        fake_conn = MagicMock()
+        fake_conn.getresponse.side_effect = responses
+        with patch.object(smoke.http.client, "HTTPConnection", return_value=fake_conn):
+            assert smoke.main() == expected
+        calls = fake_conn.request.call_args_list
+        register = json.loads(calls[0].args[2])
+        assert register["scope"] == "mcp:read mcp:project mcp:docker"
+        assert "mcp%3Adocker" in calls[1].args[1]
+        assert json.loads(calls[-2].args[2])["params"] == {
+            "name": "docker_ps", "arguments": {"limit": 1},
+        }
+        assert calls[-1].args[:2] == ("DELETE", "/mcp")
+        captured = capsys.readouterr()
+        assert "stage=docker_ps" in captured.err
+        assert ("OK" in captured.out) == (expected == 0)
+        assert "DOCKER_COMMAND_FAILED" not in captured.err
 
     def test_register_failure_fails(self, monkeypatch):
         monkeypatch.setenv("MCP_AUTHORIZE_PASSWORD", "secret")
