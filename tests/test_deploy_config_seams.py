@@ -153,7 +153,12 @@ class TestAgentRuntimeIsolationWiring:
         assert env["MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS"] == (
             "${MCP_CANDIDATE_VERIFY_TIMEOUT_SECONDS:-1800}"
         )
-        assert "/var/run/docker.sock:/var/run/docker.sock" in oauth["volumes"]
+        assert {
+            "type": "bind",
+            "source": "/run/docker.sock",
+            "target": "/var/run/docker.sock",
+            "bind": {"create_host_path": False},
+        } in oauth["volumes"]
         assert compose["volumes"]["mcp_candidate_store"]["name"] == (
             "${MCP_TASK_CANDIDATE_VOLUME_NAME:-ssh-gateway-mcp-candidates}"
         )
@@ -579,6 +584,61 @@ class TestProductionSmokeIsAuthenticatedBlackBox:
             "MCP_SMOKE_REQUIRED_INPUTS=owner,repo,run_id,job_id,expected_head_sha" in text
         )
         assert "mcp-server python3 scripts/mcp_black_box_smoke.py" in text
+
+    @pytest.mark.parametrize(("mount", "version", "inspect_rc", "exec_rc", "expected"), [
+        ("bind|/run/docker.sock", "26.1.5", 0, 0, 0),
+        ("bind|/var/run/docker.sock", "26.1.5", 0, 0, 0),
+        ("bind|/runner/temporary/docker.sock", "26.1.5", 0, 0, 1),
+        ("volume|/run/docker.sock", "26.1.5", 0, 0, 1),
+        ("", "26.1.5", 0, 0, 1),
+        ("bind|/run/docker.sock", "26.1.5", 124, 0, 1),
+        ("bind|/run/docker.sock", "", 0, 1, 1),
+        ("bind|/run/docker.sock", "", 0, 0, 1),
+        ("bind|/run/docker.sock", "", 0, 124, 1),
+    ])
+    def test_oauth_docker_mount_and_server_smoke(
+        self, mount, version, inspect_rc, exec_rc, expected,
+    ):
+        script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        fn = script.split("verify_oauth_docker_socket() {", 1)[1].split("\n}\n", 1)[0]
+        stub = """
+timeout() {
+  test "$1" = 15s || return 99
+  shift
+  docker_stub "$@"
+}
+docker_stub() {
+  test "$1" = docker || return 99
+  shift
+  case "$1" in
+    inspect) printf '%s' "$FAKE_MOUNT"; return "$FAKE_INSPECT_RC" ;;
+    exec)
+      test "$2" = mcp-oauth && test "$3" = docker && test "$4" = version || return 99
+      printf '%s' "$FAKE_VERSION"; return "$FAKE_EXEC_RC" ;;
+    *) return 99 ;;
+  esac
+}
+"""
+        result = subprocess.run(
+            ["bash", "-c", stub + "\nverify_oauth_docker_socket() {" + fn
+             + "\n}\nverify_oauth_docker_socket"],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "FAKE_MOUNT": mount,
+                "FAKE_VERSION": version,
+                "FAKE_INSPECT_RC": str(inspect_rc),
+                "FAKE_EXEC_RC": str(exec_rc),
+            },
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+
+    def test_docker_socket_smoke_gates_release_and_rollback(self):
+        script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        smoke = script.split("smoke() {", 1)[1].split("\n}\n", 1)[0]
+        assert "verify_oauth_docker_socket || ok=false" in smoke
+        assert 'elif smoke; then' in script
+        assert 'if smoke "$PREVIOUS_DEPLOY_SHA"; then' in script
 
     def test_black_box_checks_only_run_after_containers_are_healthy(self):
         """No point authenticating against a service that's still

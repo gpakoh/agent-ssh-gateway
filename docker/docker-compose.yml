@@ -477,7 +477,13 @@ services:
       # mcp-server (bearer-only, 8087) deliberately does NOT get this
       # mount: its clients are scoped mcp_client_safe, and
       # _unavailable_tool_reasons marks docker_* unavailable there.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # Use the canonical host path, not the runner's /var/run/docker.sock
+      # proxy mount. A missing host socket must not create a directory.
+      - type: bind
+        source: /run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
     restart: unless-stopped
     # Supplementary host group for the docker daemon socket: socket is
     # srw-rw---- root:docker on the host, container runs as appuser
