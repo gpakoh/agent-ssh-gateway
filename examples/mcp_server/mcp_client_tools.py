@@ -1254,16 +1254,24 @@ def _build_readonly_fallback_script(
         'STAMP="$TMP_ROOT/.uv_sync_stamp"',
         'REQ_SET="$TMP_ROOT/.source-requirement-set"',
         f"REQ_SET_SHA={shlex.quote(requirement_set_sha)}",
-        # A registered requirements-only service may have no pyproject.toml.
-        # Generate metadata only under the trusted external verifier root;
-        # never invent a source-local pyproject or uv.lock.
+        # A requirements-only root or explicitly selected service may have
+        # no pyproject.toml. Use exactly the same scoped manifest set as
+        # dependency installation, without scanning sibling services.
+        # Generate metadata only under the trusted external verifier root.
         'if [ -f "$PROJECT_DIR/pyproject.toml" ]; then',
         '  cp "$PROJECT_DIR/pyproject.toml" "$SOURCE_META_NEW"',
-        'elif [ -f "$PROJECT_DIR/requirements.txt" ] || [ -f "$PROJECT_DIR/requirements-dev.txt" ] || [ -f "$PROJECT_DIR/requirements-test.txt" ]; then',
-        '  printf \'[project]\\nname = "mcp-verifier-requirements-only"\\nversion = "0.0.0"\\n\' > "$SOURCE_META_NEW"',
         "else",
-        '  echo "VERIFIER_BOOTSTRAP_FAILED: no pyproject.toml or supported requirements file" >&2',
-        "  exit 90",
+        "  HAS_REQUIREMENTS=0",
+        f"  for req in {requirement_args}; do",
+        '    req_src="$PROJECT_DIR/$req"',
+        '    if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
+        '    if [ -f "$req_src" ]; then HAS_REQUIREMENTS=1; fi',
+        "  done",
+        '  if [ "$HAS_REQUIREMENTS" -ne 1 ]; then',
+        '    echo "VERIFIER_BOOTSTRAP_FAILED: no pyproject.toml or supported requirements file" >&2',
+        "    exit 90",
+        "  fi",
+        '  printf \'[project]\\nname = "mcp-verifier-requirements-only"\\nversion = "0.0.0"\\n\' > "$SOURCE_META_NEW"',
         "fi",
         "NEED_SYNC=0",
         'if [ ! -f "$STAMP" ]; then NEED_SYNC=1; fi',

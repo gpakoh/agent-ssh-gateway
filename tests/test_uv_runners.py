@@ -877,8 +877,9 @@ def test_target_scoped_requirement_paths_do_not_include_sibling_services():
     )
 
 
+@pytest.mark.parametrize("root_metadata", [False, True])
 def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
-    tmp_path, trusted_verifier_root
+    tmp_path, trusted_verifier_root, root_metadata
 ):
     """Only the requested service gets installed, and its manifest changes resync."""
     import os
@@ -891,10 +892,11 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     sibling = project / "payment_service"
     (service / "tests").mkdir(parents=True)
     sibling.mkdir()
-    (project / "pyproject.toml").write_text(
-        '[project]\nname = "monorepo"\nversion = "0.0.0"\n', encoding="utf-8"
-    )
-    (project / "requirements-dev.txt").write_text("pytest>=8\n", encoding="utf-8")
+    if root_metadata:
+        (project / "pyproject.toml").write_text(
+            '[project]\nname = "monorepo"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
+        (project / "requirements-dev.txt").write_text("pytest>=8\n", encoding="utf-8")
     (service / "requirements.txt").write_text("pydantic==2.10.6\n", encoding="utf-8")
     (service / "requirements-dev.txt").write_text("fakeredis\n", encoding="utf-8")
     (sibling / "requirements.txt").write_text("not-requested\n", encoding="utf-8")
@@ -930,6 +932,17 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
         )
         assert result.returncode == 0, result.stderr or result.stdout
         return log_path.read_text(encoding="utf-8").splitlines()
+
+    if not root_metadata:
+        # A service-only manifest is selected only by an explicit target.
+        # Full-root checks must not guess among sibling dependency graphs.
+        rejected = subprocess.run(
+            ["sh", "-c", _build_readonly_fallback_script("pytest", str(project), ["."])],
+            env=env, capture_output=True, text=True, check=False, timeout=10,
+        )
+        assert rejected.returncode == 90
+        assert "VERIFIER_BOOTSTRAP_FAILED" in rejected.stderr
+        assert not log_path.exists()
 
     log = run("master_server/tests/test_config.py")
     assert any(f"-r {service}/requirements.txt" in line for line in log)
@@ -1036,8 +1049,9 @@ def test_readonly_fallback_does_not_reuse_interrupted_sync_after_source_revert(
     assert (project / "uv.lock").exists() is locked
 
 
+@pytest.mark.parametrize("root_metadata", [False, True])
 def test_readonly_fallback_rejects_symlinked_scoped_requirements(
-    tmp_path, trusted_verifier_root
+    tmp_path, trusted_verifier_root, root_metadata
 ):
     """Subproject manifest selection must not read requirements outside source."""
     import subprocess
@@ -1047,9 +1061,10 @@ def test_readonly_fallback_rejects_symlinked_scoped_requirements(
     project = tmp_path / "scoped-project"
     service = project / "master_server"
     service.mkdir(parents=True)
-    (project / "pyproject.toml").write_text(
-        '[project]\nname = "scoped-project"\nversion = "0.0.0"\n', encoding="utf-8"
-    )
+    if root_metadata:
+        (project / "pyproject.toml").write_text(
+            '[project]\nname = "scoped-project"\nversion = "0.0.0"\n', encoding="utf-8"
+        )
     outside = tmp_path / "external-credentials"
     outside.write_text("not-a-dependency\n", encoding="utf-8")
     (service / "requirements.txt").symlink_to(outside)
