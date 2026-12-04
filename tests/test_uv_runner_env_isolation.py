@@ -252,6 +252,7 @@ def test_run_uv_tool_surfaces_primary_lock_contention_as_retryable(
     mcp_tools, monkeypatch
 ):
     monkeypatch.setattr(mcp_tools, "_resolve_project", lambda _: Path("/work/proj"))
+    monkeypatch.setattr(mcp_tools, "_project_has_uv_lock", lambda _: True)
 
     class Client:
         def execute_raw(self, command, **kwargs):
@@ -293,6 +294,7 @@ def test_timeout_marker_in_merged_stdout_is_typed_without_overriding_exit124(
         assert fallback["error"]["code"] == expected
 
     monkeypatch.setattr(mcp_tools, "_resolve_project", lambda _: Path("/work/proj"))
+    monkeypatch.setattr(mcp_tools, "_project_has_uv_lock", lambda _: True)
 
     class Client:
         def execute_raw(self, command, **kwargs):
@@ -318,6 +320,7 @@ def test_timeout_marker_in_merged_stdout_is_typed_without_overriding_exit124(
 
 def test_run_uv_tool_surfaces_primary_bootstrap_failure(mcp_tools, monkeypatch):
     monkeypatch.setattr(mcp_tools, "_resolve_project", lambda _: Path("/work/proj"))
+    monkeypatch.setattr(mcp_tools, "_project_has_uv_lock", lambda _: True)
 
     class Client:
         def execute_raw(self, command, **kwargs):
@@ -344,6 +347,7 @@ def test_run_uv_tool_surfaces_primary_bootstrap_failure(mcp_tools, monkeypatch):
 
 def test_run_uv_tool_does_not_reclassify_real_test_failure(mcp_tools, monkeypatch):
     monkeypatch.setattr(mcp_tools, "_resolve_project", lambda _: Path("/work/proj"))
+    monkeypatch.setattr(mcp_tools, "_project_has_uv_lock", lambda _: True)
 
     class Client:
         def execute_raw(self, command, **kwargs):
