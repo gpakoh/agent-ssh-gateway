@@ -1,5 +1,8 @@
 """ComfyUI registration exposes only its existing configuration checkout."""
 
+import io
+import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -7,7 +10,7 @@ import pytest
 import yaml
 
 from app.workspace.registry import load_registry
-from scripts.check_gitea_only_registry_mount import compare_gitea_only_bindings
+from scripts.check_gitea_only_registry_mount import compare_gitea_only_bindings, main
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "comfyui-config"
@@ -38,20 +41,24 @@ def test_only_project_write_planes_mount_exact_config():
     compose = yaml.safe_load(
         (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     )
+    assert CHECKOUT not in str(compose)
+    assert "MCP_COMFYUI_CONFIG_ROOT" not in str(compose)
+    overlay = yaml.safe_load(
+        (ROOT / "docker" / "compose.comfyui-config.example.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    root = "${MCP_COMFYUI_CONFIG_ROOT:?set the existing ComfyUI config checkout}"
     expected = {
         "type": "bind",
-        "source": CHECKOUT,
-        "target": CHECKOUT,
+        "source": root,
+        "target": root,
         "read_only": False,
         "bind": {"create_host_path": False},
     }
-    bound_services = set()
-    for name, service in compose["services"].items():
-        for mount in service.get("volumes", []):
-            if "/media/confyui" in str(mount):
-                assert mount == expected
-                bound_services.add(name)
-    assert bound_services == {"mcp-oauth", "sshd"}
+    assert set(overlay["services"]) == {"mcp-oauth", "sshd"}
+    for service in overlay["services"].values():
+        assert service == {"volumes": [expected]}
 
 
 def test_static_registry_loads_exact_named_directory(tmp_path, monkeypatch):
@@ -115,3 +122,48 @@ def test_deploy_accepts_exact_binding_and_unrelated_operator_metadata():
     mounted = deepcopy(source)
     mounted["projects"][PROJECT]["description"] = "operator note"
     assert compare_gitea_only_bindings(_encode(source), _encode(mounted)) == []
+
+
+@pytest.mark.parametrize("root,expected", [(CHECKOUT, 0), ("/srv/wrong", 3), ("relative", 3)])
+def test_overlay_root_matches_reviewed_registry(root, expected, tmp_path, monkeypatch, capsys):
+    data = _encode(_registry())
+    mounted = tmp_path / "registry.yaml"
+    mounted.write_bytes(data)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert main(["--mounted", str(mounted), "--comfyui-config-root", root]) == expected
+    if expected:
+        output = capsys.readouterr().err
+        assert "REGISTRY_CONFIG_DRIFT" in output
+        assert root not in output
+
+
+@pytest.mark.parametrize(
+    "env,expected,enabled",
+    [
+        ({}, 0, False),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "false"}, 0, False),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "true", "MCP_COMFYUI_CONFIG_ROOT": CHECKOUT}, 0, True),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "true"}, 1, False),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "true", "MCP_COMFYUI_CONFIG_ROOT": "relative"}, 1, False),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "true", "MCP_COMFYUI_CONFIG_ROOT": CHECKOUT,
+          "COMPOSE": "docker compose -f other.yml"}, 1, False),
+        ({"COMFYUI_CONFIG_OVERLAY_ENABLED": "maybe"}, 1, False),
+    ],
+)
+def test_deploy_selects_overlay_only_on_valid_explicit_opt_in(env, expected, enabled):
+    source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text(encoding="utf-8")
+    start = source.index('BASE_COMPOSE="docker compose')
+    end = source.index('SITE_MEDIA_OVERLAY_ENABLED=', start)
+    script = (
+        "set -euo pipefail\n" + source[start:end]
+        + 'printf "%s\\n" "$BASE_COMPOSE" "${COMFYUI_REGISTRY_ARGS[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert result.returncode == expected, result.stderr
+    if not expected:
+        assert ("-f docker/compose.comfyui-config.example.yml" in result.stdout) == enabled
+        assert ("--comfyui-config-root" in result.stdout) == enabled
+        if enabled:
+            assert CHECKOUT in result.stdout

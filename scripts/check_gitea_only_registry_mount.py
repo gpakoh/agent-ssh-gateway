@@ -154,12 +154,21 @@ def compare_gitea_only_bindings(expected: bytes, mounted: bytes) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a mounted Gitea-only registry without writing")
     parser.add_argument("--mounted", type=Path, required=True)
+    parser.add_argument("--comfyui-config-root")
     args = parser.parse_args(argv)
     try:
         source = sys.stdin.buffer.read(_MAX_CONFIG_BYTES + 1)
         with args.mounted.open("rb") as mounted_file:
             mounted = mounted_file.read(_MAX_CONFIG_BYTES + 1)
         drift = compare_gitea_only_bindings(source, mounted)
+        if args.comfyui_config_root is not None:
+            roots = _registry_document(source).get("registry_roots")
+            if (
+                not isinstance(roots, dict)
+                or roots.get("comfyui-config") != args.comfyui_config_root
+                or not Path(args.comfyui_config_root).is_absolute()
+            ):
+                drift = sorted(set(drift) | {"comfyui-config"})
     except (OSError, RegistryDrift) as exc:
         # Never echo a YAML value or host path from an untrusted file.
         print(f"REGISTRY_CONFIG_DRIFT: invalid or unreadable registry ({type(exc).__name__})", file=sys.stderr)

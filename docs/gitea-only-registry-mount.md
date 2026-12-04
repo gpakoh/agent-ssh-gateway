@@ -59,7 +59,7 @@ Close #703 only after the full runtime contract has passed.
 ## ComfyUI configuration checkout (infra-quart #910)
 
 The registered project `comfyui-config` pins `gpakoh/comfyui-config` and the
-existing named root `/media/confyui/Docker`. Its source-controlled relative
+existing named root specified in the reviewed project registry. Its relative
 root is `.` (the named root itself). The generic runtime registration tool
 continues to require a safe nonempty child path; no expansion of that API is
 needed. The parent tree, model weights, user files and build context outside
@@ -67,6 +67,13 @@ the checkout are deliberately not mounted. The checkout is mounted at the
 identical absolute path, read-write, only for the OAuth/admin and ordinary
 project SSH executor planes. The separate OpenCode executor and bearer-only
 MCP service gain no mount. No new Docker Compose execution allowlist is granted.
+
+The generic Compose remains unchanged. Enable the reviewed overlay by setting
+`COMFYUI_CONFIG_OVERLAY_ENABLED=true` and `MCP_COMFYUI_CONFIG_ROOT` to the
+exact named root from the registry in the operator-owned `docker/.env`.
+The deployment script refuses custom Compose overrides in this mode and
+compares the selected root with the reviewed registry before recreation.
+The default is disabled; the overlay is preserved across rollback.
 
 Before deployment, verify the existing host directory is a real directory
 and is the canonical Git checkout for the pinned repository. Ensure the local
