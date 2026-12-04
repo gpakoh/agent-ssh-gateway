@@ -503,7 +503,9 @@ def _uv_selected_executable_missing(tool: str, raw: dict[str, Any]) -> bool:
     ]
 
 
-def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
+def _verifier_environment_failure(
+    tool: str, raw: dict[str, Any], *, allow_external_fallback: bool = False,
+) -> str | None:
     """Share environment diagnostics across primary and fallback runners."""
     env_failure = _classify_env_failure(
         (raw.get("stderr") or "") + "\n" + (
@@ -518,17 +520,28 @@ def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
         return "VERIFIER_BOOTSTRAP_FAILED"
     if env_failure is not None:
         return env_failure
-    # uv sync and the actual check share exit 1. Only a sync-only phase
-    # can refine this diagnostic: once execute was reached, preserve the
-    # check's exit status. Missing-lock exit 2 retains its existing
-    # external-fallback path. This classification never triggers replay.
+    # uv sync and the actual check share exit codes 1 and 2. Only a
+    # sync-only phase can refine this diagnostic: once execute was reached,
+    # preserve the check's exit status. Keep the existing primary missing-
+    # lock/project fallback eligibility; a failed fallback is terminal.
+    # This classification does not authorize another execution.
     phases = [
         line
         for line in str(raw.get("stderr") or "").splitlines()
         if line.startswith("VERIFIER_CHECK_PHASE:")
     ]
-    if raw.get("exit_code") == 1 and phases == ["VERIFIER_CHECK_PHASE: sync"]:
-        return "VERIFIER_BOOTSTRAP_FAILED"
+    if phases == ["VERIFIER_CHECK_PHASE: sync"]:
+        if raw.get("exit_code") == 1:
+            return "VERIFIER_BOOTSTRAP_FAILED"
+        if raw.get("exit_code") == 2:
+            if allow_external_fallback and _uv_run_needs_external_fallback(raw):
+                return None
+            if not raw.get("wait_timed_out") and raw.get("status") not in {
+                "pending", "running", "cancelling", "cancelled", "ambiguous",
+            }:
+                stdout = str(raw.get("stdout") or raw.get("output") or "").lower()
+                if "test session starts" not in stdout and "collected " not in stdout:
+                    return "VERIFIER_BOOTSTRAP_FAILED"
     return None
 
 
@@ -1731,7 +1744,9 @@ def _run_uv_tool(
             tool_name=tool_name,
         )
 
-    env_failure = _verifier_environment_failure(tool_key, raw)
+    env_failure = _verifier_environment_failure(
+        tool_key, raw, allow_external_fallback=True,
+    )
     if env_failure:
         return tool_error(
             code=env_failure,

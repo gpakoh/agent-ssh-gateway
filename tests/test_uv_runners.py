@@ -94,6 +94,7 @@ def test_build_compileall_argv():
         ("wrong_tool", "TOOL_EXECUTION_FAILED"),
         ("wrong_errno", "TOOL_EXECUTION_FAILED"),
         ("no_phase", "TOOL_EXECUTION_FAILED"),
+        ("sync_only", "VERIFIER_BOOTSTRAP_FAILED"),
         ("after_collection", "TOOL_EXECUTION_FAILED"),
         ("check_failed", "CHECK_FAILED"),
     ],
@@ -118,8 +119,10 @@ def test_missing_verifier_executable_is_typed_without_replaying_check(
         "exit_code": 1 if case == "check_failed" else 2,
         "stdout": prefix + f"error: Failed to spawn: `{executable}`\n  Caused by: {cause}\n",
         "stderr": (
-            "VERIFIER_CHECK_PHASE: sync\n"
+            ""
             if case == "no_phase"
+            else "VERIFIER_CHECK_PHASE: sync\n"
+            if case == "sync_only"
             else "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
         ),
         "job_id": "check",
@@ -198,6 +201,94 @@ def test_failed_sync_is_not_reported_as_a_failed_code_check(monkeypatch, tool, p
         else:
             assert response["error"]["code"] == "CHECK_FAILED"
             assert response["result"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_real_uv_invalid_manifest_is_typed_bootstrap_failure(
+    tmp_path, trusted_verifier_root, monkeypatch, primary,
+):
+    """Run the actual uv binary and verifier shell, offline, before any check."""
+    import subprocess
+
+    from mcp_client_tools import (
+        _build_primary_script,
+        _build_readonly_fallback_script,
+        _fallback_result,
+        _run_uv_tool,
+    )
+
+    if shutil.which("uv") is None:
+        pytest.skip("actual uv executable required")
+    project = tmp_path / "invalid-manifest"
+    project.mkdir()
+    manifest = project / "pyproject.toml"
+    original = b"[project\nname = 'invalid'\n"
+    manifest.write_bytes(original)
+    if primary:
+        (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in project.iterdir()}
+    builder = _build_primary_script if primary else _build_readonly_fallback_script
+    script = builder("pytest", str(project), ["."])
+    env = dict(os.environ, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+    completed = subprocess.run(
+        ["sh", "-c", script], env=env, text=True, capture_output=True,
+        timeout=15, check=False,
+    )
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert "VERIFIER_CHECK_PHASE: sync" in completed.stderr
+    assert "VERIFIER_CHECK_PHASE: execute" not in completed.stderr
+    assert "pyproject.toml" in completed.stdout
+    raw = {
+        "exit_code": completed.returncode,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+        "job_id": "invalid-manifest-check",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else raw["job_id"]}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("Invalid metadata is not a reason to replay the check")
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project)
+    response = (
+        _run_uv_tool(Client(), "proj", "pytest", "run_pytest", ["."])
+        if primary else _fallback_result("pytest", "run_pytest", raw, str(project))
+    )
+    assert response["ok"] is False
+    assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+    assert response["error"]["retryable"] is False
+    assert response["result"]["outcome"] == "error"
+    assert response["result"]["exit_code"] == 2
+    assert response["result"]["job_id"] == raw["job_id"]
+    assert {path.name: path.read_bytes() for path in project.iterdir()} == before
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.",
+    "error: No `pyproject.toml` found in current directory or any parent directory",
+])
+def test_sync_exit_two_preserves_primary_fallback_but_not_fallback_replay(diagnostic):
+    from mcp_client_tools import _fallback_result, _verifier_environment_failure
+
+    raw = {
+        "exit_code": 2,
+        "stderr": "VERIFIER_CHECK_PHASE: sync\n",
+        "stdout": diagnostic,
+        "job_id": "sync-failed",
+    }
+    assert _verifier_environment_failure(
+        "pytest", raw, allow_external_fallback=True,
+    ) is None
+    response = _fallback_result("pytest", "run_pytest", raw)
+    assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+    assert response["result"]["job_id"] == "sync-failed"
+    assert response["error"]["retryable"] is False
 
 
 @pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy", "compileall"])
