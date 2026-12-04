@@ -1700,6 +1700,16 @@ def _run_uv_tool(
                 ],
             )
 
+    # Sync pytest cannot safely wait for a failed primary frozen sync and then
+    # submit another job: the primary run may reach execute with an empty
+    # environment (requirements-only project, no uv.lock) and is correctly
+    # treated as non-replayable bootstrap failure. Choose the read-only
+    # fallback before the primary submission instead.
+    if not async_submit and tool_key == "pytest" and not _project_has_uv_lock(project_dir):
+        script = _build_readonly_fallback_script(tool_key, str(project_dir), targets)
+        r2 = client.execute_project_script(project, script, timeout_s=300)
+        return _fallback_result(tool_key, tool_name, r2, str(project_dir))
+
     result = client.execute_raw(
         "sh",
         stdin=_script_stdin_wrapper(script),

@@ -359,8 +359,8 @@ class TestMcpProjectRunPytest:
             return_value=Path("/srv/projects/myproj"),
         ):
             with patch(
-                "examples.mcp_server.mcp_client_tools._build_uv_argv",
-                return_value=["uv", "run", "--frozen", "--directory", "/srv/projects/myproj", "--", "pytest", "--", "tests/"],
+                "examples.mcp_server.mcp_client_tools._project_has_uv_lock",
+                return_value=True,
             ):
                 with patch.object(
                     client,

@@ -733,6 +733,7 @@ class TestRunTestsAsyncSubmit:
         from examples.mcp_server import server as mcp_server_mod
 
         monkeypatch.setattr(mcp_client_tools, "_resolve_project", lambda _: Path("/project"))
+        monkeypatch.setattr(mcp_client_tools, "_project_has_uv_lock", lambda _: True)
 
         calls = {"n": 0}
 
