@@ -202,6 +202,135 @@ def test_external_shell_sigkill_keeps_fd9_until_owned_child_finishes(tmp_path):
                 shell.wait(timeout=5)
 
 
+@pytest.mark.asyncio
+async def test_real_ssh_channel_cancel_keeps_owned_lock_until_child_deadline(tmp_path):
+    """Real encrypted SSH channels and kernel FD9, with a hermetic peer.
+
+    The peer intentionally does not signal its command on channel close.
+    This is a conservative model of SSH servers, not an OpenSSH deployment
+    test. No production host, credentials, Docker or external listener.
+    """
+    import asyncio
+    import socket
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import paramiko
+
+    from app.job_manager import JobManager
+    from app.ssh_manager import SessionRecord, SSHSessionManager
+
+    lock = tmp_path / "ssh-owned.lock"
+    ready = tmp_path / "ssh-child-ready"
+    late = tmp_path / "ssh-child-escaped"
+    child_code = (
+        "from pathlib import Path; import time; "
+        f"Path({str(ready)!r}).touch(); time.sleep(30); "
+        f"Path({str(late)!r}).touch()"
+    )
+    nested = (
+        "import subprocess; subprocess.run("
+        f'["python3", "-c", {child_code!r}], pass_fds=(9,), check=True)'
+    )
+    script = _script(lock, seconds=12, command=f"python3 -c {shlex.quote(nested)}").encode()
+    client_key = paramiko.RSAKey.generate(2048)
+    host_key = paramiko.RSAKey.generate(2048)
+    client_sock, server_sock = socket.socketpair()
+    transport = paramiko.Transport(server_sock)
+    transport.add_server_key(host_key)
+    accepted = threading.Event()
+
+    class Peer(paramiko.ServerInterface):
+        def check_auth_publickey(self, username, key):
+            return (
+                paramiko.AUTH_SUCCESSFUL
+                if username == "verifier-fixture" and key == client_key
+                else paramiko.AUTH_FAILED
+            )
+
+        def check_channel_request(self, kind, chanid):
+            return (
+                paramiko.OPEN_SUCCEEDED if kind == "session"
+                else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+            )
+
+        def check_channel_exec_request(self, channel, command):
+            if command != b"sh":
+                return False
+            accepted.set()
+            return True
+
+    def serve():
+        transport.start_server(server=Peer())
+        channel = transport.accept(timeout=8)
+        assert channel is not None
+        assert accepted.wait(5)
+        channel.settimeout(5)
+        received = channel.makefile("rb").read(65536)
+        assert received == script, "SSH stdin must carry the exact guard script"
+        # Deliberately keep running after SSH channel cancellation. Only
+        # the generated verifier guard owns and signals its child group.
+        result = subprocess.run(
+            ["sh"], input=received, capture_output=True, timeout=20, check=False,
+        )
+        if not channel.closed:
+            channel.send_exit_status(result.returncode)
+            channel.close()
+        return result
+
+    client = paramiko.SSHClient()
+    client.get_host_keys().add("verifier-fixture", host_key.get_name(), host_key)
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    manager = SSHSessionManager()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(serve)
+        try:
+            await asyncio.to_thread(
+                client.connect, "verifier-fixture", username="verifier-fixture",
+                pkey=client_key, sock=client_sock, allow_agent=False,
+                look_for_keys=False, timeout=5, banner_timeout=5, auth_timeout=5,
+            )
+            record = SessionRecord(
+                session_id="verifier-fixture", client=client, host="verifier-fixture",
+                port=22, username="verifier-fixture",
+            )
+            manager._sessions[record.session_id] = record
+            jobs = JobManager(ssh_manager=manager, max_jobs=2)
+            job_id = await jobs.create_job(
+                record.session_id, "sh", owner_id="fixture", stdin=script, timeout=25,
+            )
+            task = jobs._job_tasks[job_id]
+            deadline = time.monotonic() + 8
+            while not ready.exists() and time.monotonic() < deadline:
+                if future.done():
+                    future.result()
+                await asyncio.sleep(0.02)
+            assert ready.exists(), "guarded child never started via SSH"
+            assert await jobs.cancel_job(job_id) == "cancelling"
+            result = await jobs.wait_for_completion(job_id, "fixture", timeout_s=4)
+            assert result["status"] == "ambiguous"
+            assert result["exit_code"] == -1
+            assert result["progress"]["locally_interrupted"] is True
+            with lock.open("a+") as probe:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                remote = await asyncio.wait_for(asyncio.wrap_future(future), timeout=18)
+                assert remote.returncode == 124, remote.stderr
+                assert remote.stderr.count(b"VERIFIER_CHILD_TIMEOUT:") == 1
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            assert not late.exists()
+            # A terminal status can precede release of the session lease.
+            # Wait for the actual owned task, not just the terminal snapshot.
+            await asyncio.wait_for(task, timeout=3)
+            assert record.active_operations == 0
+        finally:
+            client.close()
+            transport.close()
+            client_sock.close()
+            server_sock.close()
+
+
 def test_multiple_uv_calls_share_one_verifier_deadline(tmp_path):
     """All invocations use one deadline, even on a heavily contended CI runner.
 
