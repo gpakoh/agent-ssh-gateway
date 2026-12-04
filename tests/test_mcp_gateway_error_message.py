@@ -564,6 +564,38 @@ class TestRunTestsAsyncSubmit:
     the full-suite tool.
     """
 
+    @pytest.mark.asyncio
+    async def test_registered_run_tests_schema_accepts_optional_selected_targets(self, monkeypatch):
+        """Check the FastMCP contract, not only direct Python adapter calls."""
+        from mcp.server.fastmcp import FastMCP
+
+        from examples.mcp_server.mcp_infra.adapters import gateway
+
+        mcp = FastMCP("run-tests-target-schema")
+
+        def register(name):
+            def decorator(fn):
+                if name == "run_tests":
+                    mcp.add_tool(fn, name=name)
+                return fn
+            return decorator
+
+        monkeypatch.setattr(gateway, "register_tool", register)
+        gateway.register_all()
+        tools = await mcp.list_tools()
+        schema = next(tool.inputSchema for tool in tools if tool.name == "run_tests")
+        assert schema["required"] == ["project"]
+        assert schema["properties"]["target"]["default"] is None
+        variants = schema["properties"]["target"]["anyOf"]
+        assert {variant["type"] for variant in variants} == {"string", "array", "null"}
+        assert next(variant for variant in variants if variant["type"] == "array")["items"] == {
+            "type": "string",
+        }
+        args = mcp._tool_manager.get_tool("run_tests").fn_metadata.arg_model
+        assert args.model_validate({"project": "demo"}).target is None
+        for target in ("tests/test_example.py::test_case", ["tests/test_example.py", "tests/test_other.py"]):
+            assert args.model_validate({"project": "demo", "target": target}).target == target
+
     def test_run_tests_returns_job_id_immediately(self, monkeypatch):
         from pathlib import Path
 
