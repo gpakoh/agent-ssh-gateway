@@ -200,6 +200,71 @@ def test_failed_sync_is_not_reported_as_a_failed_code_check(monkeypatch, tool, p
             assert response["result"]["outcome"] == "failed"
 
 
+@pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy", "compileall"])
+@pytest.mark.parametrize("diagnostic_stream", ["stdout", "stderr"])
+def test_execute_phase_lockfile_diagnostic_does_not_replay_check(
+    monkeypatch, tool, diagnostic_stream,
+):
+    """Even exact uv text can originate from an already running check."""
+    from mcp_client_tools import _run_uv_tool
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    diagnostic = "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n"
+    raw = {
+        "exit_code": 2,
+        "stdout": diagnostic if diagnostic_stream == "stdout" else "",
+        "stderr": (
+            "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
+            + (diagnostic if diagnostic_stream == "stderr" else "")
+        ),
+        "job_id": "original-check",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else "original-check"}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("A check that reached execute must not be replayed")
+
+    response = _run_uv_tool(Client(), "proj", tool, f"run_{tool}", target=["."])
+    assert response["ok"] is False
+    assert response["error"]["code"] == "TOOL_EXECUTION_FAILED"
+    assert response["result"]["exit_code"] == 2
+    assert response["result"]["job_id"] == "original-check"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout_prefix", "status", "wait_timed_out", "expected"),
+    [
+        ("VERIFIER_CHECK_PHASE: sync\n", "", "failed", False, True),
+        ("VERIFIER_CHECK_PHASE: execute\n", "", "failed", False, False),
+        ("VERIFIER_CHECK_PHASE: unknown\n", "", "failed", False, False),
+        ("", "collected 1 item\n", "failed", False, False),
+        ("", "", "ambiguous", False, False),
+        ("", "", "cancelling", False, False),
+        ("", "", "running", True, False),
+        ("VERIFIER_CHECK_PHASE: sync\n", "", "failed", True, False),
+    ],
+)
+def test_fallback_requires_consistent_pre_execution_evidence(
+    stderr, stdout_prefix, status, wait_timed_out, expected,
+):
+    from mcp_client_tools import _uv_run_needs_external_fallback
+
+    assert _uv_run_needs_external_fallback({
+        "exit_code": 2,
+        "stderr": stderr,
+        "stdout": stdout_prefix
+        + "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n",
+        "status": status,
+        "wait_timed_out": wait_timed_out,
+    }) is expected
+
+
 def test_compileall_uses_stdlib_without_source_dependency_bootstrap(tmp_path):
     """No pyproject.toml or uv.lock is needed for syntax-only verification."""
     from mcp_client_tools import _build_primary_script, _build_uv_argv

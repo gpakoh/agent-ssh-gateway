@@ -1386,6 +1386,19 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
         line for line in stderr_lower.splitlines()
         if line.startswith("verifier_check_phase:")
     ]
+    # Every current primary script emits a phase before invoking the tool.
+    # An execute marker (or any unexpected phase sequence) overrides all
+    # textual fallback diagnostics: those can come from the tool itself.
+    # Retain legacy markerless bootstrap compatibility, but never replay
+    # after observable pytest collection or an ambiguous/nonterminal job.
+    if phases and phases != ["verifier_check_phase: sync"]:
+        return False
+    if "test session starts" in stdout_lower or "collected " in stdout_lower:
+        return False
+    if raw.get("wait_timed_out") or raw.get("status") in {
+        "pending", "running", "cancelling", "cancelled", "ambiguous",
+    }:
+        return False
     missing_project = (
         raw.get("exit_code") == 2
         and phases == ["verifier_check_phase: sync"]
