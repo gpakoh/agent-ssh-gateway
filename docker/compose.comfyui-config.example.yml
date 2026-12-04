@@ -1,0 +1,19 @@
+# Operator opt-in: the checkout root must match the reviewed named registry root.
+# Only the project SSH executor and OAuth/admin service receive this mount.
+services:
+  sshd:
+    volumes:
+      - type: bind
+        source: ${MCP_COMFYUI_CONFIG_ROOT:?set the existing ComfyUI config checkout}
+        target: ${MCP_COMFYUI_CONFIG_ROOT:?set the existing ComfyUI config checkout}
+        read_only: false
+        bind:
+          create_host_path: false
+  mcp-oauth:
+    volumes:
+      - type: bind
+        source: ${MCP_COMFYUI_CONFIG_ROOT:?set the existing ComfyUI config checkout}
+        target: ${MCP_COMFYUI_CONFIG_ROOT:?set the existing ComfyUI config checkout}
+        read_only: false
+        bind:
+          create_host_path: false

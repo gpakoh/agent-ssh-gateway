@@ -33,6 +33,32 @@ fi
 # Operator-controlled opt-in for the independent Quart Media API. Never let a
 # custom Compose override bypass the reviewed overlay or its secret preflight.
 BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
+# ComfyUI is a host-specific, optional checkout. Keep its mount out of the
+# generic public Compose and preserve the overlay in every rollback path.
+COMFYUI_CONFIG_OVERLAY_ENABLED="${COMFYUI_CONFIG_OVERLAY_ENABLED:-false}"
+COMFYUI_REGISTRY_ARGS=()
+case "$COMFYUI_CONFIG_OVERLAY_ENABLED" in
+  true)
+    if [ -n "${COMPOSE:-}" ]; then
+      echo "ComfyUI config overlay: NO-GO (custom COMPOSE override is not allowed)" >&2
+      exit 1
+    fi
+    if [[ "${MCP_COMFYUI_CONFIG_ROOT:-}" != /* ]] ||
+       [[ "$MCP_COMFYUI_CONFIG_ROOT" == *$'\n'* ]] ||
+       [[ "$MCP_COMFYUI_CONFIG_ROOT" == *','* ]]; then
+      echo "ComfyUI config overlay: NO-GO (invalid checkout root)" >&2
+      exit 1
+    fi
+    export MCP_COMFYUI_CONFIG_ROOT
+    BASE_COMPOSE="$BASE_COMPOSE -f docker/compose.comfyui-config.example.yml"
+    COMFYUI_REGISTRY_ARGS=(--comfyui-config-root "$MCP_COMFYUI_CONFIG_ROOT")
+    ;;
+  false) ;;
+  *)
+    echo "ComfyUI config overlay: NO-GO (toggle must be true or false)" >&2
+    exit 1
+    ;;
+esac
 SITE_MEDIA_OVERLAY_ENABLED="${SITE_MEDIA_OVERLAY_ENABLED:-false}"
 case "$SITE_MEDIA_OVERLAY_ENABLED" in
   true)
@@ -740,7 +766,7 @@ if ! docker run --rm -i \
     --security-opt no-new-privileges --pids-limit 64 --memory 256m \
     --mount "type=bind,source=${PROJECTS_YAML_PATH},target=/app/projects.yaml,readonly" \
     --entrypoint python "$MCP_REPO:$DEPLOY_TAG" \
-    -B scripts/check_gitea_only_registry_mount.py --mounted /app/projects.yaml \
+    -B scripts/check_gitea_only_registry_mount.py --mounted /app/projects.yaml "${COMFYUI_REGISTRY_ARGS[@]}" \
     < "$ROOT/projects.yaml"; then
   log "REGISTRY_CONFIG_DRIFT: refusing deploy; exact-SHA operator reconciliation required."
   exit 1

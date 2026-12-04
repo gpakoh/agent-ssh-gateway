@@ -5,8 +5,18 @@ registry_root: /media/1TB/Python
 # root_selector: astro-sites is available for explicitly registered site projects.
 registry_roots:
   astro-sites: /media/1TB/Python/astra/sites
+  # Only the existing Compose/config checkout, never the models/data tree.
+  comfyui-config: /media/confyui/Docker
 
 projects:
+  comfyui-config:
+    root_selector: comfyui-config
+    root: .
+    gitea_repo: gpakoh/comfyui-config
+    type: docker
+    description: "ComfyUI Docker configuration and physical GPU UUID selection"
+    tags: [comfyui, docker, gpu]
+
   agent-ssh-gateway:
     root: web_ssh/web-ssh-gateway
     type: fastapi
