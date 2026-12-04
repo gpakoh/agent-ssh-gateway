@@ -331,6 +331,140 @@ async def test_real_ssh_channel_cancel_keeps_owned_lock_until_child_deadline(tmp
             server_sock.close()
 
 
+@pytest.mark.asyncio
+async def test_openssh_cancel_releases_owned_verifier_lock(tmp_path):
+    """Actual sshd inetd session; no production keys, config or listener."""
+    import asyncio
+    import pwd
+    import shutil
+    import socket
+
+    import paramiko
+
+    from app.job_manager import JobManager
+    from app.ssh_manager import SessionRecord, SSHSessionManager
+
+    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    if not os.access(sshd, os.X_OK) or os.geteuid() == 0:
+        pytest.skip("requires OpenSSH server and an unprivileged test account")
+    username = pwd.getpwuid(os.geteuid()).pw_name
+    host_key = paramiko.RSAKey.generate(2048)
+    client_key = paramiko.RSAKey.generate(2048)
+    host_path = tmp_path / "host_key"
+    auth_path = tmp_path / "authorized_keys"
+    config = tmp_path / "sshd_config"
+    host_key.write_private_key_file(str(host_path))
+    auth_path.write_text(
+        f"restrict {client_key.get_name()} {client_key.get_base64()}\n", encoding="utf-8",
+    )
+    auth_path.chmod(0o600)
+    config.write_text(
+        "\n".join([
+            f"HostKey {host_path}",
+            f"AuthorizedKeysFile {auth_path}",
+            f"AllowUsers {username}",
+            "AuthenticationMethods publickey",
+            "PubkeyAuthentication yes",
+            "PasswordAuthentication no",
+            "KbdInteractiveAuthentication no",
+            "PermitRootLogin no",
+            # Disposable keys live under pytest's temporary directory.
+            "StrictModes no",
+            "DisableForwarding yes",
+            "AllowTcpForwarding no",
+            "X11Forwarding no",
+            "PermitTTY no",
+            "PermitUserEnvironment no",
+            "PermitUserRC no",
+            "LogLevel VERBOSE",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    lock = tmp_path / "openssh-owned.lock"
+    ready = tmp_path / "openssh-child-ready"
+    late = tmp_path / "openssh-child-escaped"
+    child = (
+        "from pathlib import Path; import time; "
+        f"Path({str(ready)!r}).touch(); time.sleep(24); "
+        f"Path({str(late)!r}).touch()"
+    )
+    nested = (
+        "import subprocess; subprocess.run("
+        f'["python3", "-c", {child!r}], pass_fds=(9,), check=True)'
+    )
+    script = _script(lock, seconds=12, command=f"python3 -c {shlex.quote(nested)}").encode()
+    client = paramiko.SSHClient()
+    client.get_host_keys().add("openssh-fixture", host_key.get_name(), host_key)
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    # Only one locally owned TCP connection is accepted. Close the listening
+    # socket before spawning sshd, so no daemon can accept other clients.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client_sock = socket.create_connection(listener.getsockname(), timeout=5)
+        server_sock, _ = listener.accept()
+    log = tmp_path / "sshd.log"
+    with client_sock, server_sock, log.open("wb") as errors:
+        peer = subprocess.Popen(
+            [sshd, "-i", "-e", "-f", str(config)],
+            stdin=server_sock, stdout=server_sock, stderr=errors,
+            start_new_session=True,
+        )
+        server_sock.close()
+        try:
+            await asyncio.to_thread(
+                client.connect, "openssh-fixture", username=username,
+                pkey=client_key, sock=client_sock, allow_agent=False,
+                look_for_keys=False, timeout=5, banner_timeout=5, auth_timeout=5,
+            )
+            manager = SSHSessionManager()
+            record = SessionRecord(
+                session_id="openssh-fixture", client=client, host="openssh-fixture",
+                port=22, username=username,
+            )
+            manager._sessions[record.session_id] = record
+            jobs = JobManager(ssh_manager=manager, max_jobs=2)
+            job_id = await jobs.create_job(
+                record.session_id, "sh", owner_id="fixture", stdin=script, timeout=25,
+            )
+            task = jobs._job_tasks[job_id]
+            deadline = time.monotonic() + 8
+            while not ready.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert ready.exists(), log.read_text(encoding="utf-8")
+            with lock.open("a+") as probe:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert await jobs.cancel_job(job_id) == "cancelling"
+                result = await jobs.wait_for_completion(job_id, "fixture", timeout_s=4)
+                assert result["status"] == "ambiguous"
+                assert result["progress"]["locally_interrupted"] is True
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    try:
+                        fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.05)
+                else:
+                    pytest.fail("OpenSSH cancellation stranded verifier FD9")
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            assert not late.exists()
+            await asyncio.wait_for(task, timeout=3)
+            assert record.active_operations == 0
+        except Exception as exc:
+            raise AssertionError(
+                f"isolated sshd: {log.read_text(encoding='utf-8')}"
+            ) from exc
+        finally:
+            client.close()
+            try:
+                await asyncio.to_thread(peer.wait, timeout=5)
+            except subprocess.TimeoutExpired:
+                peer.terminate()
+                await asyncio.to_thread(peer.wait, timeout=5)
+
+
 def test_multiple_uv_calls_share_one_verifier_deadline(tmp_path):
     """All invocations use one deadline, even on a heavily contended CI runner.
 
