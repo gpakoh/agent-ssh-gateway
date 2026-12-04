@@ -851,6 +851,83 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_readonly_fallback_does_not_reuse_interrupted_sync_after_source_revert(
+    tmp_path, trusted_verifier_root, locked,
+):
+    """A previous success stamp must not bless a partly mutated environment."""
+    import os
+    import subprocess
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    project = tmp_path / "interrupted-fallback"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.0.0"\n', encoding="utf-8",
+    )
+    manifest = project / ("uv.lock" if locked else "requirements.txt")
+    old = "version = 1\n" if locked else "pytest==8.3.3\n"
+    new = "version = 2\n" if locked else "pytest==9.1.1\n"
+    manifest.write_text(old, encoding="utf-8")
+    (project / "tests").mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "case \"$1\" in\n"
+        "  sync)\n"
+        "    mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "    printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
+        "    chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
+        "    printf 'sync\\n' >> \"$UV_LOG\"\n"
+        "    if [ \"$FAIL_PHASE\" = sync ]; then\n"
+        "      touch \"$UV_PROJECT_ENVIRONMENT/partial\"; exit 7\n"
+        "    fi\n"
+        "    rm -f \"$UV_PROJECT_ENVIRONMENT/partial\" ;;\n"
+        "  pip)\n"
+        "    if [ \"$FAIL_PHASE\" = pip ]; then\n"
+        "      touch \"$UV_PROJECT_ENVIRONMENT/partial\"; exit 7\n"
+        "    fi ;;\n"
+        "  run) test ! -e \"$UV_PROJECT_ENVIRONMENT/partial\" ;;\n"
+        "  *) exit 99 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    log = tmp_path / "sync.log"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["UV_LOG"] = str(log)
+    script = _build_readonly_fallback_script("pytest", str(project), ["tests"])
+
+    def run(fail_phase=""):
+        return subprocess.run(
+            ["sh", "-c", script], env={**env, "FAIL_PHASE": fail_phase},
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+
+    initial = run()
+    assert initial.returncode == 0, initial.stderr
+    manifest.write_text(new, encoding="utf-8")
+    interrupted = run("sync" if locked else "pip")
+    assert interrupted.returncode == 7, interrupted.stderr
+    manifest.write_text(old, encoding="utf-8")
+    # The source bytes match the OLD successful snapshot again, but the
+    # environment was partially modified by the failed update.
+    recovered = run()
+    assert recovered.returncode == 0, recovered.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["sync", "sync", "sync"]
+    reused = run()
+    assert reused.returncode == 0, reused.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["sync", "sync", "sync"]
+    assert manifest.read_text(encoding="utf-8") == old
+    assert not (project / ".venv").exists()
+    assert (project / "uv.lock").exists() is locked
+
+
 def test_readonly_fallback_rejects_symlinked_scoped_requirements(
     tmp_path, trusted_verifier_root
 ):

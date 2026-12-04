@@ -1281,6 +1281,11 @@ def _build_readonly_fallback_script(
         '  rm -f "$STAMP"',
         "fi",
         "if [ $NEED_SYNC -eq 1 ]; then",
+        # Invalidate the previous successful snapshot BEFORE changing the
+        # environment. A failed/interrupted sync may modify packages even
+        # if the source manifest later returns to its former bytes.
+        # Publish a new stamp only after all installs and snapshots succeed.
+        '  rm -f "$STAMP"',
         '  echo "VERIFIER_CHECK_PHASE: sync" >&2',
         "  if [ $HAS_LOCK -eq 1 ]; then",
         # Sync the locked dependency graph without editable-installing the
