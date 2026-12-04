@@ -157,6 +157,49 @@ def test_missing_verifier_executable_is_typed_without_replaying_check(
             assert "CI" in response["error"]["hint"]
 
 
+@pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy"])
+@pytest.mark.parametrize("phase", ["sync", "execute", "sync_then_execute"])
+def test_failed_sync_is_not_reported_as_a_failed_code_check(monkeypatch, tool, phase):
+    from mcp_client_tools import _fallback_result, _run_uv_tool
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    phases = (
+        "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
+        if phase == "sync_then_execute"
+        else f"VERIFIER_CHECK_PHASE: {phase}\n"
+    )
+    raw = {
+        "exit_code": 1,
+        "stdout": "error: No solution found when resolving dependencies\n",
+        "stderr": phases,
+        "job_id": "verifier-job",
+    }
+
+    class Client:
+        def execute_raw(self, command, **kwargs):
+            return {"job_id": "uv" if command == "command -v uv" else "verifier-job"}
+
+        def wait_job(self, job_id, **kwargs):
+            return {"exit_code": 0} if job_id == "uv" else raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("This failure must not trigger a replay")
+
+    primary = _run_uv_tool(Client(), "proj", tool, f"run_{tool}", target=["."])
+    fallback = _fallback_result(tool, f"run_{tool}", raw, "/project")
+    for response in (primary, fallback):
+        assert response["ok"] is False
+        assert response["result"]["exit_code"] == 1
+        assert response["result"]["job_id"] == "verifier-job"
+        if phase == "sync":
+            assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+            assert response["result"]["outcome"] == "error"
+            assert response["error"]["retryable"] is False
+        else:
+            assert response["error"]["code"] == "CHECK_FAILED"
+            assert response["result"]["outcome"] == "failed"
+
+
 def test_compileall_uses_stdlib_without_source_dependency_bootstrap(tmp_path):
     """No pyproject.toml or uv.lock is needed for syntax-only verification."""
     from mcp_client_tools import _build_primary_script, _build_uv_argv

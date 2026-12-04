@@ -516,7 +516,20 @@ def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
         return "VERIFIER_ENV_UNAVAILABLE"
     if _uv_selected_executable_missing(tool, raw):
         return "VERIFIER_BOOTSTRAP_FAILED"
-    return env_failure
+    if env_failure is not None:
+        return env_failure
+    # uv sync and the actual check share exit 1. Only a sync-only phase
+    # can refine this diagnostic: once execute was reached, preserve the
+    # check's exit status. Missing-lock exit 2 retains its existing
+    # external-fallback path. This classification never triggers replay.
+    phases = [
+        line
+        for line in str(raw.get("stderr") or "").splitlines()
+        if line.startswith("VERIFIER_CHECK_PHASE:")
+    ]
+    if raw.get("exit_code") == 1 and phases == ["VERIFIER_CHECK_PHASE: sync"]:
+        return "VERIFIER_BOOTSTRAP_FAILED"
+    return None
 
 
 def _verifier_environment_hint(code: str) -> str | None:
