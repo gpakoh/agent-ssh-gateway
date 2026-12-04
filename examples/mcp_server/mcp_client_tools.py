@@ -2376,6 +2376,34 @@ def _project_verification_hints(resolved: Path) -> dict[str, Any]:
         "cwd_required": True,
         "note": "Run verification commands from the registered project root; do not use --project as a cwd substitute.",
         "commands": [],
+        # Source-derived argv is not a runtime capability probe. In particular,
+        # the SSH runner and the isolated delivery image may have different
+        # interpreters and dependencies from the repository's Actions jobs.
+        "capability_provenance": {
+            "commands_source": "local_project_metadata",
+            "ci_equivalence": "unverified",
+            "planes": {
+                "ssh_project": {
+                    "status": "not_probed",
+                    "evidence_tools": ["run_pytest", "run_ruff", "run_mypy"],
+                    "evidence_required": "Actual job result and selected interpreter/tool versions for the same source revision.",
+                },
+                "isolated_candidate_verifier": {
+                    "status": "not_probed",
+                    "evidence_tools": ["gitea_push_verified_commit"],
+                    "evidence_required": "Existing exact-head verifier receipt with image and per-check tool provenance; do not publish just to probe capabilities.",
+                },
+                "gitea_actions": {
+                    "status": "not_probed",
+                    "evidence_tools": [
+                        "gitea_get_action_run",
+                        "gitea_list_action_run_jobs",
+                        "gitea_get_action_job_logs",
+                    ],
+                    "evidence_required": "Exact-head workflow attempt, check results, interpreter and dependency setup from job evidence.",
+                },
+            },
+        },
     }
     pyproject = resolved / "pyproject.toml"
     if not pyproject.is_file():
