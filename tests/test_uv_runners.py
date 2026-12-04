@@ -106,6 +106,7 @@ def test_missing_verifier_executable_is_typed_without_replaying_check(
     from mcp_client_tools import _fallback_result, _run_uv_tool
 
     monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
     executable = "another-tool" if case == "wrong_tool" else tool
     cause = (
         "Permission denied (os error 13)"
@@ -166,6 +167,7 @@ def test_failed_sync_is_not_reported_as_a_failed_code_check(monkeypatch, tool, p
     from mcp_client_tools import _fallback_result, _run_uv_tool
 
     monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
     phases = (
         "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
         if phase == "sync_then_execute"
@@ -300,6 +302,7 @@ def test_execute_phase_lockfile_diagnostic_does_not_replay_check(
     from mcp_client_tools import _run_uv_tool
 
     monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
     diagnostic = "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n"
     raw = {
         "exit_code": 2,
@@ -791,6 +794,7 @@ class TestReadOnlyFallbackMypyPackageBase:
             "mcp_client_tools._resolve_project",
             lambda _: Path("/project"),
         )
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         client = FakeClient()
         result = _run_uv_tool(client, "proj", "pytest", "run_pytest", target=["/etc/passwd"])
 
@@ -1423,6 +1427,7 @@ class TestRunUvToolContract:
         from mcp_client_tools import _run_uv_tool
 
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
 
         class FakeClient:
             def __init__(self):
@@ -1997,6 +2002,7 @@ class TestMapUvExitCodeContract:
                 }
 
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         monkeypatch.setattr("mcp_client_tools._validate_targets", lambda proj, targets: targets)
         result = _run_uv_tool(FakeClient(), "proj", "pytest", "run_pytest", target=["tests/"])
 
@@ -2044,6 +2050,7 @@ class TestWaitResultJobIdentityReconciliation:
 
         polled = [] if polled is None else polled
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         monkeypatch.setattr("mcp_client_tools._validate_targets", lambda proj, targets: targets)
         client = self._client(wait_payload, polled)
         return _run_uv_tool(client, "proj", "pytest", "run_pytest", target=["tests/"]), polled
@@ -2497,6 +2504,7 @@ class TestExecutionDurationMsConversion:
             "mcp_client_tools._resolve_project",
             lambda _: Path("/project"),
         )
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         monkeypatch.setattr(
             "mcp_client_tools._validate_targets",
             lambda proj, targets: targets,
@@ -2524,6 +2532,7 @@ class TestExecutionDurationMsConversion:
             "mcp_client_tools._resolve_project",
             lambda _: Path("/project"),
         )
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         monkeypatch.setattr(
             "mcp_client_tools._validate_targets",
             lambda proj, targets: targets,
@@ -2731,6 +2740,156 @@ class TestAsyncRunTestsReadonlyFallback:
         ((_cmd, kw),) = captured_kwargs.items()
         assert kw.get("redact_path_prefix") == str(project_dir)
         assert kw.get("timeout_s") == CapturingClient.async_job_timeout
+
+
+class TestSyncRunPytestReadonlyFallback:
+    """No-lock sync pytest must choose the read-only fallback before submitting
+    the primary frozen script, while locked projects keep the primary path."""
+
+    @staticmethod
+    def _project_without_lock(tmp_path):
+        project_dir = tmp_path / "legacy-project"
+        project_dir.mkdir()
+        (project_dir / "requirements.txt").write_text("pytest>=8\n", encoding="utf-8")
+        (project_dir / "requirements-test.txt").write_text("pytest>=8\n", encoding="utf-8")
+        return project_dir
+
+    def test_missing_uv_lock_takes_fallback_before_primary_submission(
+        self, monkeypatch, tmp_path
+    ):
+        from mcp_client_tools import _run_uv_tool
+
+        project_dir = self._project_without_lock(tmp_path)
+        assert not (project_dir / "pyproject.toml").exists()
+        assert not (project_dir / "uv.lock").exists()
+        captured: dict[str, str] = {}
+        calls: list[tuple[str, str]] = []
+
+        class CapturingClient:
+            async_job_timeout = 3600
+
+            def execute_raw(self, cmd, **kw):
+                calls.append(("execute_raw", cmd))
+                if cmd == "command -v uv":
+                    return {"job_id": "j-check"}
+                return {"job_id": "j-primary"}
+
+            def wait_job(self, job_id, **kw):
+                if job_id == "j-check":
+                    return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+                return {
+                    "exit_code": 2,
+                    "stdout": "error: Failed to spawn: `pytest`\n",
+                    "stderr": "VERIFIER_CHECK_PHASE: sync\n",
+                    "job_id": "j-primary",
+                }
+
+            def execute_project_script(self, project, script, **kw):
+                calls.append(("execute_project_script", project))
+                captured["script"] = script
+                return {
+                    "exit_code": 0,
+                    "stdout": "1 passed\n",
+                    "stderr": "",
+                    "job_id": "j-fallback",
+                }
+
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project_dir)
+        result = _run_uv_tool(
+            CapturingClient(), "proj", "pytest", "run_pytest", target=["."],
+        )
+
+        assert result["ok"] is True
+        assert result["result"]["job_id"] == "j-fallback"
+        assert [call for call in calls if call[0] == "execute_raw"] == [
+            ("execute_raw", "command -v uv"),
+        ]
+        assert ("execute_project_script", "proj") in calls
+        assert '--project "$SYNC_PROJECT" --no-sync' in captured["script"]
+        assert "VERIFIER_CHECK_PHASE: sync" in captured["script"]
+
+    def test_missing_uv_lock_fallback_selects_root_requirements_test(
+        self, monkeypatch, tmp_path
+    ):
+        from mcp_client_tools import _run_uv_tool
+
+        project_dir = self._project_without_lock(tmp_path)
+        captured: dict[str, str] = {}
+
+        class CapturingClient:
+            async_job_timeout = 3600
+
+            def execute_raw(self, cmd, **kw):
+                return {"job_id": "j-check"}
+
+            def wait_job(self, job_id, **kw):
+                return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+
+            def execute_project_script(self, project, script, **kw):
+                captured["script"] = script
+                return {
+                    "exit_code": 0,
+                    "stdout": "1 passed\n",
+                    "stderr": "",
+                    "job_id": "j-fallback",
+                }
+
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project_dir)
+        result = _run_uv_tool(
+            CapturingClient(), "proj", "pytest", "run_pytest", target=["."],
+        )
+
+        assert result["ok"] is True
+        script = captured["script"]
+        assert "requirements-test.txt" in script
+        assert "for req in requirements.txt requirements-dev.txt requirements-test.txt; do" in script
+        assert 'req_src="$PROJECT_DIR/$req"' in script
+        assert 'verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" 2>&1' in script
+
+    def test_locked_project_keeps_primary_sync_path(self, monkeypatch, tmp_path):
+        from mcp_client_tools import _run_uv_tool
+
+        project_dir = tmp_path / "locked-project"
+        project_dir.mkdir()
+        (project_dir / "pyproject.toml").write_text(
+            '[project]\nname = "locked"\nversion = "0.0.0"\n',
+            encoding="utf-8",
+        )
+        (project_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        captured: dict[str, str] = {}
+
+        class CapturingClient:
+            async_job_timeout = 3600
+
+            def execute_raw(self, cmd, **kw):
+                if cmd == "command -v uv":
+                    return {"job_id": "j-check"}
+                captured["stdin"] = kw["stdin"]
+                return {"job_id": "j-primary"}
+
+            def wait_job(self, job_id, **kw):
+                if job_id == "j-check":
+                    return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+                return {
+                    "exit_code": 0,
+                    "stdout": "1 passed\n",
+                    "stderr": "",
+                    "job_id": "j-primary",
+                }
+
+            def execute_project_script(self, *args, **kwargs):
+                raise AssertionError("locked project must not use the no-lock fallback")
+
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project_dir)
+        result = _run_uv_tool(
+            CapturingClient(), "proj", "pytest", "run_pytest", target=["."],
+        )
+
+        assert result["ok"] is True
+        assert result["result"]["job_id"] == "j-primary"
+        assert "VERIFIER_CHECK_PHASE: sync" in captured["stdin"]
+        assert "uv sync --frozen" in captured["stdin"]
+        assert "fallback-u" not in captured["stdin"]
 
 
 def test_redact_project_root_replaces_abs_paths():
