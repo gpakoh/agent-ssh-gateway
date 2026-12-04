@@ -476,6 +476,63 @@ def _uv_readonly_editable_build_failed(raw: dict[str, Any]) -> bool:
     )
 
 
+def _uv_selected_executable_missing(tool: str, raw: dict[str, Any]) -> bool:
+    """Recognize uv's exact launcher diagnostic, not an ordinary check failure.
+
+    The output is untrusted evidence: this only refines the non-success
+    diagnostic, never authorizes another execution or changes a passing check.
+    """
+    if tool not in _UV_TOOL_MAP or raw.get("exit_code") != 2:
+        return False
+    phases = [
+        line
+        for line in str(raw.get("stderr") or "").splitlines()
+        if line.startswith("VERIFIER_CHECK_PHASE:")
+    ]
+    if phases not in (
+        ["VERIFIER_CHECK_PHASE: execute"],
+        ["VERIFIER_CHECK_PHASE: sync", "VERIFIER_CHECK_PHASE: execute"],
+    ):
+        return False
+    stdout = str(raw.get("stdout") or raw.get("output") or "")
+    if "test session starts" in stdout.lower() or "collected " in stdout.lower():
+        return False
+    return stdout.rstrip().splitlines()[-2:] == [
+        f"error: Failed to spawn: `{tool}`",
+        "  Caused by: No such file or directory (os error 2)",
+    ]
+
+
+def _verifier_environment_failure(tool: str, raw: dict[str, Any]) -> str | None:
+    """Share environment diagnostics across primary and fallback runners."""
+    env_failure = _classify_env_failure(
+        (raw.get("stderr") or "") + "\n" + (
+            (raw.get("stdout") or raw.get("output") or "")
+            if raw.get("exit_code") == 124 else ""
+        ),
+        raw.get("exit_code"),
+    )
+    if _uv_readonly_editable_build_failed(raw):
+        return "VERIFIER_ENV_UNAVAILABLE"
+    if _uv_selected_executable_missing(tool, raw):
+        return "VERIFIER_BOOTSTRAP_FAILED"
+    return env_failure
+
+
+def _verifier_environment_hint(code: str) -> str | None:
+    if code == "VERIFIER_LOCK_BUSY":
+        return (
+            "A verifier may still own the isolated environment. Check the prior job's "
+            "terminal state before retrying; do not remove lock files or kill unknown processes."
+        )
+    if code == "VERIFIER_BOOTSTRAP_FAILED":
+        return (
+            "Inspect the selected verifier environment and the project's declared CI dependency setup; "
+            "do not retry unchanged or install arbitrary requirements."
+        )
+    return None
+
+
 def _uv_run_args(tool: str, project_dir: str, targets: list[str]) -> list[str]:
     """Build the uv command arguments for a verifier run."""
     if tool not in _UV_TOOL_MAP and tool != "compileall":
@@ -1333,25 +1390,13 @@ def _fallback_result(
     tool_key: str, tool_name: str, r2: dict[str, Any], project_dir: str = ""
 ) -> dict[str, Any]:
     """Build the tool_error/tool_success envelope for a fallback command's raw job result."""
-    env_failure = _classify_env_failure(
-        (r2.get("stderr") or "") + "\n" + (
-            (r2.get("stdout") or r2.get("output") or "")
-            if r2.get("exit_code") == 124 else ""
-        ),
-        r2.get("exit_code"),
-    )
-    if _uv_readonly_editable_build_failed(r2):
-        env_failure = "VERIFIER_ENV_UNAVAILABLE"
+    env_failure = _verifier_environment_failure(tool_key, r2)
     if env_failure:
         return tool_error(
             code=env_failure,
             message=f"{tool_key} could not run in an isolated environment (exit code {r2.get('exit_code', -1)})",
             retryable=env_failure == "VERIFIER_LOCK_BUSY",
-            hint=(
-                "A verifier may still own the isolated environment. Check the prior job's "
-                "terminal state before retrying; do not remove lock files or kill unknown processes."
-                if env_failure == "VERIFIER_LOCK_BUSY" else None
-            ),
+            hint=_verifier_environment_hint(env_failure),
             result=build_command_result(
                 outcome="error",
                 exit_code=r2.get("exit_code", -1),
@@ -1624,25 +1669,13 @@ def _run_uv_tool(
             tool_name=tool_name,
         )
 
-    env_failure = _classify_env_failure(
-        (raw.get("stderr") or "") + "\n" + (
-            (raw.get("stdout") or raw.get("output") or "")
-            if raw.get("exit_code") == 124 else ""
-        ),
-        raw.get("exit_code"),
-    )
-    if _uv_readonly_editable_build_failed(raw):
-        env_failure = "VERIFIER_ENV_UNAVAILABLE"
+    env_failure = _verifier_environment_failure(tool_key, raw)
     if env_failure:
         return tool_error(
             code=env_failure,
             message=f"{tool_key} could not run in an isolated environment (exit code {raw.get('exit_code', -1)})",
             retryable=env_failure == "VERIFIER_LOCK_BUSY",
-            hint=(
-                "A verifier may still own the isolated environment. Check the prior job's "
-                "terminal state before retrying; do not remove lock files or kill unknown processes."
-                if env_failure == "VERIFIER_LOCK_BUSY" else None
-            ),
+            hint=_verifier_environment_hint(env_failure),
             result=build_command_result(
                 outcome="error",
                 exit_code=raw.get("exit_code", -1),
@@ -2307,6 +2340,28 @@ def _project_verification_hints(resolved: Path) -> dict[str, Any]:
         has_dev_extra = isinstance(optional, dict) and "dev" in optional
     except tomllib.TOMLDecodeError:
         has_dev_extra = False
+
+    tool_config = parsed.get("tool")
+    uv_config = tool_config.get("uv") if isinstance(tool_config, dict) else None
+    declares_uv_workspace = isinstance(uv_config, dict) and any(
+        key in uv_config for key in ("workspace", "dev-dependencies")
+    )
+    if set(parsed) == {"tool"} and not declares_uv_workspace and not (resolved / "uv.lock").is_file():
+        # Tool configuration is not an environment manifest. In particular,
+        # do not guess which nested requirements or CI-specific wheel index
+        # should be used to populate an otherwise empty uv environment.
+        hints["omitted_commands"] = [
+            {
+                "name": name,
+                "reason": (
+                    "Configuration-only pyproject.toml has no declared uv dependency environment; "
+                    "use the project's reviewed CI dependency setup."
+                ),
+            }
+            for name in ("pytest", "ruff", "mypy")
+            if name in content
+        ]
+        return hints
 
     commands: list[dict[str, Any]] = []
     base = ["uv", "run"]

@@ -1143,6 +1143,42 @@ def _advertised_verification_round_trip(
 
 
 class TestProjectInfoVerificationHints:
+    def test_config_only_pyproject_does_not_advertise_unbound_uv_tools(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        mod = import_example_module(monkeypatch, "mcp_client_tools")
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+            '[tool.ruff]\nline-length = 88\n',
+            encoding="utf-8",
+        )
+        docker = tmp_path / "docker"
+        docker.mkdir()
+        (docker / "requirements.txt").write_text("pytest==8.3.3\n", encoding="utf-8")
+        monkeypatch.setattr(mod, "_resolve_project", lambda project: tmp_path)
+
+        verification = mod.info(None, "demo")["verification"]
+
+        assert verification["commands"] == []
+        assert {entry["name"] for entry in verification["omitted_commands"]} == {
+            "pytest", "ruff",
+        }
+        assert all("CI" in entry["reason"] for entry in verification["omitted_commands"])
+
+    def test_dependency_groups_keep_uv_verification_hints(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        mod = import_example_module(monkeypatch, "mcp_client_tools")
+        (tmp_path / "pyproject.toml").write_text(
+            '[dependency-groups]\ndev = ["pytest", "ruff"]\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mod, "_resolve_project", lambda project: tmp_path)
+
+        verification = mod.info(None, "demo")["verification"]
+
+        assert {entry["name"] for entry in verification["commands"]} == {"pytest", "ruff"}
+
     def test_info_exposes_cwd_bound_uv_verification_hints(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

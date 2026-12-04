@@ -86,6 +86,77 @@ def test_build_compileall_argv():
     assert argv[-2:] == ["--", "src/"]
 
 
+@pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy"])
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("missing", "VERIFIER_BOOTSTRAP_FAILED"),
+        ("wrong_tool", "TOOL_EXECUTION_FAILED"),
+        ("wrong_errno", "TOOL_EXECUTION_FAILED"),
+        ("no_phase", "TOOL_EXECUTION_FAILED"),
+        ("after_collection", "TOOL_EXECUTION_FAILED"),
+        ("check_failed", "CHECK_FAILED"),
+    ],
+)
+def test_missing_verifier_executable_is_typed_without_replaying_check(
+    monkeypatch, tool, case, expected_code
+):
+    """Distinguish uv launcher failure from a completed check."""
+    from mcp_client_tools import _fallback_result, _run_uv_tool
+
+    monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+    executable = "another-tool" if case == "wrong_tool" else tool
+    cause = (
+        "Permission denied (os error 13)"
+        if case == "wrong_errno"
+        else "No such file or directory (os error 2)"
+    )
+    prefix = "Using CPython 3.12.16 interpreter\nResolved in 6ms\nChecked in 0.00ms\n"
+    if case == "after_collection":
+        prefix += "============================= test session starts ==============================\ncollected 1 item\n"
+    raw = {
+        "exit_code": 1 if case == "check_failed" else 2,
+        "stdout": prefix + f"error: Failed to spawn: `{executable}`\n  Caused by: {cause}\n",
+        "stderr": (
+            "VERIFIER_CHECK_PHASE: sync\n"
+            if case == "no_phase"
+            else "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n"
+        ),
+        "job_id": "check",
+    }
+
+    class Client:
+        def __init__(self):
+            self.commands = []
+
+        def execute_raw(self, command, **kwargs):
+            self.commands.append(command)
+            return {"job_id": "uv" if len(self.commands) == 1 else "check"}
+
+        def wait_job(self, job_id, **kwargs):
+            if job_id == "uv":
+                return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+            return raw
+
+        def execute_project_script(self, *args, **kwargs):
+            raise AssertionError("A launched verifier check must not be replayed")
+
+    client = Client()
+    primary = _run_uv_tool(client, "proj", tool, f"run_{tool}", target=["."])
+    fallback = _fallback_result(tool, f"run_{tool}", raw, "/project")
+    assert len(client.commands) == 2
+    for response in (primary, fallback):
+        assert response["ok"] is False
+        assert response["error"]["code"] == expected_code
+        assert response["result"]["exit_code"] == raw["exit_code"]
+        assert response["result"]["stdout"] == raw["stdout"]
+        assert response["result"]["job_id"] == "check"
+        if case == "missing":
+            assert response["error"]["retryable"] is False
+            assert response["result"]["outcome"] == "error"
+            assert "CI" in response["error"]["hint"]
+
+
 def test_compileall_uses_stdlib_without_source_dependency_bootstrap(tmp_path):
     """No pyproject.toml or uv.lock is needed for syntax-only verification."""
     from mcp_client_tools import _build_primary_script, _build_uv_argv
