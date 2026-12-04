@@ -1063,6 +1063,73 @@ def test_missing_primary_executable_has_typed_verifier_diagnostic(
     }
 
 
+@pytest.mark.parametrize("module", ["pytest", "ruff", "mypy"])
+def test_real_verifier_python_module_missing_is_environment_failure(
+    tmp_path: Path, module: str,
+) -> None:
+    """An existing interpreter without its check module is not a code failure."""
+    import venv
+
+    empty_env = tmp_path / "empty-env"
+    venv.EnvBuilder(with_pip=False).create(empty_env)
+    python = empty_env / "bin" / "python"
+    command = f"{python} -m {module} --version"
+    run_id = "8824" * 8
+    image = "registry.invalid/ssh-gateway-sshd:deadbeef"
+    rc, stdout, _ = _run_verifier_script_locally(
+        tmp_path, [command], run_id=run_id, verifier_image=image,
+    )
+    assert rc == 83
+    err = candidate_verifier_module._structured_verifier_failure(
+        rc, [command], stdout, "", run_id=run_id, verifier_image=image,
+    )
+    assert err.details["check_exit_code"] == 1
+    assert err.details["failed_receipt"]["primary_tool"]["kind"] == "external"
+    assert err.code == "VERIFIER_TOOL_UNAVAILABLE"
+    assert err.phase == "verifier_env"
+    assert err.retryable is False
+    assert err.details["mutation_occurred"] is False
+    assert err.details["execution_plane"] == "isolated_candidate_verifier"
+    assert err.details["provenance_reason"] == "python_module_missing"
+    assert err.details["missing_module"] == module
+
+
+@pytest.mark.parametrize(
+    ("command", "stderr", "stdout", "exit_code", "primary_name", "bound"),
+    [
+        ("python -m pytest -q", "/usr/bin/python: No module named other", "", 1, "python", True),
+        ("python -m pytest -q", "/opt/other/python: No module named pytest", "", 1, "python", True),
+        ("python -m pytest -q", "Traceback:\nModuleNotFoundError: No module named pytest", "", 1, "python", True),
+        ("python -m pytest -q", "/usr/bin/python: No module named pytest", "collected 1 item", 1, "python", True),
+        ("python -m pytest -q", "/usr/bin/python: No module named pytest", "", 2, "python", True),
+        ("python -m pytest -q && true", "/usr/bin/python: No module named pytest", "", 1, "python", True),
+        ("python -m pytest -q", "/usr/bin/python: No module named pytest", "", 1, "other", True),
+        ("python -m pytest -q", "/usr/bin/python: No module named pytest", "", 1, "python", False),
+    ],
+)
+def test_missing_python_module_diagnostic_requires_bound_direct_invocation(
+    command: str, stderr: str, stdout: str, exit_code: int, primary_name: str, bound: bool,
+) -> None:
+    run_id = "8825" * 8
+    image = "registry.invalid/ssh-gateway-sshd:deadbeef"
+    frame = _receipt_line(
+        run_id if bound else "0" * 32, image, 0, command,
+        exit_code=exit_code,
+        stdout_tail=stdout,
+        stderr_tail=stderr,
+        primary_tool=_primary_tool_for(primary_name),
+        extra={"missing_python_check_module": "pytest"},
+    )
+    err = candidate_verifier_module._structured_verifier_failure(
+        83, [command],
+        frame + f"\nMCP_VERIFY_EXIT={exit_code}\nMCP_VERIFY_CHECK=0\n",
+        "", run_id=run_id, verifier_image=image,
+    )
+    assert err.code == "CANDIDATE_CHECK_FAILED"
+    assert err.details["mutation_occurred"] is False
+    assert "missing_module" not in err.details
+
+
 def test_real_verifier_script_missing_executable_reports_environment_plane(tmp_path: Path) -> None:
     """Exercise actual POSIX shell and verifier-owned frame, not a mocked receipt."""
     command = "mcp-verifier-nonexistent-executable-882 --version"

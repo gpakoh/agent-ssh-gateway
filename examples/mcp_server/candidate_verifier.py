@@ -584,7 +584,7 @@ def _validated_receipt_check(
     _validated_provenance(
         payload.get("primary_tool"), check_index=check_index, exit_code=exit_code
     )
-    return {
+    receipt = {
         "check_index": check_index,
         "command": payload["command"],
         "command_sha256": command_sha,
@@ -603,6 +603,12 @@ def _validated_receipt_check(
         "after_status_entries": payload["after_status_entries"],
         "mutation_changed": mutation_changed,
     }
+    # Derive only a fixed module name from the validated frame BEFORE path
+    # redaction loses interpreter identity. Never accept a supplied marker.
+    missing_module = _missing_python_check_module(payload)
+    if missing_module is not None:
+        receipt["missing_python_check_module"] = missing_module
+    return receipt
 
 
 def _parse_check_receipts(
@@ -679,6 +685,49 @@ def _try_validated_evidence(
         )
     except CandidateVerificationError:
         return None
+
+
+def _missing_python_check_module(receipt: dict[str, Any]) -> str | None:
+    """Refine a failed check's diagnostic, never authorize delivery.
+
+    Only direct, simple Python module invocations with matching interpreter
+    provenance and the exact launcher diagnostic qualify. Receipt output is
+    still candidate-controlled; this is not a trusted capability probe.
+    """
+    if receipt.get("exit_code") != 1 or receipt.get("stdout_tail"):
+        return None
+    command = receipt.get("command")
+    primary = receipt.get("primary_tool")
+    if not isinstance(command, str) or not isinstance(primary, dict):
+        return None
+    # Do not interpret shell constructs, environment assignments, wrappers,
+    # substitutions, or compound commands as direct Python execution.
+    match = re.fullmatch(
+        r"([A-Za-z0-9_./-]+) -m (pytest|ruff|mypy)(?: [A-Za-z0-9_./:=,+-]+)*",
+        command,
+    )
+    if match is None:
+        return None
+    interpreter, module = match.groups()
+    basename = Path(interpreter).name
+    path = primary.get("path")
+    if (
+        not re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", basename)
+        or primary.get("kind") != "external"
+        or primary.get("name") != interpreter
+        or primary.get("basename") != basename
+        or not isinstance(path, str)
+        or not Path(path).is_absolute()
+        or Path(path).name != basename
+        or ("/" in interpreter and path != interpreter)
+    ):
+        return None
+    # Match before redaction, which could collapse distinct paths into
+    # the same placeholder. No raw path or diagnostic is exported here.
+    stderr = receipt.get("stderr_tail")
+    if not isinstance(stderr, str) or stderr.rstrip("\r\n") != f"{path}: No module named {module}":
+        return None
+    return module
 
 
 def _structured_verifier_failure(
@@ -801,6 +850,22 @@ def _structured_verifier_failure(
 
     if exit_code == 83:
         failed_receipt = details.get("failed_receipt")
+        missing_module = (
+            failed_receipt.get("missing_python_check_module")
+            if isinstance(failed_receipt, dict) else None
+        )
+        if missing_module is not None:
+            details["phase"] = "verifier_env"
+            details["execution_plane"] = "isolated_candidate_verifier"
+            details["provenance_reason"] = "python_module_missing"
+            details["missing_module"] = missing_module
+            return CandidateVerificationError(
+                "required Python check module is missing from selected verifier interpreter",
+                code="VERIFIER_TOOL_UNAVAILABLE",
+                phase="verifier_env",
+                retryable=False,
+                details=details,
+            )
         if (
             isinstance(failed_receipt, dict)
             and failed_receipt.get("exit_code") == 127
