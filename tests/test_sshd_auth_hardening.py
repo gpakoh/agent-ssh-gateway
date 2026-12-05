@@ -26,6 +26,39 @@ def test_executor_image_has_pinned_openjdk17_for_android_gradle_checks() -> None
     assert "SetEnv JAVA_HOME=" in dockerfile
 
 
+def test_standalone_verifier_ruff_matches_gateway_lock_and_wheel_hashes() -> None:
+    import re
+    import tomllib
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    package = next(item for item in lock["package"] if item["name"] == "ruff")
+    requirements = (ROOT / "docker/sshd/verifier-requirements.txt").read_text(
+        encoding="utf-8",
+    )
+    assert f'ruff=={package["version"]} ' in requirements
+    expected = {
+        wheel["hash"]
+        for wheel in package["wheels"]
+        if wheel["url"].endswith((
+            "-musllinux_1_2_x86_64.whl",
+            "-musllinux_1_2_aarch64.whl",
+        ))
+    }
+    assert len(expected) == 2
+    assert set(re.findall(r"--hash=(sha256:[0-9a-f]{64})", requirements)) == expected
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    assert "COPY verifier-requirements.txt /tmp/verifier-requirements.txt" in dockerfile
+    assert "--require-hashes --no-deps --only-binary=:all:" in dockerfile
+    assert "-r /tmp/verifier-requirements.txt" in dockerfile
+    assert "ruff --version" in dockerfile
+    script = SMOKE.read_text(encoding="utf-8")
+    assert "ssh_executor ruff --version" in script
+    assert "ssh_executor ruff check --isolated --no-cache" in script
+    assert "--user mcpuser --read-only --cap-drop ALL" in script
+    assert "--security-opt no-new-privileges:true" in script
+    assert "ruff check --isolated --no-cache --stdin-filename smoke.py -" in script
+
+
 def test_executor_image_has_no_password_auth_or_fixed_password() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
     assert 'echo "PasswordAuthentication no"' in dockerfile
@@ -69,9 +102,12 @@ def test_isolated_smoke_checks_effective_config_and_real_authentication() -> Non
     assert "--publish" not in script and " -p 127.0.0.1:" not in script
 
 
-@pytest.mark.parametrize(("daemon_exit", "expected_exit"), [(0, 0), (17, 17)])
+@pytest.mark.parametrize(
+    ("daemon_exit", "verifier_exit", "expected_exit"),
+    [(0, 0, 0), (17, 0, 17), (0, 19, 19)],
+)
 def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
-    tmp_path: Path, daemon_exit: int, expected_exit: int,
+    tmp_path: Path, daemon_exit: int, verifier_exit: int, expected_exit: int,
 ) -> None:
     """A sibling CI runner cannot stat the Docker daemon's SDK source."""
     sdk_path = tmp_path / "daemon-only-sdk"
@@ -79,7 +115,10 @@ def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(
         '#!/bin/sh\n'
-        'printf "%s\\n" "$@" > "$DOCKER_ARGS"\n'
+        'printf "%s\\n" CALL "$@" >> "$DOCKER_ARGS"\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = --user ]; then exit "$VERIFIER_EXIT"; fi\n'
+        'done\n'
         'exit "$DOCKER_EXIT"\n',
         encoding="utf-8",
     )
@@ -88,20 +127,35 @@ def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
     env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
     env["DOCKER_ARGS"] = str(tmp_path / "docker.args")
     env["DOCKER_EXIT"] = str(daemon_exit)
+    env["VERIFIER_EXIT"] = str(verifier_exit)
     image = "sha256:" + "a" * 64
     result = subprocess.run(
         ["bash", str(SMOKE), image, str(sdk_path)],
         env=env, capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == expected_exit, result.stdout + result.stderr
-    args = (tmp_path / "docker.args").read_text(encoding="utf-8").splitlines()
+    script = (tmp_path / "docker.args").read_text(encoding="utf-8")
+    calls = script.split("CALL\n")[1:]
+    assert len(calls) == (1 if daemon_exit else 2)
+    args = calls[0].splitlines()
     assert args[:4] == ["run", "--rm", "--network", "none"]
     assert args[args.index("--mount") + 1] == f"type=bind,src={sdk_path},dst=/opt/android-sdk,readonly"
     assert args[args.index("--memory") + 1] == "1g"
     assert image in args
-    script = (tmp_path / "docker.args").read_text(encoding="utf-8")
-    assert "/proc/mounts" in script
-    assert "ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar" in script
+    assert "/proc/mounts" in calls[0]
+    assert "ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar" in calls[0]
+    if not daemon_exit:
+        verifier = calls[1].splitlines()
+        assert verifier[:4] == ["run", "--rm", "--network", "none"]
+        assert verifier[verifier.index("--user") + 1] == "mcpuser"
+        assert "--read-only" in verifier
+        assert verifier[verifier.index("--cap-drop") + 1] == "ALL"
+        assert verifier[verifier.index("--security-opt") + 1] == "no-new-privileges:true"
+        assert "--mount" not in verifier
+        assert image in verifier
+        assert "ruff --version" in calls[1]
+        assert "test \"$rc\" = 1" in calls[1]
+        assert "grep -q F821" in calls[1]
 
 
 @pytest.mark.parametrize("sdk_path", ["relative", "/opt/sdk,readonly=false", "/opt/sdk/../other", "/"])

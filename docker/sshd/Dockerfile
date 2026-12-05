@@ -63,6 +63,15 @@ RUN apk add --no-cache openssh-server openssh-client-default git curl bash pytho
     mkdir -p /var/lib/mcp-agent/state /var/lib/mcp-agent/workspaces /var/lib/mcp-agent/sources && \
     chown -R mcpuser:mcpuser /var/lib/mcp-agent
 
+# Standalone CI-style Ruff checks must also run in the exact trusted
+# verifier image, without resolving/downloading a tool at check time.
+COPY verifier-requirements.txt /tmp/verifier-requirements.txt
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+        --require-hashes --no-deps --only-binary=:all: \
+        -r /tmp/verifier-requirements.txt && \
+    rm /tmp/verifier-requirements.txt && \
+    ruff --version
+
 COPY authorized_keys /home/mcpuser/.ssh/authorized_keys
 
 COPY entrypoint.sh /usr/local/bin/sshd-entrypoint
