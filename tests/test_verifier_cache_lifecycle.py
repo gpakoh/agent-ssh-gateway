@@ -34,7 +34,10 @@ def test_standalone_fallback_keeps_shared_lock(tool):
     assert 'LOCK="$PPROJ/.sync.lock"' in script
     assert "flock -u 9" not in script
     assert script.index("VERIFIER_LOCK_ACQUIRED") < script.index("VERIFIER_CHECK_PHASE: execute")
-    assert "verifier_uv uv" in script
+    if tool == "ruff":
+        assert 'verifier_uv "$RUFF_BIN" check' in script
+    else:
+        assert "verifier_uv uv" in script
 
 
 @pytest.fixture

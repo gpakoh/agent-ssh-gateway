@@ -1651,6 +1651,61 @@ def test_verifier_script_emits_real_builtin_provenance(tmp_path: Path) -> None:
     assert primary["shell_identity"] == "verifier-sh"
 
 
+def test_verifier_receipt_records_versioned_python_interpreter(tmp_path: Path) -> None:
+    """A real versioned interpreter must have the same provenance as python3."""
+    import sys
+    import venv
+
+    env = tmp_path / "versioned-env"
+    venv.EnvBuilder(with_pip=False).create(env)
+    interpreter = env / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    assert interpreter.is_file()
+    expected_version = subprocess.run(
+        [str(interpreter), "--version"], check=True, text=True, capture_output=True,
+    ).stdout.strip()
+    command = f"{shlex.quote(str(interpreter))} --version"
+    run_id = "8826" * 8
+    image = "registry.invalid/verifier:test"
+    rc, stdout, _ = _run_verifier_script_locally(
+        tmp_path, [command], run_id=run_id, verifier_image=image,
+    )
+    assert rc == 0
+    check = candidate_verifier_module._parse_check_receipts(
+        stdout, run_id=run_id, verifier_image=image, required_checks=[command],
+    )[0]
+    primary = check["primary_tool"]
+    assert primary["kind"] == "external"
+    assert primary["basename"] == interpreter.name
+    assert primary["sha256"] == hashlib.sha256(interpreter.read_bytes()).hexdigest()
+    assert primary["version"] == expected_version
+    assert check["stdout_tail"].strip() == expected_version
+
+
+def test_verifier_receipt_does_not_report_failed_version_probe_as_version(
+    tmp_path: Path,
+) -> None:
+    """Probe failure is not tool version evidence even when the check passes."""
+    tool = tmp_path / "ruff"
+    tool.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "probe failed" >&2; exit 1; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    tool.chmod(0o755)
+    command = f"{shlex.quote(str(tool))} check ."
+    run_id = "8827" * 8
+    image = "registry.invalid/verifier:test"
+    rc, stdout, _ = _run_verifier_script_locally(
+        tmp_path, [command], run_id=run_id, verifier_image=image,
+    )
+    assert rc == 0
+    primary = candidate_verifier_module._parse_check_receipts(
+        stdout, run_id=run_id, verifier_image=image, required_checks=[command],
+    )[0]["primary_tool"]
+    assert primary["kind"] == "external"
+    assert primary["basename"] == "ruff"
+    assert "version" not in primary
+
+
 def test_total_evidence_is_bounded(tmp_path: Path) -> None:
     run_id = "dead" * 8
     image = "registry.invalid/verifier:test"

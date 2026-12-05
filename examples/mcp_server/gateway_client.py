@@ -1326,7 +1326,10 @@ class GatewayClient:
         deadline = time.time() + effective_timeout
         while time.time() < deadline:
             status = self.job_status(job_id)
-            if status.get("status") in {"completed", "failed", "cancelled"}:
+            # Match the server's terminal set, including locally interrupted
+            # jobs whose remote termination is unproven. Preserve ambiguity
+            # rather than converting it into a misleading wait timeout.
+            if status.get("status") in {"completed", "failed", "cancelled", "ambiguous"}:
                 result = self.job_result(job_id)
                 if "execution_duration_ms" not in result and result.get("duration") is not None:
                     result["execution_duration_ms"] = int(result["duration"] * 1000)

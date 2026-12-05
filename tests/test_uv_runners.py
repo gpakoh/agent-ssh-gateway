@@ -1313,6 +1313,79 @@ def test_readonly_fallback_without_dependency_manifest_fails_typed(
     assert list(project.iterdir()) == [project / "tests"]
 
 
+@pytest.mark.parametrize(("source", "expected"), [("answer = 42\n", 0), ("print(undefined_name)\n", 1)])
+def test_standalone_ruff_uses_installed_tool_without_uvx(
+    tmp_path, trusted_verifier_root, source, expected
+):
+    """Run the actual fallback shell and installed Ruff, not a mock linter."""
+    import subprocess
+
+    from mcp_client_tools import _build_standalone_fallback_script
+
+    ruff = shutil.which("ruff")
+    assert ruff is not None, "the native dev environment must contain Ruff"
+    project = tmp_path / "source"
+    project.mkdir()
+    target = project / "sample.py"
+    target.write_text(source, encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name in ("uv", "uvx"):
+        trap = fake_bin / name
+        trap.write_text("#!/bin/sh\nexit 77\n", encoding="utf-8")
+        trap.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{Path(ruff).parent}{os.pathsep}{env['PATH']}"
+    result = subprocess.run(
+        ["sh", "-c", _build_standalone_fallback_script("ruff", str(project), ["sample.py"])],
+        env=env, text=True, capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert "ruff " in result.stdout
+    assert "VERIFIER_STANDALONE_TOOL: ruff" in result.stderr
+    assert "project CI equivalence unverified" in result.stderr
+    assert "VERIFIER_CHECK_PHASE: execute" in result.stderr
+    if expected:
+        assert "F821" in result.stdout
+    assert target.read_text(encoding="utf-8") == source
+    assert sorted(p.name for p in project.iterdir()) == ["sample.py"]
+
+
+def test_standalone_ruff_unusable_binary_is_typed_without_check(
+    tmp_path, trusted_verifier_root
+):
+    """An unusable installed tool must not trigger floating uvx resolution."""
+    import subprocess
+
+    from mcp_client_tools import _build_standalone_fallback_script, _fallback_result
+
+    project = tmp_path / "source"
+    project.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    ruff = fake_bin / "ruff"
+    ruff.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+    ruff.chmod(0o755)
+    for name in ("uv", "uvx"):
+        trap = fake_bin / name
+        trap.write_text("#!/bin/sh\nexit 77\n", encoding="utf-8")
+        trap.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    result = subprocess.run(
+        ["sh", "-c", _build_standalone_fallback_script("ruff", str(project), ["."])],
+        env=env, text=True, capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 90, result.stdout + result.stderr
+    assert "VERIFIER_CHECK_PHASE: execute" not in result.stderr
+    response = _fallback_result("ruff", "run_ruff", {
+        "exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
+    })
+    assert response["error"]["code"] == "VERIFIER_BOOTSTRAP_FAILED"
+    assert response["result"]["outcome"] == "error"
+    assert response["error"]["retryable"] is False
+
+
 class _MockJobClient:
     """Mock gateway client that returns canned job responses.
     
@@ -1645,10 +1718,10 @@ class TestRunUvToolContract:
         assert result["result"]["stdout"] == "fallback OK"
 
     @pytest.mark.parametrize("diagnostic_stream", ["stderr", "stdout"])
-    def test_ruff_missing_uv_lock_uses_uvx_fallback(
+    def test_ruff_missing_uv_lock_uses_installed_standalone_fallback(
         self, monkeypatch, diagnostic_stream
     ):
-        """Ruff has no project install requirement; uvx is the external fallback."""
+        """Ruff fallback uses the installed executor tool rather than floating uvx."""
         from mcp_client_tools import _run_uv_tool
 
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
@@ -1680,7 +1753,7 @@ class TestRunUvToolContract:
                     "stdout": "All checks passed!\n",
                     "stderr": "",
                     "execution_duration_ms": 12,
-                    "job_id": "j-uvx",
+                    "job_id": "j-standalone",
                 }
 
         client = MissingLockClient()
@@ -1690,8 +1763,9 @@ class TestRunUvToolContract:
         script = client.script_calls[0]
         assert "export RUFF_CACHE_DIR=/var/lib/mcp-agent/verifier/" in script
         assert "/cache/ruff" in script
-        assert "verifier_uv uvx --from ruff" in script
-        assert script.index("flock -n 9") < script.index("verifier_uv uvx")
+        assert 'verifier_uv "$RUFF_BIN" check -- app' in script
+        assert "verifier_uv uvx" not in script
+        assert script.index("flock -n 9") < script.index('verifier_uv "$RUFF_BIN" --version')
         assert "flock -u 9" not in script
         assert result["ok"] is True
         assert result["result"]["stdout"] == "All checks passed!\n"
@@ -1750,7 +1824,8 @@ class TestRunUvToolContract:
         assert len(scripts) == 1
         assert "flock -n 9" in scripts[0]
         if tool_key == "ruff":
-            assert "verifier_uv uvx --from ruff" in scripts[0]
+            assert 'verifier_uv "$RUFF_BIN" check -- .' in scripts[0]
+            assert "verifier_uv uvx" not in scripts[0]
         else:
             assert "supported requirements file" in scripts[0]
             assert f'--no-sync {tool_key}' in scripts[0]
@@ -2062,6 +2137,36 @@ class TestWaitResultJobIdentityReconciliation:
         assert "job_result" in hint, "hint must point at job_result polling"
         assert "do not submit the command again" in hint, "hint must forbid resubmission"
         assert "retry" not in hint, "hint must not imply retrying is safe"
+
+    @pytest.mark.parametrize("exit_code", [-1, None])
+    def test_ambiguous_wait_keeps_remote_uncertainty(self, monkeypatch, exit_code):
+        from mcp_client_tools import _fallback_result
+
+        raw = {
+            "status": "ambiguous",
+            "exit_code": exit_code,
+            "stdout": "partial output",
+            "stderr": "VERIFIER_CHECK_PHASE: execute\n",
+            "error_message": "Local SSH channel interrupted after cancellation; remote command outcome is unproven",
+        }
+        primary, polled = self._run(monkeypatch, raw)
+        assert polled == ["check1", self.SUBMITTED]
+        fallback = _fallback_result(
+            "pytest", "run_pytest", {**raw, "job_id": self.SUBMITTED}, "/project",
+        )
+        for response in (primary, fallback):
+            assert response["ok"] is False
+            assert response["error"]["code"] == "TOOL_EXECUTION_FAILED"
+            assert response["error"]["retryable"] is False
+            assert response["error"]["details"] == {
+                "job_id": self.SUBMITTED, "status": "ambiguous",
+            }
+            assert "unproven" in response["error"]["message"]
+            self._assert_poll_not_resubmit(response["error"])
+            assert response["result"]["outcome"] == "error"
+            assert response["result"]["exit_code"] == exit_code
+            assert response["result"]["job_id"] == self.SUBMITTED
+            assert response["result"]["stdout"] == "partial output"
 
     def test_running_wait_result_without_job_id_keeps_submitted_identity(self, monkeypatch):
         """RED regression: wait_job omitted job_id -> submitted-j2 must survive

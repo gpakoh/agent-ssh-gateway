@@ -721,6 +721,10 @@ def _build_standalone_fallback_script(
     validated = _validate_targets(project_dir, targets)
     if tool == "compileall":
         argv = ["uv", "run", "--no-project", "python3", "-c", _build_compileall_walk_code(), "--", *validated]
+    elif tool == "ruff":
+        # A standalone fallback is not the project's locked toolchain. Use
+        # the installed executor binary, never a floating uvx package.
+        argv = []
     else:
         argv = _build_uvx_argv(tool, validated)
     lines = ["set -eu", *owned_uv_guard_lines()]
@@ -733,8 +737,22 @@ def _build_standalone_fallback_script(
         f"cd {shlex.quote(project_dir)}",
         f"export PYTHONPYCACHEPREFIX={shlex.quote(cache_root + '/pycache')}",
         f"export RUFF_CACHE_DIR={shlex.quote(cache_root + '/ruff')}",
-        *_verifier_check_execution(tool, shlex.join(argv)),
     ]
+    if tool == "ruff":
+        lines += [
+            'RUFF_BIN="$(command -v ruff || true)"',
+            'case "$RUFF_BIN" in /*) ;; *) echo "VERIFIER_BOOTSTRAP_FAILED: installed standalone Ruff unavailable" >&2; exit 90 ;; esac',
+            'echo "VERIFIER_STANDALONE_TOOL: ruff (executor toolchain; project CI equivalence unverified)" >&2',
+            'if verifier_uv "$RUFF_BIN" --version; then :; else',
+            '  _MCP_RUFF_VERSION_RC=$?',
+            '  if [ "$_MCP_RUFF_VERSION_RC" -eq 124 ] || [ "$_MCP_RUFF_VERSION_RC" -ge 128 ]; then exit "$_MCP_RUFF_VERSION_RC"; fi',
+            '  echo "VERIFIER_BOOTSTRAP_FAILED: installed standalone Ruff version probe failed" >&2',
+            '  exit 90',
+            'fi',
+            *_verifier_check_execution(tool, '"$RUFF_BIN" check -- ' + shlex.join(validated)),
+        ]
+    else:
+        lines.extend(_verifier_check_execution(tool, shlex.join(argv)))
     return "\n".join(lines)
 
 
@@ -1502,10 +1520,44 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
     )
 
 
+def _ambiguous_verifier_result(
+    tool_key: str, tool_name: str, raw: dict[str, Any],
+    project_dir: str, job_id: str | None,
+) -> dict[str, Any] | None:
+    """Preserve server-owned local cancellation ambiguity before exit-code mapping."""
+    if raw.get("status") != "ambiguous":
+        return None
+    return tool_error(
+        code="TOOL_EXECUTION_FAILED",
+        message=f"{tool_key}: remote command outcome is unproven after local interruption",
+        retryable=False,
+        hint=(
+            "Inspect job_status then job_result with error.details.job_id; "
+            "do not submit the command again until remote termination or fencing is proven."
+        ),
+        details={"job_id": job_id, "status": "ambiguous"},
+        result=build_command_result(
+            outcome="error",
+            exit_code=raw.get("exit_code"),
+            stdout=_redact_project_root(raw.get("stdout") or raw.get("output", "") or "", project_dir),
+            stderr=_redact_project_root(raw.get("stderr") or "", project_dir),
+            execution_duration_ms=_execution_duration_ms(raw),
+            job_id=job_id,
+            cwd=".",
+        ),
+        tool_name=tool_name,
+    )
+
+
 def _fallback_result(
     tool_key: str, tool_name: str, r2: dict[str, Any], project_dir: str = ""
 ) -> dict[str, Any]:
     """Build the tool_error/tool_success envelope for a fallback command's raw job result."""
+    ambiguous = _ambiguous_verifier_result(
+        tool_key, tool_name, r2, project_dir, r2.get("job_id"),
+    )
+    if ambiguous is not None:
+        return ambiguous
     env_failure = _verifier_environment_failure(tool_key, r2)
     if env_failure:
         return tool_error(
@@ -1766,8 +1818,14 @@ def _run_uv_tool(
             tool_name=tool_name,
         )
 
+    ambiguous = _ambiguous_verifier_result(
+        tool_key, tool_name, raw, str(project_dir), job_id,
+    )
+    if ambiguous is not None:
+        return ambiguous
+
     # If the gateway/job result has no concrete exit code but indicates a
-    # still-running/ambiguous state or a wait timeout, treat as non-passing
+    # still-running state or a wait timeout, treat as non-passing
     # without inventing semantics; preserve job_id and poll guidance.
     if raw.get("exit_code") is None:
         status = raw.get("status")
