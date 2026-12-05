@@ -138,6 +138,30 @@ class TestGatewayClientWaitJob:
             assert result["status"] == "completed"
             assert call_count >= 2
 
+    def test_polling_fallback_preserves_ambiguous_terminal_job(self):
+        """A locally terminal cancellation is not a running job or proof of remote exit."""
+        client = self._client()
+        terminal = {
+            "job_id": "j1",
+            "status": "ambiguous",
+            "exit_code": -1,
+            "error_message": "locally_interrupted",
+            "stdout": "partial output\n",
+            "duration": 0.125,
+        }
+        with (
+            patch.object(client, "_get", side_effect=GatewayClientError(
+                "NOT_SUPPORTED", status_code=200, body={"error": "NOT_SUPPORTED"},
+            )),
+            patch.object(client, "job_status", return_value={"status": "ambiguous"}) as status,
+            patch.object(client, "job_result", return_value=dict(terminal)) as result,
+            patch("gateway_client.time.sleep", side_effect=AssertionError("terminal job must not be polled again")),
+        ):
+            observed = client.wait_job("j1", timeout_sec=10)
+        status.assert_called_once_with("j1")
+        result.assert_called_once_with("j1")
+        assert observed == {**terminal, "execution_duration_ms": 125}
+
     def test_no_fallback_on_permission_denied(self):
         client = self._client()
 
