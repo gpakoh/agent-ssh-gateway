@@ -135,6 +135,12 @@ docker run --rm --network none \
   ssh_executor /opt/android-sdk/build-tools/36.0.0/aapt2 version >/tmp/ssh-aapt2.log 2>&1 || { cat /tmp/ssh-aapt2.log >&2; exit 1; }
   ssh_executor test -r /opt/android-sdk/platforms/android-36/android.jar
 
+  # The same image is also the standalone verifier toolchain.
+  printf "%s\n" "answer = 42" >/tmp/ruff-smoke.py
+  chmod 644 /tmp/ruff-smoke.py
+  ssh_executor ruff --version
+  ssh_executor ruff check --isolated --no-cache /tmp/ruff-smoke.py
+
   # Negative control: password-only login must never be accepted or offered.
   if ssh -F /dev/null -vv -n \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -155,4 +161,27 @@ docker run --rm --network none \
     exit 1
   fi
   echo "isolated SSHD config + publickey success + password denial + Android SDK SSH environment: PASS"
+'
+
+# Match the candidate verifier's non-root, read-only execution boundary.
+# No source mounts, credentials, network or package installation.
+docker run --rm --network none \
+  --memory 1g --cpus 2.0 --pids-limit 256 \
+  --user mcpuser --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --entrypoint /bin/sh "$image_id" -ec '
+  ruff --version
+  printf "%s\n" "answer = 42" |
+    ruff check --isolated --no-cache --stdin-filename smoke.py -
+  if output="$(printf "%s\n" "print(undefined_name)" |
+    ruff check --isolated --no-cache --stdin-filename smoke.py - 2>&1)"; then
+    echo "standalone verifier Ruff failed to detect undefined name" >&2
+    exit 1
+  else
+    rc=$?
+    printf "%s\n" "$output"
+    test "$rc" = 1
+    printf "%s\n" "$output" | grep -q F821
+  fi
+  echo "standalone verifier Ruff positive + negative controls: PASS"
 '

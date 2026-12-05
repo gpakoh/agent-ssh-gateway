@@ -1,0 +1,2 @@
+# Standalone verifier tool; version and musllinux wheels match the root uv.lock.
+ruff==0.16.1 --hash=sha256:67e1e1e3fa4f0c82f0e36d4cd61e661f6e7a6196cb1aa92fe0828fa7b8f257cd --hash=sha256:4d5f2ed10f8242d83fc08d521301089364e3375375705356f20c0e31606ef3ef
