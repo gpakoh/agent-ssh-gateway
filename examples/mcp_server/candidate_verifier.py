@@ -243,6 +243,8 @@ def probe_version(path, trusted_path):
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+    if proc.returncode != 0:
+        return None
     text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
     if not text:
         return None
@@ -311,7 +313,7 @@ def resolve_primary(command, trusted_path, repo, check_path):
         "path": resolved,
         "sha256": sha256_file(resolved),
     }
-    if basename in VERSION_TOOLS:
+    if basename in VERSION_TOOLS or re.fullmatch(r"python3\.[0-9]+", basename):
         version = probe_version(resolved, check_path)
         if version is not None:
             info["version"] = version
