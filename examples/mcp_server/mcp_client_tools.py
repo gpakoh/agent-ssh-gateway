@@ -721,6 +721,10 @@ def _build_standalone_fallback_script(
     validated = _validate_targets(project_dir, targets)
     if tool == "compileall":
         argv = ["uv", "run", "--no-project", "python3", "-c", _build_compileall_walk_code(), "--", *validated]
+    elif tool == "ruff":
+        # A standalone fallback is not the project's locked toolchain. Use
+        # the installed executor binary, never a floating uvx package.
+        argv = []
     else:
         argv = _build_uvx_argv(tool, validated)
     lines = ["set -eu", *owned_uv_guard_lines()]
@@ -733,8 +737,22 @@ def _build_standalone_fallback_script(
         f"cd {shlex.quote(project_dir)}",
         f"export PYTHONPYCACHEPREFIX={shlex.quote(cache_root + '/pycache')}",
         f"export RUFF_CACHE_DIR={shlex.quote(cache_root + '/ruff')}",
-        *_verifier_check_execution(tool, shlex.join(argv)),
     ]
+    if tool == "ruff":
+        lines += [
+            'RUFF_BIN="$(command -v ruff || true)"',
+            'case "$RUFF_BIN" in /*) ;; *) echo "VERIFIER_BOOTSTRAP_FAILED: installed standalone Ruff unavailable" >&2; exit 90 ;; esac',
+            'echo "VERIFIER_STANDALONE_TOOL: ruff (executor toolchain; project CI equivalence unverified)" >&2',
+            'if verifier_uv "$RUFF_BIN" --version; then :; else',
+            '  _MCP_RUFF_VERSION_RC=$?',
+            '  if [ "$_MCP_RUFF_VERSION_RC" -eq 124 ] || [ "$_MCP_RUFF_VERSION_RC" -ge 128 ]; then exit "$_MCP_RUFF_VERSION_RC"; fi',
+            '  echo "VERIFIER_BOOTSTRAP_FAILED: installed standalone Ruff version probe failed" >&2',
+            '  exit 90',
+            'fi',
+            *_verifier_check_execution(tool, '"$RUFF_BIN" check -- ' + shlex.join(validated)),
+        ]
+    else:
+        lines.extend(_verifier_check_execution(tool, shlex.join(argv)))
     return "\n".join(lines)
 
 
