@@ -947,6 +947,31 @@ def test_readonly_fallback_legacy_requirements_execute_without_source_mutation(
     assert f"cwd={project}|" in run_call
     assert "--no-sync pytest" in run_call
 
+    def check_target(target):
+        result = subprocess.run(
+            ["sh", "-c", _build_readonly_fallback_script("pytest", str(project), [target])],
+            env=env, text=True, capture_output=True, timeout=10, check=False,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        return sum(
+            "args=sync " in line
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        )
+
+    # Different target components with the same actual manifests reuse the
+    # environment. Adding, editing, and removing a scoped manifest must not.
+    app = project / "app"
+    app.mkdir()
+    assert check_target("app") == 1
+    scoped = app / "requirements.txt"
+    scoped.write_bytes((project / "requirements.txt").read_bytes())
+    assert check_target("app") == 2
+    scoped.write_text("pytest>=9\n", encoding="utf-8")
+    assert check_target("app") == 3
+    scoped.unlink()
+    assert check_target("app") == 4
+    assert check_target("tests") == 4
+
     after = {
         path.relative_to(project): path.read_bytes()
         for path in project.rglob("*")
