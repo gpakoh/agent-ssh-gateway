@@ -2138,6 +2138,36 @@ class TestWaitResultJobIdentityReconciliation:
         assert "do not submit the command again" in hint, "hint must forbid resubmission"
         assert "retry" not in hint, "hint must not imply retrying is safe"
 
+    @pytest.mark.parametrize("exit_code", [-1, None])
+    def test_ambiguous_wait_keeps_remote_uncertainty(self, monkeypatch, exit_code):
+        from mcp_client_tools import _fallback_result
+
+        raw = {
+            "status": "ambiguous",
+            "exit_code": exit_code,
+            "stdout": "partial output",
+            "stderr": "VERIFIER_CHECK_PHASE: execute\n",
+            "error_message": "Local SSH channel interrupted after cancellation; remote command outcome is unproven",
+        }
+        primary, polled = self._run(monkeypatch, raw)
+        assert polled == ["check1", self.SUBMITTED]
+        fallback = _fallback_result(
+            "pytest", "run_pytest", {**raw, "job_id": self.SUBMITTED}, "/project",
+        )
+        for response in (primary, fallback):
+            assert response["ok"] is False
+            assert response["error"]["code"] == "TOOL_EXECUTION_FAILED"
+            assert response["error"]["retryable"] is False
+            assert response["error"]["details"] == {
+                "job_id": self.SUBMITTED, "status": "ambiguous",
+            }
+            assert "unproven" in response["error"]["message"]
+            self._assert_poll_not_resubmit(response["error"])
+            assert response["result"]["outcome"] == "error"
+            assert response["result"]["exit_code"] == exit_code
+            assert response["result"]["job_id"] == self.SUBMITTED
+            assert response["result"]["stdout"] == "partial output"
+
     def test_running_wait_result_without_job_id_keeps_submitted_identity(self, monkeypatch):
         """RED regression: wait_job omitted job_id -> submitted-j2 must survive
         in error.details.job_id and result.job_id."""

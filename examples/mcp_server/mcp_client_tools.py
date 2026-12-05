@@ -1520,10 +1520,44 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
     )
 
 
+def _ambiguous_verifier_result(
+    tool_key: str, tool_name: str, raw: dict[str, Any],
+    project_dir: str, job_id: str | None,
+) -> dict[str, Any] | None:
+    """Preserve server-owned local cancellation ambiguity before exit-code mapping."""
+    if raw.get("status") != "ambiguous":
+        return None
+    return tool_error(
+        code="TOOL_EXECUTION_FAILED",
+        message=f"{tool_key}: remote command outcome is unproven after local interruption",
+        retryable=False,
+        hint=(
+            "Inspect job_status then job_result with error.details.job_id; "
+            "do not submit the command again until remote termination or fencing is proven."
+        ),
+        details={"job_id": job_id, "status": "ambiguous"},
+        result=build_command_result(
+            outcome="error",
+            exit_code=raw.get("exit_code"),
+            stdout=_redact_project_root(raw.get("stdout") or raw.get("output", "") or "", project_dir),
+            stderr=_redact_project_root(raw.get("stderr") or "", project_dir),
+            execution_duration_ms=_execution_duration_ms(raw),
+            job_id=job_id,
+            cwd=".",
+        ),
+        tool_name=tool_name,
+    )
+
+
 def _fallback_result(
     tool_key: str, tool_name: str, r2: dict[str, Any], project_dir: str = ""
 ) -> dict[str, Any]:
     """Build the tool_error/tool_success envelope for a fallback command's raw job result."""
+    ambiguous = _ambiguous_verifier_result(
+        tool_key, tool_name, r2, project_dir, r2.get("job_id"),
+    )
+    if ambiguous is not None:
+        return ambiguous
     env_failure = _verifier_environment_failure(tool_key, r2)
     if env_failure:
         return tool_error(
@@ -1784,8 +1818,14 @@ def _run_uv_tool(
             tool_name=tool_name,
         )
 
+    ambiguous = _ambiguous_verifier_result(
+        tool_key, tool_name, raw, str(project_dir), job_id,
+    )
+    if ambiguous is not None:
+        return ambiguous
+
     # If the gateway/job result has no concrete exit code but indicates a
-    # still-running/ambiguous state or a wait timeout, treat as non-passing
+    # still-running state or a wait timeout, treat as non-passing
     # without inventing semantics; preserve job_id and poll guidance.
     if raw.get("exit_code") is None:
         status = raw.get("status")
