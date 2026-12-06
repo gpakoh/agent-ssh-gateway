@@ -21,10 +21,26 @@ files only. Other entries are excluded. Incomplete or unsafe task metadata,
 missing state directories, and scan-budget exhaustion suppress the entire
 review candidate list. No bundle content is read by this stage.
 
-A complete scan means only that the bounded observations completed; it is
-not an atomic snapshot. In particular, a task may be published between
-observations, a candidate may use a bundle as its origin, an archive may
-retain replay evidence, and an external consumer may pin the same bytes.
+## Cooperative source admission
+
+The source project directory inode is the lock object. No persistent lock
+file is created or unlinked. Committed and dirty publishers, the task
+writer from publication through task/delivery metadata persistence, the
+worker's private digest-verified copy, managed candidate cloning and
+materialization, and orphan delivery proof take shared admission. The
+inventory takes exclusive, nonblocking admission and scans the held
+directory descriptor. Legacy unconfigured source storage retains its
+normal no-op admission; it cannot be inventoried for retention. Contention
+is fail-closed. Directory creation by a publisher does not authorize removal
+or replacement of the directory itself.
+
+A complete scan means only that bounded observations completed under this
+cooperative admission; it is not an atomic snapshot of all pin stores.
+Task pin transfers, historical/unupdated workers, external consumers,
+candidate origins and archived replay evidence still require independent
+proof. A managed candidate may keep a bundle as its origin even after the
+initial clone completed. Shared admission also does not serialize different
+publishers; the existing digest validation is not weakened.
 The reported review candidates are **not eligible for deletion**.
 `deletion_authorized` is always false.
 
@@ -35,8 +51,10 @@ Before any destructive retention operation:
 - Prove complete pin coverage across task publication, attempts (including
   unknown), archived replay/delivery evidence, dirty snapshots, candidate
   origin references, rollback and recovery contracts.
-- Coordinate publication, task creation and consumption under a shared
-  lifecycle protocol. Do not rely on age or on a one-off filesystem scan.
+- Verify participation across all deployed mount aliases and processes,
+  including in-flight or old worker scripts, retry/archive pin transfers
+  and readers outside the known shared-admission paths. Do not rely on age
+  or a one-off filesystem scan.
 - Independently prove recoverability from the canonical trusted remote
   without treating Git object reachability as exact bundle digest recovery.
 - Bind any proposed action to exact file identity, digest and evidence;

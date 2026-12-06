@@ -215,3 +215,41 @@ def test_dirty_review_source_requires_managed_workspace(monkeypatch):
     assert result["ok"] is False
     assert "MCP_AGENT_WORKSPACE_ROOT" in result["error"]["message"]
     dirty_publish.assert_not_called()
+
+
+def test_task_publication_admission_covers_digest_binding_and_write(monkeypatch, tmp_path):
+    from examples.mcp_server.agent_source_lifecycle import (
+        SourceLifecycleError,
+        source_directory_admission,
+    )
+    from examples.mcp_server.agent_sources import ManagedSourcePublication
+    from examples.mcp_server.mcp_infra.adapters import agent as adapter
+
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    monkeypatch.setenv("MCP_TASK_CANDIDATE_ROOT", str(tmp_path / "candidates"))
+    events = []
+
+    def assert_admitted(event):
+        with pytest.raises(SourceLifecycleError, match="contended"):
+            with source_directory_admission("nod", exclusive=True):
+                pytest.fail("maintenance overlapped task publication")
+        events.append(event)
+
+    def publish(project, base_ref):
+        assert_admitted("publish")
+        return ManagedSourcePublication(path="unused", sha256="a" * 64)
+
+    def write(run_cmd, **kwargs):
+        assert_admitted("write")
+        return {"exit_code": 0, "stdout": "ok", "stderr": ""}
+
+    monkeypatch.setattr(adapter, "ensure_managed_source_bundle", publish)
+    monkeypatch.setattr(adapter, "_write_agent_task", write)
+    result = adapter.gateway_write_agent_task(
+        project="nod", task_id="source-admission-001", agent="opencode",
+        task="Synthetic source admission fixture", base_ref="b" * 40,
+    )
+    assert result["ok"] is True
+    assert events == ["publish", "write"]
+    with source_directory_admission("nod", exclusive=True):
+        pass

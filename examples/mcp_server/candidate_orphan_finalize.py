@@ -27,7 +27,11 @@ from typing import Any
 import yaml
 
 from app.workspace.registry import WorkspacePolicyError, load_registry_roots
-from examples.mcp_server.agent_sources import ManagedSourceBundleError, ensure_managed_source_bundle
+from examples.mcp_server.agent_sources import (
+    ManagedSourceBundleError,
+    ensure_managed_source_bundle,
+    managed_source_admission,
+)
 from examples.mcp_server.candidate_clone import (
     CandidateCloneError,
     RemoteRefStatus,
@@ -501,46 +505,48 @@ def _prove_delivered_subset(
     if default.status is not RemoteRefStatus.FOUND or default.branch is None or default.sha is None:
         raise _fail("CHECK_FAILED", "trusted remote default state could not be verified", retryable=True)
     _require_delivery_branch_absent(source_root, expected_branch, context="orphan finalization")
-    try:
-        publication = ensure_managed_source_bundle(source_project, default.sha)
-    except (ManagedSourceBundleError, ValueError) as exc:
-        raise _fail("CHECK_FAILED", "trusted remote default source could not be materialized", retryable=True) from exc
-    if publication is None:
-        raise _fail("CHECK_FAILED", "managed source storage is required for orphan finalization", retryable=False)
-    with tempfile.TemporaryDirectory(prefix="candidate-orphan-proof-") as scratch_raw:
-        scratch = Path(scratch_raw)
-        repo = scratch / "source"
+    with contextlib.ExitStack() as source_guard:
         try:
-            result = subprocess.run(
-                ["git", "clone", "--quiet", "--no-hardlinks", publication.path, str(repo)],
-                capture_output=True,
-                check=False,
-                timeout=120,
+            source_guard.enter_context(managed_source_admission(source_project, create=True))
+            publication = ensure_managed_source_bundle(source_project, default.sha)
+        except (ManagedSourceBundleError, ValueError) as exc:
+            raise _fail("CHECK_FAILED", "trusted remote default source could not be materialized", retryable=True) from exc
+        if publication is None:
+            raise _fail("CHECK_FAILED", "managed source storage is required for orphan finalization", retryable=False)
+        with tempfile.TemporaryDirectory(prefix="candidate-orphan-proof-") as scratch_raw:
+            scratch = Path(scratch_raw)
+            repo = scratch / "source"
+            try:
+                result = subprocess.run(
+                    ["git", "clone", "--quiet", "--no-hardlinks", publication.path, str(repo)],
+                    capture_output=True,
+                    check=False,
+                    timeout=120,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True) from exc
+            if result.returncode != 0:
+                raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True)
+            resolved = (
+                _git_bytes(repo, ["rev-parse", f"{default.sha}^{{commit}}"])
+                .decode()
+                .strip()
+                .lower()
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True) from exc
-        if result.returncode != 0:
-            raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True)
-        resolved = (
-            _git_bytes(repo, ["rev-parse", f"{default.sha}^{{commit}}"])
-            .decode()
-            .strip()
-            .lower()
-        )
-        if resolved != default.sha:
-            raise _fail("CHECK_FAILED", "managed source default head did not match trusted remote")
-        if not _git_is_ancestor(repo, base_sha, default.sha):
-            raise _fail(
-                "CHECK_FAILED",
-                "candidate base commit is not contained in the trusted remote default history",
-                retryable=False,
+            if resolved != default.sha:
+                raise _fail("CHECK_FAILED", "managed source default head did not match trusted remote")
+            if not _git_is_ancestor(repo, base_sha, default.sha):
+                raise _fail(
+                    "CHECK_FAILED",
+                    "candidate base commit is not contained in the trusted remote default history",
+                    retryable=False,
+                )
+            entries = _verify_subset(
+                candidate_root,
+                repo,
+                base_sha,
+                allow_empty_site_audit_staging=(source_project == "site-audit-platform"),
             )
-        entries = _verify_subset(
-            candidate_root,
-            repo,
-            base_sha,
-            allow_empty_site_audit_staging=(source_project == "site-audit-platform"),
-        )
     return default.branch, default.sha, entries
 
 

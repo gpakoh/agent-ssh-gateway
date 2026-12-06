@@ -36,6 +36,7 @@ from examples.mcp_server.agent_sources import (
     _resolve_trusted_remote,
     _source_is_shallow,
     ensure_managed_source_bundle,
+    managed_source_admission,
     materialize_trusted_remote_bundle,
 )
 from examples.mcp_server.git_trust import with_scoped_safe_directories
@@ -2432,52 +2433,10 @@ def _prepare_candidate_locked(
                             },
                         ) from exc
             else:
-                try:
-                    publication = ensure_managed_source_bundle(project, base_sha)
-                except ManagedSourceBundleError as exc:
-                    raise _fail(
-                        "SOURCE_REPO_STALE",
-                        "trusted remote base exists but cannot be materialized",
-                        retryable=True,
-                        details={
-                            "base_ref": requested_ref,
-                            "base_sha": base_sha,
-                            **_source_failure_details(exc),
-                        },
-                    ) from exc
-                except ValueError as exc:
-                    raise _fail(
-                        "SOURCE_REPO_STALE",
-                        "trusted remote base exists but cannot be materialized",
-                        retryable=False,
-                        details={
-                            "base_ref": requested_ref,
-                            "base_sha": base_sha,
-                            "source_cause": "invalid_source_metadata",
-                        },
-                    ) from exc
-                if publication is None:
+                with contextlib.ExitStack() as source_guard:
                     try:
-                        with tempfile.TemporaryDirectory(
-                            prefix=".candidate-remote-",
-                            dir=str(candidate_root.parent),
-                        ) as scratch_raw:
-                            remote_publication = materialize_trusted_remote_bundle(
-                                source_root,
-                                base_sha,
-                                Path(scratch_raw) / "source.bundle",
-                            )
-                            _run_git(
-                                candidate_root.parent,
-                                [
-                                    "clone",
-                                    "--no-checkout",
-                                    remote_publication.path,
-                                    str(tmp),
-                                ],
-                                timeout=120,
-                                operation="clone trusted remote bundle",
-                            )
+                        source_guard.enter_context(managed_source_admission(project, create=True))
+                        publication = ensure_managed_source_bundle(project, base_sha)
                     except ManagedSourceBundleError as exc:
                         raise _fail(
                             "SOURCE_REPO_STALE",
@@ -2489,13 +2448,57 @@ def _prepare_candidate_locked(
                                 **_source_failure_details(exc),
                             },
                         ) from exc
-                else:
-                    _run_git(
-                        candidate_root.parent,
-                        ["clone", "--no-checkout", publication.path, str(tmp)],
-                        timeout=120,
-                        operation="clone managed source bundle",
-                    )
+                    except ValueError as exc:
+                        raise _fail(
+                            "SOURCE_REPO_STALE",
+                            "trusted remote base exists but cannot be materialized",
+                            retryable=False,
+                            details={
+                                "base_ref": requested_ref,
+                                "base_sha": base_sha,
+                                "source_cause": "invalid_source_metadata",
+                            },
+                        ) from exc
+                    if publication is None:
+                        try:
+                            with tempfile.TemporaryDirectory(
+                                prefix=".candidate-remote-",
+                                dir=str(candidate_root.parent),
+                            ) as scratch_raw:
+                                remote_publication = materialize_trusted_remote_bundle(
+                                    source_root,
+                                    base_sha,
+                                    Path(scratch_raw) / "source.bundle",
+                                )
+                                _run_git(
+                                    candidate_root.parent,
+                                    [
+                                        "clone",
+                                        "--no-checkout",
+                                        remote_publication.path,
+                                        str(tmp),
+                                    ],
+                                    timeout=120,
+                                    operation="clone trusted remote bundle",
+                                )
+                        except ManagedSourceBundleError as exc:
+                            raise _fail(
+                                "SOURCE_REPO_STALE",
+                                "trusted remote base exists but cannot be materialized",
+                                retryable=True,
+                                details={
+                                    "base_ref": requested_ref,
+                                    "base_sha": base_sha,
+                                    **_source_failure_details(exc),
+                                },
+                            ) from exc
+                    else:
+                        _run_git(
+                            candidate_root.parent,
+                            ["clone", "--no-checkout", publication.path, str(tmp)],
+                            timeout=120,
+                            operation="clone managed source bundle",
+                        )
             _run_git(
                 tmp,
                 ["checkout", "-B", branch, base_sha],

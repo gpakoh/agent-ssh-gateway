@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -31,6 +31,7 @@ from examples.mcp_server.agent_paths import project_state_key, task_dir
 from examples.mcp_server.agent_sources import (
     ManagedSourceBundleError,
     ensure_managed_source_bundle,
+    managed_source_admission,
 )
 from examples.mcp_server.agent_tasks import (
     validate_required_checks,
@@ -347,20 +348,21 @@ def _load_evidence(project_root: str | Path, project: str, task_id: str) -> dict
     }
 
 
-def _managed_source_bundle(project: str, base_head: str) -> Path | None:
-    """Return a verified immutable source bundle path for ``base_head``."""
-    try:
-        publication = ensure_managed_source_bundle(project, base_head)
-    except (ManagedSourceBundleError, ValueError) as exc:
-        raise CandidateError(
-            "managed source bundle for candidate base_head is unavailable",
-            code="SOURCE_UNAVAILABLE",
-            retryable=True,
-            hint="Confirm the trusted remote contains the exact base commit.",
-        ) from exc
-    if publication is None:
-        return None
-    return Path(publication.path)
+@contextmanager
+def _managed_source_bundle(project: str, base_head: str) -> Iterator[Path | None]:
+    """Hold source admission until the consumer finishes its private clone."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(managed_source_admission(project, create=True))
+            publication = ensure_managed_source_bundle(project, base_head)
+        except (ManagedSourceBundleError, ValueError) as exc:
+            raise CandidateError(
+                "managed source bundle for candidate base_head is unavailable",
+                code="SOURCE_UNAVAILABLE",
+                retryable=True,
+                hint="Confirm the trusted remote contains the exact base commit and maintenance is idle.",
+            ) from exc
+        yield Path(publication.path) if publication is not None else None
 
 
 def _redact_git_stderr(stderr: str, cwd: Path) -> str:
@@ -1276,33 +1278,33 @@ def _materialize_task_candidate_unlocked(
         "GIT_TERMINAL_PROMPT": "0",
     }
     try:
-        bundle_path = _managed_source_bundle(project, evidence["base_head"])
-        if bundle_path is not None:
-            _run_git(
-                tmp,
-                ["clone", "--no-checkout", str(bundle_path), str(repo_tmp)],
-                env=clean_env,
-            )
-        else:
-            try:
-                clone_registered_commit_via_bundle(
-                    source_root=root,
-                    expected_sha=evidence["base_head"],
-                    destination=repo_tmp,
-                    base_env=clean_env,
-                    timeout=60,
+        with _managed_source_bundle(project, evidence["base_head"]) as bundle_path:
+            if bundle_path is not None:
+                _run_git(
+                    tmp,
+                    ["clone", "--no-checkout", str(bundle_path), str(repo_tmp)],
+                    env=clean_env,
                 )
-            except RegisteredSourceCloneError as exc:
-                raise CandidateError(
-                    "candidate registered source could not be materialized through the trusted bundle bridge",
-                    code="GIT_OPERATION_FAILED",
-                    retryable=exc.retryable,
-                    details={
-                        "phase": "clone",
-                        "materialization_phase": exc.phase,
-                        "returncode": exc.exit_code,
-                    },
-                ) from exc
+            else:
+                try:
+                    clone_registered_commit_via_bundle(
+                        source_root=root,
+                        expected_sha=evidence["base_head"],
+                        destination=repo_tmp,
+                        base_env=clean_env,
+                        timeout=60,
+                    )
+                except RegisteredSourceCloneError as exc:
+                    raise CandidateError(
+                        "candidate registered source could not be materialized through the trusted bundle bridge",
+                        code="GIT_OPERATION_FAILED",
+                        retryable=exc.retryable,
+                        details={
+                            "phase": "clone",
+                            "materialization_phase": exc.phase,
+                            "returncode": exc.exit_code,
+                        },
+                    ) from exc
         _run_git(
             repo_tmp,
             ["checkout", "--detach", "--quiet", evidence["base_head"]],

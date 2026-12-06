@@ -103,3 +103,89 @@ def test_absent_state_root_is_not_complete(roots, monkeypatch):
     result = inventory_source_retention(PROJECT, now=NOW)
     assert not result.scan_complete
     assert not result.review_candidates
+
+def test_inventory_refuses_while_source_directory_is_admitted(roots):
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+
+    path = bundle(A)
+    with source_directory_admission(PROJECT):
+        with source_directory_admission(PROJECT):
+            result = inventory_source_retention(PROJECT, now=NOW)
+            assert not result.scan_complete
+            assert result.incomplete_reason == "source_lifecycle_contended"
+            assert not result.review_candidates
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert result.scan_complete
+    assert [row.ref for row in result.review_candidates] == [A]
+    assert path.exists()
+
+
+def test_source_admission_rejects_symlink_project_directory(roots):
+    from examples.mcp_server.agent_source_lifecycle import (
+        SourceLifecycleError,
+        source_directory_admission,
+    )
+
+    path = Path(managed_source_bundle_path(PROJECT, A))
+    path.parent.parent.mkdir()
+    target = roots / "outside"
+    target.mkdir()
+    path.parent.symlink_to(target, target_is_directory=True)
+    with pytest.raises(SourceLifecycleError):
+        with source_directory_admission(PROJECT, create=True):
+            pytest.fail("unsafe directory admitted")
+    assert not list(target.iterdir())
+
+
+def test_worker_private_copy_obeys_project_directory_admission(roots):
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+    from examples.mcp_server.agent_tools import _WORKER_SECURE_COPY_PY
+
+    path = bundle(A)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    argv = [sys.executable, "-c", _WORKER_SECURE_COPY_PY, str(path), digest]
+    with source_directory_admission(PROJECT, exclusive=True):
+        blocked = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+        if blocked.returncode == 0:
+            shutil.rmtree(blocked.stdout.splitlines()[1])
+        assert blocked.returncode == 3
+        assert "lifecycle admission unavailable" in blocked.stdout
+    copied = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=True)
+    copy, private_dir = copied.stdout.splitlines()
+    try:
+        assert Path(copy).read_bytes() == path.read_bytes()
+    finally:
+        shutil.rmtree(private_dir)
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_publishers_refuse_exclusive_maintenance_before_bundle_creation(roots, monkeypatch, dirty):
+    from unittest.mock import Mock
+
+    from examples.mcp_server import agent_sources
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+
+    path = bundle(A)
+
+    def unexpected_publication(*args, **kwargs):
+        pytest.fail("bundle publication began during maintenance")
+
+    monkeypatch.setattr(agent_sources, "get_registry", lambda: Mock(
+        project_info=lambda project: {"root": str(roots)}
+    ))
+    monkeypatch.setattr(agent_sources, "_source_is_shallow", lambda root: False)
+    monkeypatch.setattr(agent_sources, "_publish_dirty_worktree_review_bundle", unexpected_publication)
+    monkeypatch.setattr(agent_sources, "_publish_managed_source_bundle", unexpected_publication)
+    publish = (
+        agent_sources.ensure_dirty_worktree_review_bundle if dirty
+        else agent_sources.ensure_managed_source_bundle
+    )
+    with source_directory_admission(PROJECT, exclusive=True):
+        with pytest.raises(agent_sources.ManagedSourceBundleError, match="source_lifecycle_contended"):
+            publish(PROJECT, A)
+    assert path.read_bytes() == b"fixture"

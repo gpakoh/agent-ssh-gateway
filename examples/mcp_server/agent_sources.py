@@ -36,6 +36,10 @@ from pathlib import Path
 
 from app.workspace.registry import get_registry
 from examples.mcp_server.agent_paths import managed_source_bundle_path
+from examples.mcp_server.agent_source_lifecycle import (
+    SourceLifecycleError,
+    source_directory_admission,
+)
 from examples.mcp_server.agent_tasks import validate_base_ref
 from examples.mcp_server.source_publication_policy import (
     LocalSourceState,
@@ -73,6 +77,16 @@ def cleanup_remote_resolution_scope() -> Iterator[None]:
 
 class ManagedSourceBundleError(RuntimeError):
     """Raised when trusted source publication cannot prove the requested SHA."""
+
+
+@contextmanager
+def managed_source_admission(project: str, *, create: bool = False) -> Iterator[None]:
+    """Protect one publication or use of managed source from maintenance."""
+    try:
+        with source_directory_admission(project, create=create):
+            yield
+    except SourceLifecycleError as exc:
+        raise ManagedSourceBundleError(str(exc)) from exc
 
 
 class ManagedSourcePublicationStageError(ManagedSourceBundleError):
@@ -786,13 +800,19 @@ def ensure_dirty_worktree_review_bundle(
     if managed_source_bundle_path(project, base_ref) is None:
         return None
 
-    expected = base_ref.lower()
     project_root = Path(get_registry().project_info(project)["root"])
     if _source_is_shallow(project_root):
         raise ManagedSourceBundleError(
             "dirty review snapshot requires a full local checkout"
         )
+    with managed_source_admission(project, create=True):
+        return _publish_dirty_worktree_review_bundle(project, base_ref, project_root)
 
+
+def _publish_dirty_worktree_review_bundle(
+    project: str, base_ref: str, project_root: Path,
+) -> ManagedDirtyReviewPublication:
+    expected = base_ref.lower()
     source_objects = Path(
         _run_git(
             ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
@@ -985,9 +1005,14 @@ def ensure_managed_source_bundle(
     if bundle_raw is None:
         return None
 
+    with managed_source_admission(project, create=True):
+        return _publish_managed_source_bundle(project, base_ref, Path(bundle_raw))
+
+
+def _publish_managed_source_bundle(
+    project: str, base_ref: str, bundle_path: Path,
+) -> ManagedSourcePublication:
     expected = base_ref.lower()
-    bundle_path = Path(bundle_raw)
-    bundle_path.parent.mkdir(parents=True, exist_ok=True)
 
     if bundle_path.is_file():
         try:
