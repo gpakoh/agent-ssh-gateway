@@ -1306,11 +1306,6 @@ def _build_readonly_fallback_script(
     target_args = " ".join(shlex.quote(t) for t in abs_targets)
     requirement_paths = _verifier_requirement_paths(targets)
     requirement_args = " ".join(shlex.quote(req) for req in requirement_paths)
-    # The target-specific selection is part of the isolated environment
-    # identity. A different service target must re-sync before checking.
-    requirement_set_sha = hashlib.sha256(
-        "\n".join(requirement_paths).encode("utf-8")
-    ).hexdigest()
 
     lines = [
         "set -eu",
@@ -1335,7 +1330,6 @@ def _build_readonly_fallback_script(
         'SOURCE_LOCK="$TMP_ROOT/.source-uv.lock"',
         'STAMP="$TMP_ROOT/.uv_sync_stamp"',
         'REQ_SET="$TMP_ROOT/.source-requirement-set"',
-        f"REQ_SET_SHA={shlex.quote(requirement_set_sha)}",
         # A requirements-only root or explicitly selected service may have
         # no pyproject.toml. Use exactly the same scoped manifest set as
         # dependency installation, without scanning sibling services.
@@ -1364,7 +1358,17 @@ def _build_readonly_fallback_script(
         "else",
         "  HAS_LOCK=0",
         '  if [ -f "$SOURCE_LOCK" ]; then NEED_SYNC=1; fi',
-        '  if [ ! -f "$REQ_SET" ] || [ "$(cat "$REQ_SET")" != "$REQ_SET_SHA" ]; then NEED_SYNC=1; fi',
+        # Resolve the effective ordered manifest set under the project lock.
+        # Missing optional manifests must not invalidate an identical graph.
+        # Keep path identity for relative requirements.
+        '  REQ_SET_VALUE=$(',
+        f"    for req in {requirement_args}; do",
+        '      req_src="$PROJECT_DIR/$req"',
+        '      if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
+        '      if [ -f "$req_src" ]; then printf "%s\\n" "$req"; fi',
+        "    done",
+        "  )",
+        '  if [ ! -f "$REQ_SET" ] || [ "$(cat "$REQ_SET")" != "$REQ_SET_VALUE" ]; then NEED_SYNC=1; fi',
         f"  for req in {requirement_args}; do",
         '    req_src="$PROJECT_DIR/$req"',
         '    req_cache="$TMP_ROOT/.source-$(printf %s "$req" | tr / _)"',
@@ -1429,7 +1433,7 @@ def _build_readonly_fallback_script(
         '        rm -f "$req_cache"',
         "      fi",
         "    done",
-        '    printf "%s\\n" "$REQ_SET_SHA" > "$REQ_SET"',
+        '    printf "%s\\n" "$REQ_SET_VALUE" > "$REQ_SET"',
         '    rm -f "$SOURCE_LOCK"',
         '    SYNC_PROJECT="$TMP_ROOT"',
         "  fi",
