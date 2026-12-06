@@ -44,10 +44,11 @@ from examples.mcp_client_remote.fleet.github_client import (
     normalize_list_response,
 )
 from examples.mcp_client_remote.fleet.shared import (
+    IssueCommentSchemaError,
     classify_gitea_issue,
+    issue_comment_timeline_page,
     list_confirmed_gitea_issues,
     list_pagination_meta,
-    minimize_issue_comment_payload,
     minimize_issue_payload,
     validate_repo_owner_or_name,
     validate_repo_path,
@@ -2378,27 +2379,14 @@ async def gitea_list_issue_comments(
                     message="Issue comments are only supported for Gitea issues, not pull requests",
                     source="gitea",
                 )
-            raw = await client.list_issue_comments(owner, repo, issue_number, page=page, limit=limit)
-            if not isinstance(raw, list) or len(raw) > limit:
-                raise ValueError("Gitea issue comments response violates page contract")
-            items = [minimize_issue_comment_payload(item) for item in raw]
+            raw = await client.list_issue_timeline(owner, repo, issue_number, page=page, limit=limit)
+            data = issue_comment_timeline_page(raw, page=page, limit=limit, issue=issue)
+            data.update(owner=owner, repo=repo, issue_number=issue_number)
+    except IssueCommentSchemaError as exc:
+        return tool_error("gitea_list_issue_comments", "REMOTE_SCHEMA_INVALID", str(exc), source="gitea")
     except Exception as exc:
         return _remote_api_error(tool, "gitea", exc)
-    meta = {"page": page, "per_page": limit, "truncated": len(raw) >= limit}
-    return tool_success(
-        tool,
-        result={
-            "owner": owner,
-            "repo": repo,
-            "issue_number": issue_number,
-            "items": items,
-            "count": len(items),
-            **meta,
-            "order": "ascending_upstream",
-            "snapshot_consistent": False,
-        },
-        source="gitea",
-    )
+    return tool_success(tool, result=data, source="gitea")
 
 
 def _issue_is_pull_request(issue: dict[str, Any]) -> bool:

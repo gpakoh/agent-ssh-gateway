@@ -12,6 +12,7 @@ from examples.mcp_server.mcp_infra.adapters import remote
 def _raw_comment(index: int, *, body: str = "hello") -> dict[str, object]:
     return {
         "id": 1000 + index,
+        "type": "comment",
         "body": body,
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:01:00Z",
@@ -90,7 +91,7 @@ class TestIssueCommentRead:
         monkeypatch.setenv("GITEA_TOKEN", "test-only-token")
         client = AsyncMock()
         client.get_issue.return_value = {"number": 42, "state": "open", "pull_request": None}
-        client.list_issue_comments.return_value = [_raw_comment(1, body="a" * 5000), _raw_comment(2, body="short")]
+        client.list_issue_timeline.return_value = [_raw_comment(1, body="a" * 5000), _raw_comment(2, body="short")]
         with patch.object(remote, "_server_gitea_client") as factory:
             factory.return_value.return_value.__aenter__ = AsyncMock(return_value=client)
             factory.return_value.return_value.__aexit__ = AsyncMock(return_value=None)
@@ -98,7 +99,7 @@ class TestIssueCommentRead:
 
         assert result["ok"] is True
         client.get_issue.assert_awaited_once_with("gpakoh", "web-ssh-gateway", 42)
-        client.list_issue_comments.assert_awaited_once_with("gpakoh", "web-ssh-gateway", 42, page=2, limit=2)
+        client.list_issue_timeline.assert_awaited_once_with("gpakoh", "web-ssh-gateway", 42, page=2, limit=2)
         data = result["result"]
         assert data["owner"] == "gpakoh"
         assert data["repo"] == "web-ssh-gateway"
@@ -135,7 +136,7 @@ class TestIssueCommentRead:
 
         assert result["ok"] is False
         assert result["error"]["code"] == "POLICY_DENIED"
-        client.list_issue_comments.assert_not_awaited()
+        client.list_issue_timeline.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_unauthorized_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -156,7 +157,7 @@ class TestIssueCommentRead:
         monkeypatch.setenv("GITEA_TOKEN", "test-only-token")
         client = AsyncMock()
         client.get_issue.return_value = {"number": 42, "state": "open", "pull_request": None}
-        client.list_issue_comments.side_effect = ValueError("Gitea issue comments response must be a list")
+        client.list_issue_timeline.side_effect = ValueError("Gitea issue comments response must be a list")
         with patch.object(remote, "_server_gitea_client") as factory:
             factory.return_value.return_value.__aenter__ = AsyncMock(return_value=client)
             factory.return_value.return_value.__aexit__ = AsyncMock(return_value=None)
@@ -186,7 +187,7 @@ async def test_real_client_get_transport_882():
 
     def handler(request):
         assert request.method == "GET"
-        assert request.url.path.endswith("/repos/gpakoh/web-ssh-gateway/issues/882/comments")
+        assert request.url.path.endswith("/repos/gpakoh/web-ssh-gateway/issues/882/timeline")
         assert dict(request.url.params) == {"page": "2", "limit": "2"}
         return httpx.Response(200, json=[_raw_comment(1), _raw_comment(2)])
 
@@ -196,7 +197,7 @@ async def test_real_client_get_transport_882():
             base_url="https://git.example.com/api/v1",
             transport=httpx.MockTransport(handler),
         )
-        result = await client.list_issue_comments("gpakoh", "web-ssh-gateway", 882, page=2, limit=2)
+        result = await client.list_issue_timeline("gpakoh", "web-ssh-gateway", 882, page=2, limit=2)
     assert len(result) == 2
 
 
@@ -209,7 +210,7 @@ async def test_issue_number_above_500(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["main", "fleet"])
-@pytest.mark.parametrize("scenario", ["forbidden", "oversized", "bad_id", "bad_body", "unknown_issue", "two_pages"])
+@pytest.mark.parametrize("scenario", ["forbidden", "oversized", "bad_id", "bad_body", "unknown_issue", "two_pages", "service_page", "duplicate", "descending", "null_page"])
 async def test_comment_http_boundary(monkeypatch, surface, scenario):
     import httpx
 
@@ -226,12 +227,21 @@ async def test_comment_http_boundary(monkeypatch, surface, scenario):
             if scenario != "unknown_issue":
                 issue["pull_request"] = None
             return httpx.Response(200, json=issue)
-        assert request.url.path.endswith("/issues/882/comments")
+        assert request.url.path.endswith("/issues/882/timeline")
         if scenario == "forbidden":
             return httpx.Response(403, json={"message": "forbidden"})
         page = int(request.url.params["page"])
         assert request.url.params["limit"] == "2"
         rows = [_raw_comment(page * 2 - 1), _raw_comment(page * 2)]
+        if scenario == "null_page":
+            return httpx.Response(200, content=b"null", headers={"Content-Type": "application/json"})
+        if scenario == "service_page":
+            rows[0]["type"] = "label"
+            rows[1]["type"] = "close"
+        if scenario == "duplicate":
+            rows[1]["id"] = rows[0]["id"]
+        if scenario == "descending":
+            rows.reverse()
         if scenario == "oversized":
             rows.append(_raw_comment(9))
         if scenario == "bad_id":
@@ -256,6 +266,13 @@ async def test_comment_http_boundary(monkeypatch, surface, scenario):
         monkeypatch.setattr(gitea_server, "_get_client", lambda: Client("test-only-token"))
         reader = gitea_server.gitea_list_issue_comments
     first = await reader("gpakoh", "web-ssh-gateway", 882, page=1, limit=2)
+    if scenario == "service_page":
+        assert first["ok"] is True
+        assert first["result"]["items"] == []
+        assert first["result"]["truncated"] is True
+        assert first["result"]["next_page"] == 2
+        assert first["result"]["scanned_events"] == 2
+        return
     if scenario != "two_pages":
         assert first["ok"] is False
         assert first["result"] is None
@@ -263,10 +280,15 @@ async def test_comment_http_boundary(monkeypatch, surface, scenario):
             assert len(seen) == 1
         if scenario == "forbidden":
             assert first["error"]["code"] == "AUTH_ERROR"
+        elif scenario == "unknown_issue":
+            assert first["error"]["code"] == "POLICY_DENIED"
+        else:
+            assert first["error"]["code"] == "REMOTE_SCHEMA_INVALID"
         return
     second = await reader("gpakoh", "web-ssh-gateway", 882, page=2, limit=2)
     assert first["ok"] and second["ok"]
     assert [row["id"] for row in first["result"]["items"]] == [1001, 1002]
     assert [row["id"] for row in second["result"]["items"]] == [1003, 1004]
     assert first["result"]["truncated"] is True
+    assert first["result"]["next_page"] == 2
     assert all(row["user"] == {"login": "alice"} for row in second["result"]["items"])

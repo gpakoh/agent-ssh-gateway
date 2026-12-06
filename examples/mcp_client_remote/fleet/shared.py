@@ -279,6 +279,51 @@ def minimize_issue_comment_payload(data: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+class IssueCommentSchemaError(ValueError):
+    """Invalid upstream issue comment or timeline payload."""
+
+
+def issue_comment_timeline_page(raw: Any, *, page: int, limit: int, issue: dict[str, Any]) -> dict[str, Any]:
+    """Project a bounded timeline page; service events consume page slots."""
+    if raw is None and type(issue.get("comments")) is int and issue["comments"] == 0:
+        raw = []
+    if not isinstance(raw, list) or len(raw) > limit:
+        raise IssueCommentSchemaError("Gitea timeline page is unverifiable")
+    items: list[dict[str, Any]] = []
+    last_id = 0
+    body_budget = 16000
+    for row in raw:
+        if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= last_id:
+            raise IssueCommentSchemaError("Gitea timeline event IDs must increase")
+        last_id = row["id"]
+        kind = row.get("type")
+        if not isinstance(kind, str) or not kind:
+            raise IssueCommentSchemaError("Gitea timeline event type is missing")
+        if kind != "comment":
+            continue
+        if not isinstance(row.get("body"), str):
+            raise IssueCommentSchemaError("Gitea comment body is invalid")
+        try:
+            item = minimize_issue_comment_payload(row)
+        except ValueError as exc:
+            raise IssueCommentSchemaError(str(exc)) from exc
+        if isinstance(item["body"], str):
+            if len(item["body"]) > body_budget:
+                item["body"] = item["body"][:body_budget]
+                item["body_truncated"] = True
+            body_budget -= len(item["body"])
+        items.append(item)
+    full = len(raw) == limit
+    return {
+        "items": items, "count": len(items), "page": page, "per_page": limit,
+        "scanned_events": len(raw), "truncated": full,
+        "next_page": page + 1 if full and page < 500 else None,
+        "page_limit_reached": full and page == 500,
+        "order": "ascending_event_id", "snapshot_consistent": False,
+        "pagination_unit": "timeline_event", "last_event_id": last_id or None,
+    }
+
+
 def remote_api_error(tool: str, source: str, exc: Exception) -> dict[str, Any]:
     """Mirrors examples/mcp_server/server.py's _remote_api_error for the same
     GiteaClient/GitHubClient exception vocabulary (ValueError for bad

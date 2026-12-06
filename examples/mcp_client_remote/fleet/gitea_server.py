@@ -16,16 +16,18 @@ from starlette.routing import Route
 
 from .gitea_client import DEFAULT_ACTION_JOB_LOG_MAX_BYTES, GiteaClient
 from .shared import (
+    IssueCommentSchemaError,
     classify_gitea_issue,
     extract_auth_token,
     get_fleet_env,
+    issue_comment_timeline_page,
     list_confirmed_gitea_issues,
     list_pagination_meta,
-    minimize_issue_comment_payload,
     minimize_issue_payload,
     minimize_repo_payload,
     normalize_list_response,
     remote_api_error,
+    tool_error,
     tool_success,
     validate_repo_owner_or_name,
 )
@@ -156,27 +158,15 @@ async def gitea_list_issue_comments(
         async with _get_client() as client:
             issue = await client.get_issue(owner, repo, issue_number)
             if not isinstance(issue, dict) or type(issue.get("number")) is not int or issue["number"] != issue_number:
-                raise ValueError("Gitea returned an issue with unverifiable identity")
+                raise IssueCommentSchemaError("Gitea returned an issue with unverifiable identity")
             if classify_gitea_issue(issue) != "issue":
-                return remote_api_error(
-                    "gitea_list_issue_comments",
-                    "gitea",
-                    ValueError("Issue comments are only supported for Gitea issues, not pull requests"),
-                )
-            raw = await client.list_issue_comments(owner, repo, issue_number, page=page, limit=limit)
-            if not isinstance(raw, list) or len(raw) > limit:
-                raise ValueError("Gitea issue comments response violates page contract")
-            data = normalize_list_response(
-                [minimize_issue_comment_payload(item) for item in raw],
-                meta={
-                    "page": page,
-                    "per_page": limit,
-                    "truncated": len(raw) >= limit,
-                    "issue_number": issue_number,
-                    "order": "ascending_upstream",
-                    "snapshot_consistent": False,
-                },
-            )
+                return tool_error("gitea_list_issue_comments", "POLICY_DENIED",
+                                  "Issue comments are only supported for Gitea issues, not pull requests", source="gitea")
+            raw = await client.list_issue_timeline(owner, repo, issue_number, page=page, limit=limit)
+            data = issue_comment_timeline_page(raw, page=page, limit=limit, issue=issue)
+            data.update(owner=owner, repo=repo, issue_number=issue_number)
+    except IssueCommentSchemaError as exc:
+        return tool_error("gitea_list_issue_comments", "REMOTE_SCHEMA_INVALID", str(exc), source="gitea")
     except Exception as exc:
         return remote_api_error("gitea_list_issue_comments", "gitea", exc)
     return tool_success("gitea_list_issue_comments", data, source="gitea")

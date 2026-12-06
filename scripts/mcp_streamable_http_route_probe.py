@@ -151,7 +151,7 @@ PRIVATE_INSPECTION_TOOLS = frozenset({
     "list_files", "tree", "list_tree", "git_status", "git_diff", "git_diff_stat",
     "git_diff_cached", "current_branch", "commit_head", "recent_commits",
     "gitea_get_repo", "gitea_list_branches", "gitea_list_commits", "gitea_get_file",
-    "gitea_list_issues", "gitea_get_issue", "gitea_list_pull_requests",
+    "gitea_list_issues", "gitea_get_issue", "gitea_list_issue_comments", "gitea_list_pull_requests",
     "gitea_get_pull_request", "gitea_list_action_runs", "gitea_get_action_run",
     "github_get_repo", "github_list_branches", "github_list_commits",
     "github_get_file", "github_list_issues", "github_get_issue",
