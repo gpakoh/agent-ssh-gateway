@@ -4798,6 +4798,48 @@ class TestPrepareAgentTaskRetry:
         assert result["exit_code"] == 0
         assert (tmp_path / ".ai-bridge" / "tasks" / retry / "task.json").is_file()
 
+    def test_trusted_retry_persistence_obeys_source_admission(self, tmp_path, monkeypatch):
+        from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
+        monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+        source, retry = "source-task-pin-001", "retry-task-pin-001"
+        self._write_source_task(tmp_path, source, status="created", job_id="")
+        self._mark_never_submitted(tmp_path, source)
+        seed = self._trusted_seed(tmp_path, source)
+        seed["task_contract"]["managed_source_sha256"] = "b" * 64
+        calls = []
+
+        def write(project, script):
+            with pytest.raises(RuntimeError, match="source_lifecycle_contended"):
+                with source_directory_admission(project, exclusive=True):
+                    pytest.fail("inventory overlapped retry persistence")
+            calls.append(project)
+            return self._shell_run_script(tmp_path)(project, script)
+
+        def prepare():
+            return prepare_agent_task_retry(
+                self._shell_run_cmd(tmp_path),
+                write,
+                project="my-proj",
+                source_task_id=source,
+                retry_task_id=retry,
+                trusted_never_submitted=True,
+                trusted_retry_seed=seed,
+            )
+
+        with source_directory_admission("my-proj", create=True):
+            pass
+        with source_directory_admission("my-proj", exclusive=True):
+            blocked = prepare()
+        assert blocked["code"] == "WORKSPACE_CONTENDED"
+        assert not calls
+        target = tmp_path / ".ai-bridge" / "tasks" / retry / "task.json"
+        assert not target.exists()
+        assert prepare()["exit_code"] == 0
+        assert calls == ["my-proj"]
+        assert json.loads(target.read_text())["managed_source_sha256"] == "b" * 64
+
     def test_never_submitted_proof_without_trusted_seed_is_not_retry_donor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

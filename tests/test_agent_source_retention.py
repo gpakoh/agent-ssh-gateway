@@ -26,6 +26,8 @@ D = "d" * 64
 def roots(tmp_path, monkeypatch):
     monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
     monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("MCP_TASK_CANDIDATE_ROOT", str(tmp_path / "delivery"))
+    (tmp_path / "delivery").mkdir()
     Path(task_tasks_dir(PROJECT)).mkdir(parents=True)
     Path(task_archive_dir(PROJECT)).mkdir(parents=True)
     return tmp_path
@@ -189,3 +191,79 @@ def test_publishers_refuse_exclusive_maintenance_before_bundle_creation(roots, m
         with pytest.raises(agent_sources.ManagedSourceBundleError, match="source_lifecycle_contended"):
             publish(PROJECT, A)
     assert path.read_bytes() == b"fixture"
+
+
+def test_trusted_delivery_contract_pins_missing_worker_task(roots):
+    from examples.mcp_server.task_candidate import record_task_delivery_contract
+
+    bundle(A)
+    bundle(B)
+    record_task_delivery_contract(
+        project=PROJECT, task_id="delivery-task-001", base_ref=A,
+        allowed_files=["src/**"], forbidden_files=[], required_checks=[],
+    )
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert result.scan_complete
+    assert result.protected_refs == (A,)
+    assert [row.ref for row in result.review_candidates] == [B]
+
+
+def test_delivery_pin_store_unavailable_fails_closed(roots, monkeypatch):
+    bundle(A)
+    monkeypatch.delenv("MCP_TASK_CANDIDATE_ROOT")
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert not result.review_candidates
+
+
+def test_delivery_contract_identity_mismatch_fails_closed(roots):
+    from examples.mcp_server.task_candidate import record_task_delivery_contract
+
+    bundle(A)
+    record_task_delivery_contract(
+        project=PROJECT, task_id="delivery-task-002", base_ref=A,
+        allowed_files=[], forbidden_files=[], required_checks=[],
+    )
+    path = next((roots / "delivery").rglob("delivery-contract.json"))
+    payload = json.loads(path.read_text())
+    payload["project"] = "different-project"
+    path.write_text(json.dumps(payload))
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert not result.review_candidates
+
+
+def test_archive_transfer_excludes_inventory_and_retains_pin(roots):
+    import subprocess
+
+    from examples.mcp_server.agent_tasks import archive_agent_task
+
+    bundle(A)
+    source = task(task_tasks_dir(PROJECT), "archive-pin-001", {"base_ref": A})
+
+    def run_script(project, script):
+        assert project == PROJECT
+        observed = inventory_source_retention(PROJECT, now=NOW)
+        assert not observed.scan_complete
+        assert observed.incomplete_reason == "source_lifecycle_contended"
+        completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=5)
+        return {"exit_code": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
+
+    result = archive_agent_task(run_script, project=PROJECT, task_id=source.name)
+    assert result["exit_code"] == 0
+    assert not source.exists()
+    assert inventory_source_retention(PROJECT, now=NOW).protected_refs == (A,)
+
+
+def test_delivery_write_refuses_exclusive_inventory_lock(roots):
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+    from examples.mcp_server.task_candidate import CandidateError, record_task_delivery_contract
+
+    bundle(A)
+    with source_directory_admission(PROJECT, exclusive=True):
+        with pytest.raises(CandidateError, match="source_lifecycle_contended"):
+            record_task_delivery_contract(
+                project=PROJECT, task_id="delivery-task-003", base_ref=A,
+                allowed_files=[], forbidden_files=[], required_checks=[],
+            )
+    assert not list((roots / "delivery").rglob("delivery-contract.json"))
