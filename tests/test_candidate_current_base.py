@@ -255,3 +255,39 @@ def test_origin_proof_is_not_inferred_from_an_arbitrary_bundle(managed, mutation
     assert result["error"]["details"]["stage"] == "candidate_identity"
     assert not m.published
     assert_preserved(m)
+
+
+def test_candidate_creation_holds_source_admission_until_metadata(registry_fixture, monkeypatch, tmp_path):
+    from examples.mcp_server.agent_source_lifecycle import (
+        SourceLifecycleError,
+        source_directory_admission,
+    )
+
+    workspace, _, config, journal, base = registry_fixture
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    original = clones._write_metadata
+    observations = []
+
+    def write(path, data):
+        with pytest.raises(SourceLifecycleError, match="source_lifecycle_contended"):
+            with source_directory_admission("source-project", exclusive=True):
+                pytest.fail("creation record written without source admission")
+        observations.append(data["base_sha"])
+        original(path, data)
+
+    monkeypatch.setattr(clones, "_write_metadata", write)
+    with source_directory_admission("source-project", create=True):
+        pass
+    with source_directory_admission("source-project", exclusive=True):
+        with pytest.raises(clones.CandidateCloneError, match="source admission unavailable"):
+            clones.prepare_candidate_clone(
+                "source-project", "fix/source-admission", base, config_dir=config, journal_root=journal
+            )
+    assert not observations
+    receipt = clones.prepare_candidate_clone(
+        "source-project", "fix/source-admission", base, config_dir=config, journal_root=journal
+    )
+    assert observations == [base]
+    assert (workspace / ".mcp-candidate-clones" / receipt.project_id / ".git/mcp-candidate-clone.json").exists()
+    with source_directory_admission("source-project", exclusive=True):
+        pass

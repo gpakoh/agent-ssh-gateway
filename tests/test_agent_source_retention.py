@@ -28,6 +28,12 @@ def roots(tmp_path, monkeypatch):
     monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(tmp_path / "state"))
     monkeypatch.setenv("MCP_TASK_CANDIDATE_ROOT", str(tmp_path / "delivery"))
     (tmp_path / "delivery").mkdir()
+    workspace = tmp_path / "workspace"
+    (workspace / ".mcp-candidate-clones").mkdir(parents=True)
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "projects.yaml").write_text(f"version: 1\nregistry_root: {workspace}\nprojects: {{}}\n")
+    monkeypatch.setenv("WORKSPACE_REGISTRY_ROOT", str(config))
     Path(task_tasks_dir(PROJECT)).mkdir(parents=True)
     Path(task_archive_dir(PROJECT)).mkdir(parents=True)
     return tmp_path
@@ -267,3 +273,67 @@ def test_delivery_write_refuses_exclusive_inventory_lock(roots):
                 allowed_files=[], forbidden_files=[], required_checks=[],
             )
     assert not list((roots / "delivery").rglob("delivery-contract.json"))
+
+
+def candidate_record(roots, *, source=PROJECT, base=A, origin=None):
+    from examples.mcp_server.candidate_clone import _project_id
+
+    branch = "fix/retention-fixture"
+    name = _project_id(source, branch, base)
+    relative = f".mcp-candidate-clones/{name}"
+    git = roots / "workspace" / relative / ".git"
+    git.mkdir(parents=True)
+    record = git / "mcp-candidate-clone.json"
+    payload = {
+        "version": 1, "project_id": name, "source_project": source,
+        "branch": branch, "base_sha": base, "head": base, "root": relative,
+        "clone_origin": origin or str(roots / "temporary" / "source.bundle"),
+    }
+    record.write_text(json.dumps(payload))
+    return record
+
+
+def test_candidate_base_and_origin_protect_separate_refs(roots):
+    bundle(A)
+    bundle(B)
+    bundle(C)
+    candidate_record(roots, origin=str(managed_source_bundle_path(PROJECT, B)))
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert result.scan_complete
+    assert result.protected_refs == (A, B)
+    assert [row.ref for row in result.review_candidates] == [C]
+
+
+def test_foreign_candidate_origin_is_conservatively_pinned(roots):
+    bundle(A)
+    bundle(B)
+    candidate_record(roots, source="other-project", base=C,
+                     origin=str(managed_source_bundle_path(PROJECT, A)))
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert result.scan_complete
+    assert result.protected_refs == (A,)
+    assert [row.ref for row in result.review_candidates] == [B]
+
+
+@pytest.mark.parametrize("damage", ["missing", "legacy", "identity", "symlink", "in_progress"])
+def test_uncertain_candidate_provenance_suppresses_review(roots, damage):
+    bundle(A)
+    path = candidate_record(roots)
+    if damage == "missing":
+        path.unlink()
+    elif damage == "symlink":
+        path.unlink()
+        path.symlink_to(bundle(B))
+    elif damage == "in_progress":
+        (roots / "workspace" / ".mcp-candidate-clones" / ".candidate-tmp").mkdir()
+    else:
+        data = json.loads(path.read_text())
+        if damage == "legacy":
+            data.pop("clone_origin")
+        else:
+            data["project_id"] = "different-candidate"
+        path.write_text(json.dumps(data))
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert not result.review_candidates
+    assert not result.deletion_authorized

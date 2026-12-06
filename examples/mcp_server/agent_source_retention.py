@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.workspace.registry import WorkspacePolicyError, resolve_registry_root
 from examples.mcp_server.agent_paths import (
     task_archive_dir,
     task_tasks_dir,
@@ -31,6 +32,17 @@ from examples.mcp_server.agent_tasks import (
     resolve_task_source_contract,
     validate_base_ref,
     validate_task_id,
+)
+from examples.mcp_server.candidate_clone import (
+    _CANDIDATE_CLONES_DIRNAME,
+    _LINEAGE_LOCKS_DIRNAME,
+    _METADATA_FILENAME,
+    _PROJECT_ID_RE,
+    CandidateCloneError,
+    _candidate_clones_root,
+    _project_id,
+    _validate_branch,
+    _workspace_root,
 )
 from examples.mcp_server.task_candidate import CONTRACT_FILENAME, CONTRACT_VERSION
 
@@ -160,6 +172,60 @@ def _delivery_pins(project: str, budget: _Budget, pins: set[str]) -> None:
             os.close(project_fd)
 
 
+def _candidate_pins(project: str, budget: _Budget, pins: set[str]) -> None:
+    """Conservative creation-provenance hints from the physical candidate store.
+
+    Include unregistered directories, not only registry entries. Never follow
+    origin paths or invoke Git. Legacy or incomplete provenance suppresses
+    review hints; current remote config and rollback evidence are separate
+    qualification gates. Foreign canonical bundle names also pin the ref,
+    since aliases may identify the same managed storage.
+    """
+    root = _candidate_clones_root(_workspace_root(resolve_registry_root()))
+    with open_directory(root) as root_fd, os.scandir(root_fd) as entries:
+        for entry in entries:
+            budget.entry()
+            if entry.name == _LINEAGE_LOCKS_DIRNAME:
+                if not entry.is_dir(follow_symlinks=False):
+                    raise _Incomplete("unsafe_candidate_lock_directory")
+                continue
+            if not entry.name.startswith("candidate-") or not _PROJECT_ID_RE.fullmatch(entry.name):
+                raise _Incomplete("unknown_candidate_entry")
+            candidate_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=root_fd)
+            try:
+                git_fd = os.open(".git", _DIR_FLAGS, dir_fd=candidate_fd)
+                try:
+                    record = _read_metadata(git_fd, _METADATA_FILENAME, budget)
+                finally:
+                    os.close(git_fd)
+            finally:
+                os.close(candidate_fd)
+            source, branch, base = (
+                record.get("source_project"), record.get("branch"), record.get("base_sha")
+            )
+            if (
+                type(record.get("version")) is not int
+                or record["version"] != 1
+                or record.get("project_id") != entry.name
+                or record.get("root") != f"{_CANDIDATE_CLONES_DIRNAME}/{entry.name}"
+                or not isinstance(source, str) or not source or len(source) > 128
+                or not isinstance(branch, str) or _validate_branch(branch) != branch
+                or not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)
+                or _project_id(source, branch, base) != entry.name
+            ):
+                raise _Incomplete("invalid_candidate_identity")
+            if source == project:
+                pins.add(base)
+            origin = record.get("clone_origin")
+            if not isinstance(origin, str) or not origin.strip() or "\x00" in origin:
+                raise _Incomplete("unknown_candidate_origin")
+            name = Path(origin).name
+            match = _BUNDLE_NAME.fullmatch(name)
+            if match:
+                pins.add(match.group(1))
+
+
+
 def inventory_source_retention(
     project: str, *, now: float | None = None, min_age_days: int = 30,
     max_entries: int = 10000, max_candidates: int = 64,
@@ -197,6 +263,7 @@ def inventory_source_retention(
                                 raise _Incomplete("unknown_task_source")
                             pins.add(ref.lower())
             _delivery_pins(project, budget, pins)
+            _candidate_pins(project, budget, pins)
             with os.scandir(source_fd) as entries:
                 for entry in entries:
                     budget.entry()
@@ -218,7 +285,7 @@ def inventory_source_retention(
         return RetentionInventory(False, exc.reason, tuple(sorted(pins)), (), total, allocated, excluded)
     except _Incomplete as exc:
         return RetentionInventory(False, str(exc), tuple(sorted(pins)), (), total, allocated, excluded)
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError, CandidateCloneError, WorkspacePolicyError):
         return RetentionInventory(False, "unverifiable_inventory", tuple(sorted(pins)), (), total, allocated, excluded)
     rows.sort(key=lambda row: (row.mtime_ns, row.ref))
     return RetentionInventory(True, None, tuple(sorted(pins)), tuple(rows[:max_candidates]), total, allocated, excluded)
