@@ -38,6 +38,7 @@ def _agent_guidance() -> dict[str, Any]:
         "before_project_writes": "Call info(project), inspect workspace.recommended_write_plane, and preserve workspace.git_state for guarded commit/push workflows.",
         "before_verification": "Call info(project) and run verification commands from verification.cwd.",
         "agent_run_diagnostics": "For an existing agent task, poll agent_status(project, task_id) first; escalate to inspect_agent_task only when compact status/verdict needs bounded log-backed diagnostics.",
+        "issue_comment_write_policy": "Use coord_reply for messages in registered coordination Issues and coord_* for coordination transitions. Raw Gitea comment creation is intentionally not exposed; non-coordination Issues have no agent comment-write path. Read-only mode does not authorize writes.",
         "path_policy": "Manifest guidance never exposes host filesystem paths; project tools use project-relative paths.",
     }
 

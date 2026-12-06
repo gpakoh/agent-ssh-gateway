@@ -69,6 +69,9 @@ class TestBuildManifest:
 
         guidance = result["agent_guidance"]
         assert guidance["project_metadata_tool"] == "info"
+        assert "coord_reply" in guidance["issue_comment_write_policy"]
+        assert "intentionally not exposed" in guidance["issue_comment_write_policy"]
+        assert "coordination" in guidance["issue_comment_write_policy"]
         assert "workspace.recommended_write_plane" in guidance["before_project_writes"]
         assert "workspace.git_state" in guidance["before_project_writes"]
         assert "verification.cwd" in guidance["before_verification"]
