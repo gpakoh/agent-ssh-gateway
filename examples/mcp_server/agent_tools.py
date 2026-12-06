@@ -2780,6 +2780,7 @@ def _opencode_upgrade_gate_script_lines(
 
 
 _WORKER_SECURE_COPY_PY = """\
+import fcntl
 import hashlib
 import os
 import stat
@@ -2797,9 +2798,21 @@ def die(message):
 if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
     die("managed source digest metadata invalid")
 
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+# Lock the actual source directory inode, including on the worker's RO mount.
+# Keep the admission until the private copy and digest check are complete.
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+parent = os.path.dirname(src)
 try:
-    fd = os.open(src, flags)
+    source_lock_fd = os.open(parent, flags | os.O_DIRECTORY)
+    fcntl.flock(source_lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    held = os.fstat(source_lock_fd)
+    visible = os.stat(parent, follow_symlinks=False)
+    if (held.st_dev, held.st_ino) != (visible.st_dev, visible.st_ino):
+        die("managed source lifecycle admission unavailable")
+except OSError:
+    die("managed source lifecycle admission unavailable")
+try:
+    fd = os.open(os.path.basename(src), flags | os.O_NONBLOCK, dir_fd=source_lock_fd)
 except OSError:
     die("immutable managed source bundle is unavailable")
 
@@ -2832,6 +2845,7 @@ if actual != expected:
     die("managed source digest mismatch")
 
 os.chmod(dst, 0o400)
+os.close(source_lock_fd)
 print(dst)
 print(out_dir)
 """

@@ -1,9 +1,10 @@
 """Read-only, bounded source retention inventory (not a deletion plan).
 
 Task metadata is a conservative pin hint, not proof of absence of readers.
-Even a complete scan cannot authorize deletion: publication and task creation
-are not atomic with this inventory, and delivery/candidate/attempt evidence
-and trusted remote recoverability must be checked separately.
+Even a complete scan cannot authorize deletion: the cooperative source
+directory admission excludes participating publishers and readers, but
+task pin transfers, external readers, delivery/candidate/attempt evidence
+and trusted remote recoverability still require independent proof.
 """
 
 from __future__ import annotations
@@ -13,15 +14,17 @@ import os
 import re
 import stat
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from examples.mcp_server.agent_paths import (
-    managed_source_bundle_path,
     task_archive_dir,
     task_tasks_dir,
+)
+from examples.mcp_server.agent_source_lifecycle import (
+    SourceLifecycleError,
+    open_directory,
+    source_directory_admission,
 )
 from examples.mcp_server.agent_tasks import resolve_task_source_contract, validate_task_id
 
@@ -56,22 +59,6 @@ class RetentionInventory:
 
 class _Incomplete(RuntimeError):
     pass
-
-
-@contextmanager
-def _directory(path: Path) -> Iterator[int]:
-    """Open every directory component without following symlinks."""
-    if not path.is_absolute() or ".." in path.parts or path == Path("/"):
-        raise _Incomplete("unmanaged_directory")
-    fd = os.open("/", _DIR_FLAGS)
-    try:
-        for component in path.parts[1:]:
-            next_fd = os.open(component, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        yield fd
-    finally:
-        os.close(fd)
 
 
 @dataclass
@@ -137,36 +124,38 @@ def inventory_source_retention(
     total = allocated = excluded = 0
     budget = _Budget(max_entries)
     try:
-        raw = managed_source_bundle_path(project, "0" * 40)
-        if raw is None:
-            raise _Incomplete("source_root_unconfigured")
-        for folder in (task_tasks_dir(project), task_archive_dir(project)):
-            with _directory(Path(folder)) as fd, os.scandir(fd) as entries:
+        with source_directory_admission(project, exclusive=True) as source_fd:
+            if source_fd is None:
+                raise _Incomplete("source_root_unconfigured")
+            for folder in (task_tasks_dir(project), task_archive_dir(project)):
+                with open_directory(Path(folder)) as fd, os.scandir(fd) as entries:
+                    for entry in entries:
+                        budget.entry()
+                        contract = resolve_task_source_contract(_task_metadata(fd, entry.name, budget))
+                        for key in ("base_ref", "source_ref"):
+                            ref = contract[key]
+                            if not ref:
+                                raise _Incomplete("unknown_task_source")
+                            pins.add(ref.lower())
+            with os.scandir(source_fd) as entries:
                 for entry in entries:
                     budget.entry()
-                    contract = resolve_task_source_contract(_task_metadata(fd, entry.name, budget))
-                    for key in ("base_ref", "source_ref"):
-                        ref = contract[key]
-                        if not ref:
-                            raise _Incomplete("unknown_task_source")
-                        pins.add(ref.lower())
-        with _directory(Path(raw).parent) as fd, os.scandir(fd) as entries:
-            for entry in entries:
-                budget.entry()
-                match = _BUNDLE_NAME.fullmatch(entry.name)
-                st = entry.stat(follow_symlinks=False)
-                if not match or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    excluded += 1
-                    continue
-                total += 1
-                size_on_disk = st.st_blocks * 512
-                allocated += size_on_disk
-                ref = match.group(1)
-                if ref not in pins and st.st_mtime_ns <= cutoff_ns:
-                    rows.append(BundleObservation(
-                        ref, st.st_dev, st.st_ino, st.st_size, size_on_disk,
-                        st.st_mtime_ns, st.st_ctime_ns,
-                    ))
+                    match = _BUNDLE_NAME.fullmatch(entry.name)
+                    st = entry.stat(follow_symlinks=False)
+                    if not match or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        excluded += 1
+                        continue
+                    total += 1
+                    size_on_disk = st.st_blocks * 512
+                    allocated += size_on_disk
+                    ref = match.group(1)
+                    if ref not in pins and st.st_mtime_ns <= cutoff_ns:
+                        rows.append(BundleObservation(
+                            ref, st.st_dev, st.st_ino, st.st_size, size_on_disk,
+                            st.st_mtime_ns, st.st_ctime_ns,
+                        ))
+    except SourceLifecycleError as exc:
+        return RetentionInventory(False, exc.reason, tuple(sorted(pins)), (), total, allocated, excluded)
     except _Incomplete as exc:
         return RetentionInventory(False, str(exc), tuple(sorted(pins)), (), total, allocated, excluded)
     except (OSError, ValueError, TypeError, RecursionError):

@@ -15,6 +15,7 @@ import hashlib
 import os
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -83,6 +84,7 @@ from examples.mcp_server.agent_paths import managed_workspace_path
 from examples.mcp_server.agent_sources import (
     ensure_dirty_worktree_review_bundle,
     ensure_managed_source_bundle,
+    managed_source_admission,
 )
 from examples.mcp_server.fleet_runtime import (
     ExecutionPlaneRecoveryBoundary,
@@ -546,53 +548,55 @@ def gateway_write_agent_task(
                 raise ValueError(
                     "dirty_worktree_snapshot requires MCP_AGENT_WORKSPACE_ROOT managed execution"
                 )
-            dirty_publication = ensure_dirty_worktree_review_bundle(project, base_ref)
-            if dirty_publication is None:
-                raise ValueError(
-                    "dirty_worktree_snapshot requires MCP_AGENT_SOURCE_ROOT managed source storage"
+        with managed_source_admission(project, create=True) if source_ref else nullcontext():
+            if normalized_source_mode == "dirty_worktree_snapshot":
+                dirty_publication = ensure_dirty_worktree_review_bundle(project, base_ref)
+                if dirty_publication is None:
+                    raise ValueError(
+                        "dirty_worktree_snapshot requires MCP_AGENT_SOURCE_ROOT managed source storage"
+                    )
+                managed_source_sha256 = dirty_publication.sha256
+                source_ref = dirty_publication.snapshot_ref
+                source_tree_sha = dirty_publication.tree_sha
+            else:
+                publication = ensure_managed_source_bundle(project, base_ref)
+                managed_source_sha256 = publication.sha256 if publication else None
+            if base_ref:
+                record_task_delivery_contract(
+                    project=project,
+                    task_id=task_id,
+                    base_ref=base_ref,
+                    allowed_files=parsed_allowed,
+                    forbidden_files=parsed_forbidden,
+                    required_checks=parsed_checks,
                 )
-            managed_source_sha256 = dirty_publication.sha256
-            source_ref = dirty_publication.snapshot_ref
-            source_tree_sha = dirty_publication.tree_sha
-        else:
-            publication = ensure_managed_source_bundle(project, base_ref)
-            managed_source_sha256 = publication.sha256 if publication else None
-        if base_ref:
-            record_task_delivery_contract(
+
+            return _write_agent_task(
+                # Script transport (sh + stdin), NOT run_project_command: the
+                # generated command is a multi-line heredoc script that
+                # shlex.split() would shred (live: mkdir saw 'cat', '>', 'JEOF'
+                # as separate argv entries). execute_project_script pipes it
+                # verbatim to a bare `sh` -- same shape, correct semantics.
+                lambda p, s: _server_client().execute_project_script(p, s),
                 project=project,
                 task_id=task_id,
-                base_ref=base_ref,
+                agent=agent,
+                task=task,
+                scope=scope,
                 allowed_files=parsed_allowed,
                 forbidden_files=parsed_forbidden,
                 required_checks=parsed_checks,
+                acceptance_criteria=parsed_acceptance,
+                commit_message=commit_message,
+                constraints=constraints,
+                worktree_path=worktree_path,
+                base_ref=base_ref,
+                managed_source_sha256=managed_source_sha256,
+                source_mode=normalized_source_mode,
+                source_ref=source_ref,
+                source_tree_sha=source_tree_sha,
+                workflow_phase=workflow_phase,
             )
-
-        return _write_agent_task(
-            # Script transport (sh + stdin), NOT run_project_command: the
-            # generated command is a multi-line heredoc script that
-            # shlex.split() would shred (live: mkdir saw 'cat', '>', 'JEOF'
-            # as separate argv entries). execute_project_script pipes it
-            # verbatim to a bare `sh` -- same shape, correct semantics.
-            lambda p, s: _server_client().execute_project_script(p, s),
-            project=project,
-            task_id=task_id,
-            agent=agent,
-            task=task,
-            scope=scope,
-            allowed_files=parsed_allowed,
-            forbidden_files=parsed_forbidden,
-            required_checks=parsed_checks,
-            acceptance_criteria=parsed_acceptance,
-            commit_message=commit_message,
-            constraints=constraints,
-            worktree_path=worktree_path,
-            base_ref=base_ref,
-            managed_source_sha256=managed_source_sha256,
-            source_mode=normalized_source_mode,
-            source_ref=source_ref,
-            source_tree_sha=source_tree_sha,
-            workflow_phase=workflow_phase,
-        )
 
     return run_tool(
         tool="write_agent_task",
