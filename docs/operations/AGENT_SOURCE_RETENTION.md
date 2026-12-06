@@ -13,6 +13,12 @@ is an internal, bounded inventory primitive. It derives paths from
 as a public mutation tool. It observes one project, scanning both tasks and
 archive metadata. Both base_ref and source_ref are protected, even for
 terminal tasks; state alone is not proof that delivery or replay is finished.
+The scan additionally pins exact base refs from trusted control-plane
+`delivery-contract.json` records in `MCP_TASK_CANDIDATE_ROOT`, even when
+worker state is absent. Project and task identities, hashed directory names,
+contract version and commit syntax must match. Unknown, incomplete or unsafe
+records and an unavailable delivery root suppress review candidates. The
+shared entry and metadata budgets include this store.
 
 Defaults: age threshold 30 days, at most 10,000 directory entries, 64 review
 candidates (oldest first), 1 MiB per task record and 32 MiB total metadata.
@@ -27,7 +33,8 @@ The source project directory inode is the lock object. No persistent lock
 file is created or unlinked. Committed and dirty publishers, the task
 writer from publication through task/delivery metadata persistence, the
 worker's private digest-verified copy, managed candidate cloning and
-materialization, and orphan delivery proof take shared admission. The
+materialization, orphan delivery proof, trusted delivery-contract persistence,
+archive moves and trusted retry persistence take shared admission. The
 inventory takes exclusive, nonblocking admission and scans the held
 directory descriptor. Legacy unconfigured source storage retains its
 normal no-op admission; it cannot be inventoried for retention. Contention
@@ -36,9 +43,13 @@ or replacement of the directory itself.
 
 A complete scan means only that bounded observations completed under this
 cooperative admission; it is not an atomic snapshot of all pin stores.
-Task pin transfers, historical/unupdated workers, external consumers,
-candidate origins and archived replay evidence still require independent
-proof. A managed candidate may keep a bundle as its origin even after the
+Archive and retry script dispatch holds the source admission until the
+synchronous response returns; a lost acknowledgement or older worker still
+requires independent reconciliation before destructive maintenance. Trusted
+retry remains disabled without the existing supervisor-owned seed and
+never-submitted proof. Historical/unupdated workers, external consumers,
+candidate origins, dirty-source digest pins, and archived replay evidence
+still require independent proof. A managed candidate may keep a bundle as its origin even after the
 initial clone completed. Shared admission also does not serialize different
 publishers; the existing digest validation is not weakened.
 The reported review candidates are **not eligible for deletion**.

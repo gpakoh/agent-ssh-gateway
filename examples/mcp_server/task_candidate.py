@@ -719,14 +719,17 @@ def record_task_delivery_contract(
         "required_checks": checks,
         "created_at": datetime.now(UTC).isoformat(),
     }
-    with _candidate_root_lock():
-        path = _candidate_task_dir(project, task_id) / CONTRACT_FILENAME
-        if path.exists() or path.is_symlink():
-            existing = _read_json(path)
-            if _contract_semantics(existing) != _contract_semantics(desired):
-                raise CandidateError("task delivery contract is immutable")
-            return existing
-        _atomic_write_json(path, desired)
+    try:
+        with managed_source_admission(project, create=True), _candidate_root_lock():
+            path = _candidate_task_dir(project, task_id) / CONTRACT_FILENAME
+            if path.exists() or path.is_symlink():
+                existing = _read_json(path)
+                if _contract_semantics(existing) != _contract_semantics(desired):
+                    raise CandidateError("task delivery contract is immutable")
+                return existing
+            _atomic_write_json(path, desired)
+    except ManagedSourceBundleError as exc:
+        raise CandidateError(str(exc), code="SOURCE_UNAVAILABLE", retryable=True) from exc
     return desired
 
 

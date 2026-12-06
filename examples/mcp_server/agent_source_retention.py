@@ -9,6 +9,7 @@ and trusted remote recoverability still require independent proof.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,12 @@ from examples.mcp_server.agent_source_lifecycle import (
     open_directory,
     source_directory_admission,
 )
-from examples.mcp_server.agent_tasks import resolve_task_source_contract, validate_task_id
+from examples.mcp_server.agent_tasks import (
+    resolve_task_source_contract,
+    validate_base_ref,
+    validate_task_id,
+)
+from examples.mcp_server.task_candidate import CONTRACT_FILENAME, CONTRACT_VERSION
 
 _BUNDLE_NAME = re.compile(r"([0-9a-f]{40}|[0-9a-f]{64})\.bundle")
 _MAX_TASK_BYTES = 1024 * 1024
@@ -72,33 +78,86 @@ class _Budget:
             raise _Incomplete("entry_budget_exhausted")
 
 
+def _read_metadata(fd: int, filename: str, budget: _Budget) -> dict:
+    meta_fd = os.open(
+        filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd
+    )
+    with os.fdopen(meta_fd, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise _Incomplete("unsafe_task_metadata")
+        limit = min(_MAX_TASK_BYTES, budget.metadata_left)
+        if before.st_size > limit:
+            raise _Incomplete("metadata_budget_exhausted")
+        raw = handle.read(limit + 1)
+        after = os.fstat(handle.fileno())
+        if len(raw) > limit or len(raw) != before.st_size or (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns
+        ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise _Incomplete("unstable_task_metadata")
+        budget.metadata_left -= len(raw)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise _Incomplete("invalid_task_metadata")
+    return data
+
+
 def _task_metadata(directory_fd: int, name: str, budget: _Budget) -> dict:
     validate_task_id(name)
     fd = os.open(name, _DIR_FLAGS, dir_fd=directory_fd)
     try:
-        meta_fd = os.open(
-            "task.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd
-        )
-        with os.fdopen(meta_fd, "rb") as handle:
-            before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                raise _Incomplete("unsafe_task_metadata")
-            limit = min(_MAX_TASK_BYTES, budget.metadata_left)
-            if before.st_size > limit:
-                raise _Incomplete("metadata_budget_exhausted")
-            raw = handle.read(limit + 1)
-            after = os.fstat(handle.fileno())
-            if len(raw) > limit or len(raw) != before.st_size or (
-                before.st_size, before.st_mtime_ns, before.st_ctime_ns
-            ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                raise _Incomplete("unstable_task_metadata")
-            budget.metadata_left -= len(raw)
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise _Incomplete("invalid_task_metadata")
-        return data
+        return _read_metadata(fd, "task.json", budget)
     finally:
         os.close(fd)
+
+
+def _delivery_pins(project: str, budget: _Budget, pins: set[str]) -> None:
+    """Read immutable control-plane contracts even if worker state is absent.
+
+    The hashed directory layout matches task_candidate._candidate_task_dir.
+    No delivery-state directories are created by the inventory. Missing
+    per-project records under an existing configured root mean no contracts;
+    a missing root or an incomplete task record is not evidence of absence.
+    """
+    raw = os.environ.get("MCP_TASK_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise _Incomplete("delivery_root_unconfigured")
+    project_key = "project-" + hashlib.sha256(project.encode("utf-8")).hexdigest()[:24]
+    with open_directory(Path(raw)) as root_fd:
+        try:
+            project_fd = os.open(project_key, _DIR_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            return
+        try:
+            with os.scandir(project_fd) as entries:
+                for entry in entries:
+                    budget.entry()
+                    if not re.fullmatch(r"task-[0-9a-f]{24}", entry.name):
+                        raise _Incomplete("unknown_delivery_record")
+                    task_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=project_fd)
+                    try:
+                        contract = _read_metadata(task_fd, CONTRACT_FILENAME, budget)
+                    finally:
+                        os.close(task_fd)
+                    task_id = contract.get("task_id")
+                    if not isinstance(task_id, str):
+                        raise _Incomplete("invalid_delivery_identity")
+                    validate_task_id(task_id)
+                    expected = "task-" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:24]
+                    if (
+                        type(contract.get("version")) is not int
+                        or contract["version"] != CONTRACT_VERSION
+                        or contract.get("project") != project
+                        or entry.name != expected
+                    ):
+                        raise _Incomplete("invalid_delivery_identity")
+                    ref = contract.get("base_ref")
+                    validate_base_ref(ref)
+                    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{40}", ref):
+                        raise _Incomplete("unknown_delivery_source")
+                    pins.add(ref)
+        finally:
+            os.close(project_fd)
 
 
 def inventory_source_retention(
@@ -137,6 +196,7 @@ def inventory_source_retention(
                             if not ref:
                                 raise _Incomplete("unknown_task_source")
                             pins.add(ref.lower())
+            _delivery_pins(project, budget, pins)
             with os.scandir(source_fd) as entries:
                 for entry in entries:
                     budget.entry()

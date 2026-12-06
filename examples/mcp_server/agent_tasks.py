@@ -22,6 +22,10 @@ from examples.mcp_server.agent_paths import (
     task_dir,
     task_tasks_dir,
 )
+from examples.mcp_server.agent_source_lifecycle import (
+    SourceLifecycleError,
+    source_directory_admission,
+)
 
 TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{10,120}$")
 FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
@@ -1180,7 +1184,11 @@ def archive_agent_task(run_script, *, project: str, task_id: str) -> dict[str, A
             'mv -T -- "$src" "$dst" || exit 47',
         ]
     )
-    result = run_script(project, script)
+    try:
+        with source_directory_admission(project, create=True):
+            result = run_script(project, script)
+    except SourceLifecycleError as exc:
+        return {"stdout": "", "stderr": str(exc), "exit_code": 1, "code": "WORKSPACE_CONTENDED"}
     exit_code = result.get("exit_code")
     if exit_code == 44:
         return {"stdout": f"task {task_id} not found", "stderr": "", "exit_code": 1}
@@ -4035,7 +4043,11 @@ def prepare_agent_task_retry(
     ]
     for target, content in files.items():
         parts.append(_encoded_write(target, content))
-    result = run_script(project, "\n".join(parts) + "\n")
+    try:
+        with source_directory_admission(project, create=True):
+            result = run_script(project, "\n".join(parts) + "\n")
+    except SourceLifecycleError as exc:
+        return {"stdout": "", "stderr": str(exc), "exit_code": 1, "code": "WORKSPACE_CONTENDED"}
     exit_code = int(result.get("exit_code", 1))
     if exit_code == 0:
         return {
