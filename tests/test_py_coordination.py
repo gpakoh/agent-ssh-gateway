@@ -1720,7 +1720,7 @@ async def test_lowlevel_timeline_uses_documented_page_endpoint_only(monkeypatch)
             owner="gpakoh", repo="agent-ssh-gateway", number=42,
         )
         assert "/repos/{owner}/{repo}/issues/{number}/timeline" in ALLOWED_ENDPOINTS
-        assert "/repos/{owner}/{repo}/issues/{number}/comments" not in ALLOWED_ENDPOINTS
+        assert "/repos/{owner}/{repo}/issues/{number}/comments" in ALLOWED_ENDPOINTS
         for kwargs in ({"page": 0}, {"page": True}, {"limit": 51}, {"number": -1}):
             with pytest.raises(ValueError):
                 await client.list_issue_timeline(

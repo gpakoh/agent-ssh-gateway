@@ -47,6 +47,7 @@ from examples.mcp_client_remote.fleet.shared import (
     classify_gitea_issue,
     list_confirmed_gitea_issues,
     list_pagination_meta,
+    minimize_issue_comment_payload,
     minimize_issue_payload,
     validate_repo_owner_or_name,
     validate_repo_path,
@@ -2313,6 +2314,91 @@ async def gitea_get_issue(owner: str, repo: str, issue_number: int) -> dict[str,
     except Exception as exc:
         return _remote_api_error("gitea_get_issue", "gitea", exc)
     return tool_success("gitea_get_issue", result=data, source="gitea")
+
+
+async def gitea_list_issue_comments(
+    owner: str,
+    repo: str,
+    issue_number: int,
+    page: int = 1,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """List one bounded page of comments for an actual Gitea issue (not a PR)."""
+    tool = "gitea_list_issue_comments"
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    for field, value, max_value in (
+        ("issue_number", issue_number, None),
+        ("page", page, None),
+        ("limit", limit, gitea_client.MAX_LIMIT),
+    ):
+        try:
+            gitea_client._validate_positive_int(value, field)
+            if max_value is not None and value > max_value:
+                raise ValueError(f"{field} must be <= {max_value}")
+            if field == "page":
+                validate_pagination(value, field, max_value=500)
+        except ValueError as exc:
+            details: dict[str, Any] = {"field": field}
+            if field == "limit":
+                details["min_value"] = 1
+                details["max_value"] = gitea_client.MAX_LIMIT
+            if field in {"page", "issue_number"}:
+                details["min_value"] = 1
+            return tool_error(
+                tool=tool,
+                code="INVALID_INPUT",
+                message=str(exc),
+                retryable=False,
+                details=details,
+                source="gitea",
+            )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
+    try:
+        async with _server_gitea_client()(token) as client:
+            issue = await client.get_issue(owner, repo, issue_number)
+            if not isinstance(issue, dict) or type(issue.get("number")) is not int or issue["number"] != issue_number:
+                return tool_error(
+                    tool=tool,
+                    code="REMOTE_SCHEMA_INVALID",
+                    message="Gitea returned an issue with unverifiable identity",
+                    source="gitea",
+                )
+            if classify_gitea_issue(issue) != "issue":
+                return tool_error(
+                    tool=tool,
+                    code="POLICY_DENIED",
+                    message="Issue comments are only supported for Gitea issues, not pull requests",
+                    source="gitea",
+                )
+            raw = await client.list_issue_comments(owner, repo, issue_number, page=page, limit=limit)
+            if not isinstance(raw, list) or len(raw) > limit:
+                raise ValueError("Gitea issue comments response violates page contract")
+            items = [minimize_issue_comment_payload(item) for item in raw]
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
+    meta = {"page": page, "per_page": limit, "truncated": len(raw) >= limit}
+    return tool_success(
+        tool,
+        result={
+            "owner": owner,
+            "repo": repo,
+            "issue_number": issue_number,
+            "items": items,
+            "count": len(items),
+            **meta,
+            "order": "ascending_upstream",
+            "snapshot_consistent": False,
+        },
+        source="gitea",
+    )
 
 
 def _issue_is_pull_request(issue: dict[str, Any]) -> bool:
@@ -9202,6 +9288,7 @@ def register_all() -> None:
     register_tool("gitea_get_file")(gitea_get_file)
     register_tool("gitea_list_issues")(gitea_list_issues)
     register_tool("gitea_get_issue")(gitea_get_issue)
+    register_tool("gitea_list_issue_comments")(gitea_list_issue_comments)
     register_tool("gitea_close_issue")(gitea_close_issue)
     register_tool("gitea_reopen_issue")(gitea_reopen_issue)
     register_tool("gitea_list_pull_requests")(gitea_list_pull_requests)
