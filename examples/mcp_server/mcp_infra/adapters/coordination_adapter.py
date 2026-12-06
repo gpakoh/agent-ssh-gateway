@@ -535,7 +535,10 @@ async def _mutate(
 
 
 async def coord_reply(project: str, issue_number: int, message: str, request_key: str) -> dict[str, Any]:
-    """Append a response without changing the coordination state."""
+    """Append a response to a registered coordination Issue without changing state.
+
+    This is the agent comment-write path; raw Gitea comment creation is intentionally not exposed.
+    """
     return await _mutate("coord_reply", project, issue_number, message, request_key, "message")
 
 
