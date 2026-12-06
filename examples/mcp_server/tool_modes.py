@@ -119,6 +119,7 @@ TOOL_NAMES_BY_MODE: dict[ToolMode, set[str]] = {
         "gitea_get_file",
         "gitea_list_issues",
         "gitea_get_issue",
+        "gitea_list_issue_comments",
         "coord_inbox",
         "coord_board",
         "coord_open",

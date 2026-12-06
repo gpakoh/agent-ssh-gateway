@@ -173,6 +173,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "gitea_get_file": ["mcp:repo"],
     "gitea_list_issues": ["mcp:repo"],
     "gitea_get_issue": ["mcp:repo"],
+    "gitea_list_issue_comments": ["mcp:repo"],
     "gitea_list_pull_requests": ["mcp:repo"],
     "gitea_get_pull_request": ["mcp:repo"],
     "gitea_get_branch_protection": ["mcp:repo"],

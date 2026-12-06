@@ -88,6 +88,7 @@ ALLOWED_ENDPOINTS = frozenset(
         "/repos/{owner}/{repo}/issues",
         "/repos/{owner}/{repo}/issues/{number}",
         "/repos/{owner}/{repo}/issues/{number}/timeline",
+        "/repos/{owner}/{repo}/issues/{number}/comments",
         "/repos/{owner}/{repo}/pulls",
         "/repos/{owner}/{repo}/pulls/{number}",
         "/repos/{owner}/{repo}/actions/runs",
@@ -1387,6 +1388,29 @@ class GiteaClient:
             params={"limit": limit, "page": page},
             owner=owner, repo=repo, number=number,
         )
+
+    async def list_issue_comments(
+        self, owner: str, repo: str, number: int, *, page: int = 1, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Return one bounded page of issue comments in stable upstream order.
+
+        Gitea's issue comments endpoint accepts page/limit. Callers must treat
+        a full page as possibly truncated and request the next page explicitly.
+        No snapshot guarantee is claimed across concurrent mutations.
+        """
+        limit = _validate_positive_int(limit, "limit")
+        if limit > MAX_LIMIT:
+            raise ValueError(f"limit must be <= {MAX_LIMIT}")
+        page = _validate_positive_int(page, "page")
+        number = _validate_positive_int(number, "number")
+        data = await self._get(
+            "/repos/{owner}/{repo}/issues/{number}/comments",
+            params={"page": page, "limit": limit},
+            owner=owner, repo=repo, number=number,
+        )
+        if not isinstance(data, list) or len(data) > limit or any(not isinstance(item, dict) for item in data):
+            raise ValueError("Gitea issue comments response violates page contract")
+        return data
 
     async def create_coord_issue(self, owner: str, repo: str, *, title: str, body: str) -> dict[str, Any]:
         return await self._post_coord(

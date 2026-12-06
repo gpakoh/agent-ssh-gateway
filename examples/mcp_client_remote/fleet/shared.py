@@ -250,6 +250,35 @@ def minimize_issue_payload(data: dict[str, Any], *, provider: str) -> dict[str, 
     return result
 
 
+def minimize_issue_comment_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Return compact issue-comment metadata without embedded user PII or noise."""
+    if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] < 1:
+        raise ValueError("Gitea comment has invalid identity")
+    for field in ("body", "created_at", "updated_at", "html_url"):
+        value = data.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"Gitea comment has invalid {field}")
+    user = data.get("user")
+    if user is not None and (not isinstance(user, dict) or not isinstance(user.get("login"), str)):
+        raise ValueError("Gitea comment has invalid user")
+    result: dict[str, Any] = {
+        "id": data["id"],
+        "user": {"login": user["login"]} if user is not None else None,
+        "created_at": data.get("created_at"),
+        "updated_at": data.get("updated_at"),
+    }
+    body = data.get("body")
+    if body:
+        result["body"], result["body_truncated"] = _truncate_body(body)
+    else:
+        result["body"] = body if body == "" else None
+        result["body_truncated"] = False
+    html_url = data.get("html_url")
+    if html_url:
+        result["html_url"] = html_url
+    return result
+
+
 def remote_api_error(tool: str, source: str, exc: Exception) -> dict[str, Any]:
     """Mirrors examples/mcp_server/server.py's _remote_api_error for the same
     GiteaClient/GitHubClient exception vocabulary (ValueError for bad

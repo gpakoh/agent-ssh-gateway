@@ -21,11 +21,13 @@ from .shared import (
     get_fleet_env,
     list_confirmed_gitea_issues,
     list_pagination_meta,
+    minimize_issue_comment_payload,
     minimize_issue_payload,
     minimize_repo_payload,
     normalize_list_response,
     remote_api_error,
     tool_success,
+    validate_repo_owner_or_name,
 )
 
 INTERNAL_PORT = 8782
@@ -134,6 +136,50 @@ async def gitea_get_issue(
     except Exception as exc:
         return remote_api_error("gitea_get_issue", "gitea", exc)
     return tool_success("gitea_get_issue", data, source="gitea")
+
+
+@mcp.tool()
+async def gitea_list_issue_comments(
+    owner: str,
+    repo: str,
+    issue_number: int,
+    page: int = 1,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """List one bounded page of comments for a Gitea issue (not a PR)."""
+    try:
+        validate_repo_owner_or_name(owner, label="owner")
+        validate_repo_owner_or_name(repo, label="repo")
+        for field, value, maximum in (("issue_number", issue_number, None), ("page", page, 500), ("limit", limit, 50)):
+            if type(value) is not int or value < 1 or (maximum is not None and value > maximum):
+                raise ValueError(f"Invalid {field}")
+        async with _get_client() as client:
+            issue = await client.get_issue(owner, repo, issue_number)
+            if not isinstance(issue, dict) or type(issue.get("number")) is not int or issue["number"] != issue_number:
+                raise ValueError("Gitea returned an issue with unverifiable identity")
+            if classify_gitea_issue(issue) != "issue":
+                return remote_api_error(
+                    "gitea_list_issue_comments",
+                    "gitea",
+                    ValueError("Issue comments are only supported for Gitea issues, not pull requests"),
+                )
+            raw = await client.list_issue_comments(owner, repo, issue_number, page=page, limit=limit)
+            if not isinstance(raw, list) or len(raw) > limit:
+                raise ValueError("Gitea issue comments response violates page contract")
+            data = normalize_list_response(
+                [minimize_issue_comment_payload(item) for item in raw],
+                meta={
+                    "page": page,
+                    "per_page": limit,
+                    "truncated": len(raw) >= limit,
+                    "issue_number": issue_number,
+                    "order": "ascending_upstream",
+                    "snapshot_consistent": False,
+                },
+            )
+    except Exception as exc:
+        return remote_api_error("gitea_list_issue_comments", "gitea", exc)
+    return tool_success("gitea_list_issue_comments", data, source="gitea")
 
 
 @mcp.tool()

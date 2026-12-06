@@ -651,6 +651,7 @@ gitea_list_commit_statuses = remote.gitea_list_commit_statuses
 gitea_get_file = remote.gitea_get_file
 gitea_list_issues = remote.gitea_list_issues
 gitea_get_issue = remote.gitea_get_issue
+gitea_list_issue_comments = remote.gitea_list_issue_comments
 gitea_close_issue = remote.gitea_close_issue
 gitea_reopen_issue = remote.gitea_reopen_issue
 gitea_list_pull_requests = remote.gitea_list_pull_requests
