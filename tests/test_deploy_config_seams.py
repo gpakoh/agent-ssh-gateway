@@ -2971,6 +2971,23 @@ class TestMcpServerBuildMetadataCacheBoundary:
         ):
             assert build_sha > text.index(marker), marker
 
+    @pytest.mark.parametrize("dockerfile", [GATEWAY_DOCKERFILE, MCP_SERVER_DOCKERFILE, SSHD_DOCKERFILE])
+    def test_volatile_args_and_env_follow_every_filesystem_layer(self, dockerfile):
+        text = dockerfile.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        layers = [
+            i for i, line in enumerate(lines)
+            if line.startswith(("RUN ", "COPY ", "ADD "))
+        ]
+        for name in ("BUILD_SHA", "BUILD_TIME"):
+            args = [i for i, line in enumerate(lines) if line.startswith(f"ARG {name}")]
+            envs = [
+                i for i, line in enumerate(lines)
+                if line.startswith("ENV ") and (name + "=${" + name + "}") in line
+            ]
+            assert len(args) == len(envs) == 1, (dockerfile.name, name)
+            assert max(layers) < args[0] < envs[0], (dockerfile.name, name)
+
     def test_build_metadata_remains_in_final_image(self):
         text = MCP_SERVER_DOCKERFILE.read_text(encoding="utf-8")
         assert "ENV BUILD_SHA=${BUILD_SHA}" in text

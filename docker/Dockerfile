@@ -2,12 +2,6 @@
 FROM python:3.12-slim
 LABEL description="agent-ssh-gateway — SSH control plane"
 
-ARG BUILD_SHA
-ARG BUILD_TIME
-
-ENV BUILD_SHA=${BUILD_SHA}
-ENV BUILD_TIME=${BUILD_TIME}
-
 # Security: Install only necessary packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -72,6 +66,13 @@ USER appuser
 # Build-time proof: non-root can import locked dependencies and create files
 # only in explicitly writable image directories, before any image is published.
 RUN python -c "import fastapi, tempfile; [tempfile.TemporaryFile(dir=d).close() for d in ('/app/ssh_keys', '/app/logs', '/app/data')]"
+
+# Volatile provenance belongs after every RUN/COPY, including build smoke.
+# ARG values also affect subsequent RUN cache keys, even before ENV.
+ARG BUILD_SHA
+ARG BUILD_TIME
+ENV BUILD_SHA=${BUILD_SHA}
+ENV BUILD_TIME=${BUILD_TIME}
 
 # Security: Read-only filesystem (except /tmp and /app/logs)
 VOLUME ["/tmp", "/app/logs", "/app/data"]
