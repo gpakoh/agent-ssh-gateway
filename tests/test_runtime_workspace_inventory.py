@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from examples.mcp_server.agent_paths import project_state_key
+from examples.mcp_server.runtime_workspace_inventory import inventory_runtime_workspaces
+
+PROJECT = "agent-ssh-gateway"
+TASK = "runtime-restore-20261207"
+BASE = "a" * 40
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    work = tmp_path / "workspaces"
+    delivery = tmp_path / "delivery"
+    verifier = tmp_path / "verifier"
+    for key, path in (
+        ("MCP_AGENT_STATE_ROOT", state),
+        ("MCP_AGENT_WORKSPACE_ROOT", work),
+        ("MCP_TASK_CANDIDATE_ROOT", delivery),
+        ("MCP_VERIFIER_ROOT", verifier),
+    ):
+        path.mkdir()
+        monkeypatch.setenv(key, str(path))
+    key = project_state_key(PROJECT)
+    workspace = work / key / TASK
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / ".git" / "HEAD").write_text(BASE + "\n")
+    for folder in ("tasks", "archive"):
+        (state / key / folder).mkdir(parents=True)
+    return state / key, workspace, delivery, verifier
+
+
+def write_task(state: Path, folder="archive", **updates):
+    path = state / folder / TASK
+    path.mkdir()
+    data = {"task_id": TASK, "base_ref": BASE, **updates}
+    (path / "task.json").write_text(json.dumps(data))
+    return path
+
+
+def trusted_task(delivery: Path, **binding_updates):
+    project_key = hashlib.sha256(PROJECT.encode()).hexdigest()[:24]
+    task_key = hashlib.sha256(TASK.encode()).hexdigest()[:24]
+    path = delivery / ("project-" + project_key) / ("task-" + task_key)
+    path.mkdir(parents=True)
+    identity = {"version": 1, "project": PROJECT, "task_id": TASK}
+    (path / "delivery-contract.json").write_text(json.dumps({**identity, "base_ref": BASE}))
+    binding = {**identity, "attempt_id": "b" * 32, "fingerprint": "fingerprint", "job_id": "job-id", **binding_updates}
+    (path / "attempt-binding.json").write_text(json.dumps(binding))
+    return path
+
+
+def test_missing_state_is_preserved_and_git_head_observed(roots):
+    _, workspace, _, _ = roots
+    result = inventory_runtime_workspaces(PROJECT)
+    assert result.scan_complete
+    assert len(result.workspaces) == 1
+    row = result.workspaces[0]
+    assert row.head == BASE
+    assert row.inode == workspace.stat().st_ino
+    assert row.reason == "missing_task_state"
+    assert not row.deletion_authorized
+    assert not result.deletion_authorized
+
+
+def test_current_and_archive_are_distinct(roots):
+    state, _, _, _ = roots
+    write_task(state, "tasks")
+    assert inventory_runtime_workspaces(PROJECT).workspaces[0].reason == "current_task_state"
+    write_task(state)
+    assert inventory_runtime_workspaces(PROJECT).workspaces[0].reason == "ambiguous_task_state"
+
+
+def test_archived_without_receipt_is_not_delivery(roots):
+    state, _, delivery, _ = roots
+    write_task(state)
+    trusted_task(delivery)
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.state_location == "archive"
+    assert row.base_ref == row.source_ref == BASE
+    assert row.attempt_id == "b" * 32
+    assert row.delivery_head is None
+    assert row.reason == "missing_delivery_receipt"
+    assert not row.deletion_authorized
+
+
+def test_unbound_attempt_is_protected(roots):
+    state, _, delivery, _ = roots
+    write_task(state)
+    trusted_task(delivery, job_id=None)
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.reason == "unbound_attempt"
+    assert not row.deletion_authorized
+
+
+def test_untrusted_receipt_cannot_claim_delivery(roots):
+    state, _, delivery, _ = roots
+    write_task(state)
+    task = trusted_task(delivery)
+    attempt = hashlib.sha256(("b" * 32).encode()).hexdigest()[:24]
+    record = task / ("attempt-" + attempt)
+    record.mkdir()
+    (record / "candidate-receipt.json").write_text(json.dumps({
+        "version": 1, "project": PROJECT, "task_id": TASK, "attempt_id": "b" * 32,
+        "candidate_head_sha": "c" * 40, "checks_verified": True,
+    }))
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.reason == "unverified_delivery_receipt"
+    assert row.delivery_head is None
+
+
+def test_drift_and_symbolic_head_are_protected(roots):
+    state, workspace, _, _ = roots
+    write_task(state)
+    head = workspace / ".git" / "HEAD"
+    head.write_text("c" * 40 + "\n")
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.reason == "workspace_head_differs_from_source"
+    head.write_text("ref: refs/heads/feature/recovery\n")
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.reason == "symbolic_head_requires_review"
+    assert row.branch == "feature/recovery"
+    assert row.head is None
+
+
+def test_symlink_head_and_workspace_are_not_followed(roots, tmp_path):
+    _, workspace, _, _ = roots
+    outside = tmp_path / "outside"
+    outside.write_text("e" * 40)
+    head = workspace / ".git" / "HEAD"
+    head.unlink()
+    head.symlink_to(outside)
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.head is None
+    assert not row.deletion_authorized
+    (workspace.parent / "another-task-20261207").symlink_to(workspace, target_is_directory=True)
+    rows = inventory_runtime_workspaces(PROJECT).workspaces
+    assert len(rows) == 2
+    assert all(r.head is None for r in rows)
+
+
+def test_incomplete_metadata_is_not_missing(roots):
+    state, _, _, _ = roots
+    (state / "archive" / TASK).mkdir()
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.reason != "missing_task_state"
+    assert not row.deletion_authorized
+
+
+def test_entry_limit_fails_closed(roots):
+    _, workspace, _, _ = roots
+    (workspace.parent / "another-task-20261207").mkdir()
+    result = inventory_runtime_workspaces(PROJECT, max_entries=1)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "entry_budget_exhausted"
+    assert result.workspaces == ()
+
+
+def test_aggregate_metadata_budget_is_incomplete(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_MAX_METADATA", 40)
+    result = inventory.inventory_runtime_workspaces(PROJECT)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "metadata_budget_exhausted"
+    assert result.workspaces == ()
+    assert not result.deletion_authorized
+
+
+def test_oversized_metadata_file_is_preserved(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_MAX_FILE", 40)
+    result = inventory.inventory_runtime_workspaces(PROJECT)
+    assert result.scan_complete
+    assert result.workspaces[0].reason == "metadata_file_limit_exceeded"
+    assert not result.workspaces[0].deletion_authorized
+
+
+def test_verifier_lock_observation_never_creates_or_unlinks_marker(roots):
+    import fcntl
+
+    from examples.mcp_server.verifier_storage import verifier_project_root
+
+    _, workspace, _, _ = roots
+    verifier = Path(verifier_project_root(str(workspace)))
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.verifier_lock == "absent"
+    assert not verifier.exists()
+
+    verifier.mkdir()
+    lock = verifier / ".sync.lock"
+    assert inventory_runtime_workspaces(PROJECT).workspaces[0].verifier_lock == "missing_lock"
+    assert not lock.exists()
+    lock.touch()
+    identity = lock.stat().st_ino
+
+    with lock.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+        assert row.verifier_lock == "busy"
+        assert not row.deletion_authorized
+
+    row = inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.verifier_lock == "idle_observed"
+    assert not row.deletion_authorized
+    assert lock.stat().st_ino == identity
+
+
+def test_metadata_budget_is_shared_across_workspaces(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    other = workspace.parent / "another-task-20261207"
+    (other / ".git").mkdir(parents=True)
+    (other / ".git" / "HEAD").write_text(BASE + "\n")
+    monkeypatch.setattr(inventory, "_MAX_METADATA", 81)
+    result = inventory.inventory_runtime_workspaces(PROJECT)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "metadata_budget_exhausted"
+    assert not result.deletion_authorized
+
+
+def test_absent_trusted_root_never_creates_it(roots):
+    _, _, delivery, _ = roots
+    delivery.rmdir()
+    result = inventory_runtime_workspaces(PROJECT)
+    assert not result.scan_complete
+    assert not delivery.exists()
