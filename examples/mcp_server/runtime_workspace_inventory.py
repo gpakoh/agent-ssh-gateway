@@ -105,14 +105,16 @@ def _optional_directory(path: Path) -> Iterator[int | None]:
         yield fd
 
 
-def _read(fd: int, name: str, budget: _Budget) -> bytes:
+def _read(fd: int, name: str, budget: _Budget, *, max_file: int | None = None) -> bytes:
+    if max_file is None:
+        max_file = _MAX_FILE
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
         before = os.fstat(stream.fileno())
-        limit = min(_MAX_FILE, budget.remaining)
+        limit = min(max_file, budget.remaining)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise _Unsafe("unsafe_metadata")
-        if before.st_size > _MAX_FILE:
+        if before.st_size > max_file:
             raise _Unsafe("metadata_file_limit_exceeded")
         if before.st_size > budget.remaining:
             raise _BudgetExhausted
@@ -539,6 +541,146 @@ def compare_runtime_workspace_tree(
 
 
 @dataclass(frozen=True)
+class WorkspaceIndexEvidence:
+    matches_reference: bool
+    reason: str
+    index_sha256: str | None = None
+    entries_observed: int = 0
+
+
+_MAX_INDEX_BYTES = 8 * 1024 * 1024
+
+
+def _index_entries(raw: bytes) -> dict[str, tuple[str, str]]:
+    """Parse only bounded SHA-1 index v2/v3 without extended flags.
+
+    Do not execute Git against the worker's config or object database.
+    Unknown index formats/extensions are deliberately retained for review.
+    """
+    import struct
+
+    if len(raw) < 32 or raw[:4] != b"DIRC" or hashlib.sha1(raw[:-20]).digest() != raw[-20:]:
+        raise _Unsafe("invalid_workspace_index")
+    version, count = struct.unpack_from(">II", raw, 4)
+    if version not in (2, 3):
+        raise _Unsafe("unsupported_index_version")
+    if count > _MAX_TREE_ENTRIES:
+        raise _Unsafe("index_entry_budget_exhausted")
+    end = len(raw) - 20
+    offset = 12
+    entries: dict[str, tuple[str, str]] = {}
+    previous: bytes | None = None
+    for _ in range(count):
+        start = offset
+        if start + 63 > end:
+            raise _Unsafe("invalid_workspace_index")
+        mode = struct.unpack_from(">I", raw, start + 24)[0]
+        oid = raw[start + 40:start + 60].hex()
+        flags = struct.unpack_from(">H", raw, start + 60)[0]
+        if flags & 0x3000:
+            raise _Unsafe("unmerged_workspace_index")
+        if flags & 0xC000:
+            raise _Unsafe("unsupported_index_flags")
+        name_end = raw.find(b"\0", start + 62, end)
+        if name_end < 0:
+            raise _Unsafe("invalid_workspace_index")
+        name = raw[start + 62:name_end]
+        path = os.fsdecode(name)
+        if (
+            not name or (previous is not None and name <= previous)
+            or (flags & 0xFFF) != min(len(name), 0xFFF)
+            or any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+            or mode not in (0o100644, 0o100755, 0o120000)
+        ):
+            raise _Unsafe("unsupported_index_entry")
+        offset = start + ((name_end + 1 - start + 7) // 8) * 8
+        if offset > end or any(raw[name_end:offset]):
+            raise _Unsafe("invalid_workspace_index")
+        entries[path] = (f"{mode:06o}", oid)
+        previous = name
+    # TREE is a derived cache, not staged content. Other extensions may carry
+    # split-index entries, conflict recovery data or unsupported state.
+    cache_seen = False
+    while offset < end:
+        if end - offset < 8:
+            raise _Unsafe("invalid_workspace_index")
+        signature = raw[offset:offset + 4]
+        size = struct.unpack_from(">I", raw, offset + 4)[0]
+        if signature != b"TREE" or cache_seen:
+            raise _Unsafe("unsupported_index_extension")
+        offset += 8 + size
+        if offset > end:
+            raise _Unsafe("invalid_workspace_index")
+        cache_seen = True
+    return entries
+
+
+def compare_runtime_workspace_index(
+    project: str, task_id: str, *, expected_head: str,
+    reference_manifest: dict[str, tuple[str, str, str]],
+) -> WorkspaceIndexEvidence:
+    """Compare staged paths/modes/blob IDs to the independently trusted tree."""
+    validate_task_id(task_id)
+    if not _SHA.fullmatch(expected_head):
+        raise ValueError("invalid expected workspace head")
+    digest = None
+    count = 0
+    try:
+        raw = managed_workspace_path(project, task_id)
+        if raw is None:
+            return WorkspaceIndexEvidence(False, "runtime_roots_unconfigured")
+        workspace = Path(raw)
+        if workspace.name != task_id or workspace.parent.name != project_state_key(project):
+            return WorkspaceIndexEvidence(False, "workspace_identity_mismatch")
+        budget = _Budget(remaining=_MAX_METADATA)
+        with open_directory(workspace.parent) as parent, _child(parent, task_id) as fd:
+            identity = os.fstat(fd)
+            if identity.st_dev != os.fstat(parent).st_dev:
+                raise _Unsafe("tree_cross_device")
+            initial_head = _head(fd, budget)
+            if initial_head[0] != expected_head:
+                raise _Unsafe("workspace_head_mismatch")
+            with _child(fd, ".git") as git_fd:
+                git_identity = os.fstat(git_fd)
+                if git_identity.st_dev != identity.st_dev:
+                    raise _Unsafe("tree_cross_device")
+                try:
+                    os.stat("index.lock", dir_fd=git_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise _Unsafe("workspace_index_locked")
+                index = _read(git_fd, "index", budget, max_file=_MAX_INDEX_BYTES)
+                digest = hashlib.sha256(index).hexdigest()
+                entries = _index_entries(index)
+                count = len(entries)
+                expected = {
+                    path: (mode, oid) for path, (mode, kind, oid) in reference_manifest.items()
+                    if kind == "blob"
+                }
+                if entries != expected:
+                    raise _Unsafe("workspace_index_differs_from_reference")
+                if (
+                    _read(git_fd, "index", budget, max_file=_MAX_INDEX_BYTES) != index
+                    or _stat_identity(os.stat(".git", dir_fd=fd, follow_symlinks=False))
+                    != _stat_identity(git_identity)
+                ):
+                    raise _Unsafe("workspace_index_changed")
+            if (
+                _stat_identity(os.stat(task_id, dir_fd=parent, follow_symlinks=False))
+                != _stat_identity(identity) or _head(fd, budget) != initial_head
+            ):
+                raise _Unsafe("workspace_identity_changed")
+        return WorkspaceIndexEvidence(True, "index_matches_reference_objects_unverified", digest, count)
+    except _Unsafe as exc:
+        return WorkspaceIndexEvidence(False, str(exc), digest, count)
+    except _BudgetExhausted:
+        return WorkspaceIndexEvidence(False, "metadata_budget_exhausted", digest, count)
+    except (OSError, ValueError, TypeError):
+        return WorkspaceIndexEvidence(False, "workspace_index_unavailable", digest, count)
+
+
+@dataclass(frozen=True)
 class WorkspaceReconciliation:
     project: str
     task_id: str
@@ -549,6 +691,7 @@ class WorkspaceReconciliation:
     workspace_head_reachable: bool | None = None
     delivery_head_reachable: bool | None = None
     tree: WorkspaceTreeEvidence | None = None
+    index: WorkspaceIndexEvidence | None = None
     deletion_authorized: bool = False
 
 
@@ -702,10 +845,16 @@ def reconcile_runtime_workspace(
                 if before.delivery_head is not None else None
             )
             tree = None
+            index = None
             if reachable:
+                manifest = _reference_manifest(root, before.head)
                 tree = compare_runtime_workspace_tree(
                     project, task_id, expected_head=before.head,
-                    reference_manifest=_reference_manifest(root, before.head),
+                    reference_manifest=manifest,
+                )
+                index = compare_runtime_workspace_index(
+                    project, task_id, expected_head=before.head,
+                    reference_manifest=manifest,
                 )
             # Do not publish even a negative ancestry observation if the
             # remote default or workspace identity changed during the scan.
@@ -722,11 +871,12 @@ def reconcile_runtime_workspace(
                 "delivery_head_not_in_remote_default"
                 if delivered is False else
                 tree.reason if tree is not None and not tree.matches_reference else
-                "remote_and_tree_observed_requires_git_metadata_and_lifecycle_proof"
+                index.reason if index is not None and not index.matches_reference else
+                "remote_tree_index_observed_requires_objects_and_lifecycle_proof"
             )
             return replace(
                 evidence, reason=reason, workspace_head_reachable=reachable,
-                delivery_head_reachable=delivered, tree=tree,
+                delivery_head_reachable=delivered, tree=tree, index=index,
             )
     except _Unsafe as exc:
         return replace(evidence, reason=str(exc))
