@@ -234,3 +234,34 @@ def test_absent_trusted_root_never_creates_it(roots):
     result = inventory_runtime_workspaces(PROJECT)
     assert not result.scan_complete
     assert not delivery.exists()
+
+
+def test_exact_observation_matches_inventory_and_binds_identity(roots):
+    from dataclasses import replace
+
+    from examples.mcp_server.runtime_workspace_inventory import (
+        observation_sha256,
+        observe_runtime_workspace,
+    )
+
+    state, _, delivery, _ = roots
+    write_task(state)
+    trusted_task(delivery)
+    row = observe_runtime_workspace(PROJECT, TASK)
+    assert row == inventory_runtime_workspaces(PROJECT).workspaces[0]
+    assert row.job_id == "job-id"
+    assert row.delivery_receipt_sha256 is None
+    assert not row.deletion_authorized
+    digest = observation_sha256(row)
+    assert digest == observation_sha256(replace(row, verifier_lock="busy"))
+    assert digest != observation_sha256(replace(row, job_id="other-job"))
+    assert digest != observation_sha256(replace(row, inode=0))
+    assert digest != observation_sha256(replace(row, delivery_receipt_sha256="f" * 64))
+
+
+def test_exact_observation_missing_workspace_is_not_authority(roots):
+    from examples.mcp_server.runtime_workspace_inventory import observe_runtime_workspace
+
+    row = observe_runtime_workspace(PROJECT, "missing-task-20261207")
+    assert row.head is None
+    assert not row.deletion_authorized

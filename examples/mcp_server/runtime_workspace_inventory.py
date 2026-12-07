@@ -68,7 +68,9 @@ class WorkspaceObservation:
     base_ref: str | None = None
     source_ref: str | None = None
     attempt_id: str | None = None
+    job_id: str | None = None
     delivery_head: str | None = None
+    delivery_receipt_sha256: str | None = None
     verifier_key: str | None = None
     verifier_lock: str = "unknown"
     reason: str = "unverifiable_workspace"
@@ -203,7 +205,7 @@ def _verifier_lock_state(key: str) -> str:
 
 def _delivery(
     root: int, project: str, task_id: str, base: str | None, budget: _Budget,
-) -> tuple[str | None, str | None, str]:
+) -> tuple[str | None, str | None, str | None, str | None, str]:
     project_dir = "project-" + hashlib.sha256(project.encode()).hexdigest()[:24]
     task_dir = "task-" + hashlib.sha256(task_id.encode()).hexdigest()[:24]
     try:
@@ -217,7 +219,7 @@ def _delivery(
                 or record.get("task_id") != task_id
                 for record in (contract, binding)
             ) or not base or contract.get("base_ref") != base:
-                return None, None, "delivery_identity_mismatch"
+                return None, None, None, None, "delivery_identity_mismatch"
             attempt = binding.get("attempt_id")
             fingerprint = binding.get("fingerprint")
             job = binding.get("job_id")
@@ -225,15 +227,15 @@ def _delivery(
                 not isinstance(attempt, str) or not _ATTEMPT.fullmatch(attempt)
                 or not isinstance(fingerprint, str) or not fingerprint
             ):
-                return None, None, "invalid_attempt_binding"
+                return None, None, None, None, "invalid_attempt_binding"
             if not isinstance(job, str) or not job:
-                return attempt, None, "unbound_attempt"
+                return attempt, None, None, None, "unbound_attempt"
             attempt_dir = "attempt-" + hashlib.sha256(attempt.encode()).hexdigest()[:24]
             try:
                 with _child(tfd, attempt_dir) as afd:
                     receipt = _json(afd, RECEIPT_FILENAME, budget)
             except FileNotFoundError:
-                return attempt, None, "missing_delivery_receipt"
+                return attempt, job, None, None, "missing_delivery_receipt"
             head = receipt.get("candidate_head_sha")
             if (
                 type(receipt.get("version")) is not int
@@ -248,10 +250,11 @@ def _delivery(
                 or not isinstance(head, str) or not _SHA.fullmatch(head)
                 or not verifier_receipt_is_trusted(receipt)
             ):
-                return attempt, None, "unverified_delivery_receipt"
-            return attempt, head, "delivery_observed_requires_remote_and_lease_proof"
+                return attempt, job, None, None, "unverified_delivery_receipt"
+            digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            return attempt, job, head, digest, "delivery_observed_requires_remote_and_lease_proof"
     except FileNotFoundError:
-        return None, None, "missing_trusted_task_state"
+        return None, None, None, None, "missing_trusted_task_state"
 
 
 def _observe(
@@ -282,7 +285,9 @@ def _observe(
             contract = resolve_task_source_contract(meta)
             base = contract["base_ref"]
             source = contract["source_ref"]
-            attempt, delivered, reason = _delivery(delivery, project, task_id, base, budget)
+            attempt, job, delivered, receipt_digest, reason = _delivery(
+                delivery, project, task_id, base, budget,
+            )
             if current is not None:
                 reason = "current_task_state"
             elif head is None:
@@ -291,12 +296,44 @@ def _observe(
                 reason = "workspace_head_differs_from_source"
             return replace(
                 observation, state_location=location, base_ref=base, source_ref=source,
-                attempt_id=attempt, delivery_head=delivered, reason=reason,
+                attempt_id=attempt, job_id=job, delivery_head=delivered,
+                delivery_receipt_sha256=receipt_digest, reason=reason,
             )
     except _Unsafe as exc:
         return WorkspaceObservation(task_id, reason=str(exc))
     except (OSError, ValueError, TypeError, RecursionError):
         return WorkspaceObservation(task_id)
+
+
+def observe_runtime_workspace(project: str, task_id: str) -> WorkspaceObservation:
+    """Observe one exact task without scanning other project workspaces."""
+    validate_task_id(task_id)
+    raw = managed_workspace_path(project, task_id)
+    tasks = Path(task_tasks_dir(project))
+    archive = Path(task_archive_dir(project))
+    delivery = os.environ.get("MCP_TASK_CANDIDATE_ROOT", "").strip()
+    if raw is None or not tasks.is_absolute() or not archive.is_absolute() or not delivery:
+        return WorkspaceObservation(task_id, reason="runtime_roots_unconfigured")
+    workspace = Path(raw)
+    try:
+        with (
+            open_directory(workspace.parent) as wfd,
+            _optional_directory(tasks) as active_fd,
+            _optional_directory(archive) as archive_fd,
+            open_directory(Path(delivery)) as delivery_fd,
+        ):
+            return _observe(
+                wfd, task_id, project, workspace, active_fd, archive_fd, delivery_fd, _Budget(),
+            )
+    except (OSError, ValueError, TypeError):
+        return WorkspaceObservation(task_id, reason="runtime_inventory_unavailable")
+
+
+def observation_sha256(observation: WorkspaceObservation) -> str:
+    """Bind the preview to identity evidence, not the transient lock probe."""
+    data = asdict(observation)
+    data.pop("verifier_lock")
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def inventory_runtime_workspaces(
