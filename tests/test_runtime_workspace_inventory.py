@@ -690,3 +690,152 @@ def test_index_rejects_symlink(index_reference, tmp_path):
     result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
     assert result.reason == "workspace_index_unavailable"
     assert not result.deletion_authorized
+
+
+def _runtime_ref(workspace, name, value):
+    path = workspace / ".git" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value)
+    return path
+
+
+def test_reconcile_refs_and_reflogs_reachable(index_reference, reference_history, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, first = index_reference
+    _, _, _, second, _ = reference_history
+    _runtime_ref(workspace, "refs/heads/local", first + "\n")
+    _runtime_ref(workspace, "packed-refs", "# pack-refs with: peeled fully-peeled sorted\n" + second + " refs/remotes/origin/master\n")
+    _runtime_ref(workspace, "refs/remotes/origin/HEAD", "ref: refs/remotes/origin/master\n")
+    _runtime_ref(workspace, "logs/HEAD", "0" * 40 + " " + first + " Test <test@example.invalid> 1 +0000\tcheckout\n")
+    _runtime_ref(workspace, "ORIG_HEAD", second + "\n")
+    _runtime_ref(workspace, "FETCH_HEAD", second + "\t\tbranch 'master'\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None
+    assert result.refs.all_commits_reachable is True
+    assert result.refs.commits_observed == 2
+    assert len(result.refs.metadata_sha256) == 64
+    assert not result.deletion_authorized
+
+
+def test_reconcile_retains_unique_ref_and_reflog(index_reference, reference_history, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, first = index_reference
+    _, _, _, _, divergent = reference_history
+    branch = _runtime_ref(workspace, "refs/heads/unpublished", divergent + "\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.index is not None and result.index.matches_reference
+    assert result.tree is not None and result.tree.matches_reference
+    assert result.refs is not None and result.refs.all_commits_reachable is False
+    assert result.reason == "local_ref_or_reflog_not_in_remote_default"
+    branch.unlink()
+    _runtime_ref(
+        workspace, "logs/HEAD",
+        divergent + " " + first + " Test <test@example.invalid> 1 +0000\treset\n",
+    )
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is False
+    assert not result.deletion_authorized
+
+
+def test_reconcile_preserves_shadowed_packed_ref(index_reference, reference_history, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, first = index_reference
+    _, _, _, _, divergent = reference_history
+    _runtime_ref(workspace, "refs/heads/local", first + "\n")
+    _runtime_ref(workspace, "packed-refs", divergent + " refs/heads/local\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is False
+    assert not result.deletion_authorized
+
+
+def test_reconcile_real_stash_and_missing_ref(index_reference, tmp_path):
+    import subprocess
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _ = index_reference
+    (reference / "file").write_bytes(b"unique stash contents\n")
+    subprocess.check_call(["git", "-C", str(reference), "stash", "push", "-m", "preserve"])
+    stash = subprocess.check_output(
+        ["git", "-C", str(reference), "rev-parse", "refs/stash"], text=True,
+    ).strip()
+    ref = _runtime_ref(workspace, "refs/stash", stash + "\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is False
+    ref.write_text("f" * 40 + "\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is None
+    assert result.reason == "ref_commit_unavailable_or_unsupported"
+    assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize(("name", "content", "reason"), [
+    ("refs/heads/x.lock", "", "workspace_ref_locked"),
+    ("refs/heads/x", "ref: refs/heads/x\n", "invalid_symbolic_ref"),
+    ("refs/heads/x", "ref: refs/heads/missing\n", "unresolved_symbolic_ref"),
+    ("logs/HEAD", "invalid log\n", "invalid_workspace_reflog"),
+    ("MERGE_HEAD", "", "workspace_git_operation_or_unsupported_layout"),
+    ("commondir", "../other\n", "workspace_git_operation_or_unsupported_layout"),
+])
+def test_reconcile_refs_fail_closed(index_reference, tmp_path, name, content, reason):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _ = index_reference
+    _runtime_ref(workspace, name, content)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is None
+    assert result.reason == reason
+    assert not result.deletion_authorized
+
+
+def test_reconcile_ref_budget_and_symlink(index_reference, tmp_path, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, first = index_reference
+    ref = _runtime_ref(workspace, "refs/heads/local", first + "\n")
+    monkeypatch.setattr(inventory, "_MAX_REF_FILES", 1)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "ref_file_budget_exhausted"
+    monkeypatch.setattr(inventory, "_MAX_REF_FILES", 2000)
+    ref.unlink()
+    ref.symlink_to(reference / ".git/HEAD")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "workspace_refs_unavailable"
+    assert not result.deletion_authorized
+
+
+def test_operator_cli_exact_task_is_read_only(index_reference, tmp_path, monkeypatch, capsys):
+    import sys
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _ = index_reference
+    monkeypatch.setattr(
+        sys, "argv",
+        ["inventory", "--project", PROJECT, "--task-id", TASK, "--config-dir", str(tmp_path)],
+    )
+    before = (workspace / ".git/index").read_bytes()
+    assert inventory.main() == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["task_id"] == TASK
+    assert data["refs"]["all_commits_reachable"] is True
+    assert data["deletion_authorized"] is False
+    assert (workspace / ".git/index").read_bytes() == before
+    (workspace / "unique.local").write_text("preserve")
+    assert inventory.main() == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "extra_workspace_entry"
+    assert (workspace / "unique.local").read_text() == "preserve"
+
+
+def test_operator_cli_rejects_missing_config(roots, monkeypatch):
+    import sys
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    monkeypatch.setattr(sys, "argv", ["inventory", "--project", PROJECT, "--task-id", TASK])
+    with pytest.raises(SystemExit) as exc:
+        inventory.main()
+    assert exc.value.code == 2
