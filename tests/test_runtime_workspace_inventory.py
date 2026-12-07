@@ -607,3 +607,86 @@ def test_reconcile_checks_delivery_ancestry_separately(reference_history, tmp_pa
     assert result.delivery_head_reachable is False
     assert result.reason == "delivery_head_not_in_remote_default"
     assert not result.deletion_authorized
+
+
+@pytest.fixture
+def index_reference(reference_history):
+    import subprocess
+
+    reference, workspace, first, _, _ = reference_history
+    subprocess.check_call(["git", "-C", str(reference), "checkout", "--detach", first])
+    subprocess.check_call(["git", "-C", str(reference), "update-index", "--index-version=2"])
+    (workspace / ".git/index").write_bytes((reference / ".git/index").read_bytes())
+    return reference, workspace, first
+
+
+def test_reconcile_checks_actual_git_index(index_reference, tmp_path):
+    import subprocess
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _ = index_reference
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.index is not None and result.index.matches_reference
+    assert result.index.entries_observed == 1
+    assert result.tree is not None and result.tree.matches_reference
+    assert not result.deletion_authorized
+
+    # Stage unique bytes without touching the runtime workspace's file.
+    (reference / "file").write_bytes(b"staged but not published\n")
+    subprocess.check_call(["git", "-C", str(reference), "add", "file"])
+    (workspace / ".git/index").write_bytes((reference / ".git/index").read_bytes())
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.tree is not None and result.tree.matches_reference
+    assert result.index is not None and not result.index.matches_reference
+    assert result.reason == "workspace_index_differs_from_reference"
+    assert not result.deletion_authorized
+
+
+def test_index_rejects_bad_checksum_and_lock(index_reference, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _ = index_reference
+    path = workspace / ".git/index"
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "invalid_workspace_index"
+    path.write_bytes(raw)
+    (workspace / ".git/index.lock").touch()
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "workspace_index_locked"
+    assert not result.deletion_authorized
+
+
+def test_index_preserves_unsupported_extensions_and_flags(index_reference, tmp_path):
+    import struct
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _ = index_reference
+    path = workspace / ".git/index"
+    original = path.read_bytes()[:-20]
+    with_extension = original + b"link" + struct.pack(">I", 0)
+    path.write_bytes(with_extension + hashlib.sha1(with_extension).digest())
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "unsupported_index_extension"
+    data = bytearray(original)
+    flags = struct.unpack_from(">H", data, 12 + 60)[0]
+    struct.pack_into(">H", data, 12 + 60, flags | 0x1000)
+    path.write_bytes(data + hashlib.sha1(data).digest())
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "unmerged_workspace_index"
+    assert not result.deletion_authorized
+
+
+def test_index_rejects_symlink(index_reference, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _ = index_reference
+    path = workspace / ".git/index"
+    path.unlink()
+    path.symlink_to(reference / ".git/index")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "workspace_index_unavailable"
+    assert not result.deletion_authorized
