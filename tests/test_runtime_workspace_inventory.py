@@ -617,6 +617,15 @@ def index_reference(reference_history):
     subprocess.check_call(["git", "-C", str(reference), "checkout", "--detach", first])
     subprocess.check_call(["git", "-C", str(reference), "update-index", "--index-version=2"])
     (workspace / ".git/index").write_bytes((reference / ".git/index").read_bytes())
+    # Copy only reachable loose objects into the isolated test fixture.
+    ids = subprocess.check_output(
+        ["git", "-C", str(reference), "rev-list", "--objects", "--no-object-names", first], text=True,
+    ).splitlines()
+    for oid in ids:
+        rel = Path("objects") / oid[:2] / oid[2:]
+        dest = workspace / ".git" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((reference / ".git" / rel).read_bytes())
     return reference, workspace, first
 
 
@@ -839,3 +848,129 @@ def test_operator_cli_rejects_missing_config(roots, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         inventory.main()
     assert exc.value.code == 2
+
+
+def _write_runtime_object(reference, workspace, body):
+    import subprocess
+
+    oid = subprocess.check_output(
+        ["git", "-C", str(reference), "hash-object", "-w", "--stdin"], input=body,
+    ).decode().strip()
+    rel = Path("objects") / oid[:2] / oid[2:]
+    target = workspace / ".git" / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes((reference / ".git" / rel).read_bytes())
+    return target
+
+
+def test_reconcile_loose_objects_detects_unreferenced_blob(index_reference, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _ = index_reference
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.objects is not None
+    assert result.objects.all_objects_reachable is True
+    assert result.objects.objects_observed == 3
+    assert not result.deletion_authorized
+    target = _write_runtime_object(reference, workspace, b"unpublished dangling blob\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.refs is not None and result.refs.all_commits_reachable is True
+    assert result.objects is not None and result.objects.all_objects_reachable is False
+    assert result.reason == "local_objects_not_in_remote_default"
+    assert target.exists()
+    assert not result.deletion_authorized
+
+
+def test_reconcile_invalid_loose_object_preserved(index_reference, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _ = index_reference
+    target = _write_runtime_object(reference, workspace, b"corrupt me\n")
+    target.write_bytes(b"not zlib")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.objects is not None and result.objects.all_objects_reachable is None
+    assert result.reason == "invalid_loose_object"
+    assert not result.deletion_authorized
+
+
+def test_reconcile_actual_pack_without_worker_git(index_reference, tmp_path):
+    import subprocess
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, first = index_reference
+    pack_dir = workspace / ".git/objects/pack"
+    pack_dir.mkdir()
+    subprocess.check_output(
+        ["git", "-C", str(reference), "pack-objects", "--revs", str(pack_dir / "pack")],
+        input=(first + "\n").encode(),
+    )
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.objects is not None
+    assert result.objects.all_objects_reachable is True, result
+    assert result.objects.objects_observed == 3
+    assert not result.deletion_authorized
+    packed = next(pack_dir.glob("*.pack"))
+    raw = packed.read_bytes()
+    packed.chmod(0o600)
+    packed.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "workspace_pack_verification_failed"
+    assert not result.deletion_authorized
+
+
+def test_reconcile_object_alternates_and_budget_fail_closed(index_reference, tmp_path, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _ = index_reference
+    info = workspace / ".git/objects/info"
+    info.mkdir()
+    alternate = info / "alternates"
+    alternate.write_text("/untrusted/objects\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "unsupported_object_info"
+    alternate.unlink()
+    monkeypatch.setattr(inventory, "_MAX_OBJECT_BYTES", 1)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "object_byte_budget_exhausted"
+    assert not result.deletion_authorized
+
+
+def test_reconcile_packed_only_unique_object(index_reference, tmp_path):
+    import subprocess
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, first = index_reference
+    unique = subprocess.check_output(
+        ["git", "-C", str(reference), "hash-object", "-w", "--stdin"],
+        input=b"unreferenced packed object\n",
+    ).decode().strip()
+    pack_dir = workspace / ".git/objects/pack"
+    pack_dir.mkdir()
+    subprocess.check_output(
+        ["git", "-C", str(reference), "pack-objects", "--revs", str(pack_dir / "pack")],
+        input=(first + "\n" + unique + "\n").encode(),
+    )
+    for directory in (workspace / ".git/objects").iterdir():
+        if len(directory.name) == 2:
+            for entry in directory.iterdir():
+                entry.unlink()
+            directory.rmdir()
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.objects is not None
+    assert result.objects.all_objects_reachable is False
+    assert result.objects.objects_observed == 4
+    assert result.reason == "local_objects_not_in_remote_default"
+    assert not result.deletion_authorized
+
+
+def test_reconcile_missing_head_object(index_reference, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, first = index_reference
+    (workspace / ".git/objects" / first[:2] / first[2:]).unlink()
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.objects is not None and result.objects.all_objects_reachable is None
+    assert result.reason == "workspace_head_object_missing"
+    assert not result.deletion_authorized
