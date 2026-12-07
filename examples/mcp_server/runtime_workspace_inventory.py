@@ -384,6 +384,160 @@ def observation_sha256(observation: WorkspaceObservation) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class WorkspaceTreeEvidence:
+    """Content comparison only; never proof of Git metadata or deletion safety."""
+
+    task_id: str
+    head: str
+    matches_reference: bool
+    reason: str
+    entries_observed: int = 0
+    bytes_read: int = 0
+    deletion_authorized: bool = False
+
+
+_MAX_TREE_ENTRIES = 20_000
+_MAX_TREE_BYTES = 512 * 1024 * 1024
+_MAX_TREE_DEPTH = 64
+
+
+def _stat_identity(value: os.stat_result) -> tuple[int, ...]:
+    return (
+        value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+        value.st_size, value.st_mtime_ns, value.st_ctime_ns,
+    )
+
+
+def compare_runtime_workspace_tree(
+    project: str, task_id: str, *, expected_head: str,
+    reference_manifest: dict[str, tuple[str, str, str]],
+) -> WorkspaceTreeEvidence:
+    """Compare exact filesystem bytes to an independently trusted Git tree.
+
+    The manifest uses candidate_orphan_finalize._tree_manifest's format and
+    MUST be derived from a trusted reference for expected_head, not the worker.
+    This is an internal read-only primitive, not a caller-supplied cleanup
+    contract. No Git commands run in the worker. Extra entries, including
+    ignored files and empty directories, are retained. The root .git directory
+    is excluded from content comparison; index, refs, objects, leases and
+    remote reachability require independent proof. Not an atomic snapshot.
+    """
+    validate_task_id(task_id)
+    if not _SHA.fullmatch(expected_head):
+        raise ValueError("invalid expected workspace head")
+    count = 0
+    total = 0
+    seen: set[str] = set()
+
+    def result(matches: bool, reason: str) -> WorkspaceTreeEvidence:
+        return WorkspaceTreeEvidence(task_id, expected_head, matches, reason, count, total)
+
+    def verify(fd: int, prefix: str, root_dev: int, depth: int) -> None:
+        nonlocal count, total
+        if depth > _MAX_TREE_DEPTH:
+            raise _Unsafe("tree_depth_exhausted")
+        before_dir = os.fstat(fd)
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                rel = prefix + entry.name
+                meta = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                if meta.st_dev != root_dev:
+                    raise _Unsafe("tree_cross_device")
+                if rel == ".git":
+                    if not stat.S_ISDIR(meta.st_mode):
+                        raise _Unsafe("unsafe_git_directory")
+                    continue
+                count += 1
+                if count > _MAX_TREE_ENTRIES:
+                    raise _Unsafe("tree_entry_budget_exhausted")
+                expected = reference_manifest.get(rel)
+                if expected is None:
+                    raise _Unsafe("extra_workspace_entry")
+                mode, kind, oid = expected
+                if not _SHA.fullmatch(oid):
+                    raise _Unsafe("invalid_reference_manifest")
+                seen.add(rel)
+                if stat.S_ISDIR(meta.st_mode):
+                    if (mode, kind) != ("040000", "tree"):
+                        raise _Unsafe("workspace_entry_type_mismatch")
+                    with _child(fd, entry.name) as child_fd:
+                        if _stat_identity(os.fstat(child_fd)) != _stat_identity(meta):
+                            raise _Unsafe("workspace_entry_changed")
+                        verify(child_fd, rel + "/", root_dev, depth + 1)
+                elif stat.S_ISLNK(meta.st_mode):
+                    if (mode, kind) != ("120000", "blob") or meta.st_nlink != 1:
+                        raise _Unsafe("workspace_entry_type_mismatch")
+                    target = os.fsencode(os.readlink(entry.name, dir_fd=fd))
+                    total += len(target)
+                    if total > _MAX_TREE_BYTES:
+                        raise _Unsafe("tree_byte_budget_exhausted")
+                    if hashlib.sha1(f"blob {len(target)}\0".encode() + target).hexdigest() != oid:
+                        raise _Unsafe("workspace_content_mismatch")
+                elif stat.S_ISREG(meta.st_mode):
+                    if kind != "blob" or mode not in {"100644", "100755"} or meta.st_nlink != 1:
+                        raise _Unsafe("workspace_entry_type_mismatch")
+                    if bool(meta.st_mode & 0o111) != (mode == "100755"):
+                        raise _Unsafe("workspace_mode_mismatch")
+                    if meta.st_size > _MAX_TREE_BYTES - total:
+                        raise _Unsafe("tree_byte_budget_exhausted")
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                    with os.fdopen(os.open(entry.name, flags, dir_fd=fd), "rb") as stream:
+                        if _stat_identity(os.fstat(stream.fileno())) != _stat_identity(meta):
+                            raise _Unsafe("workspace_entry_changed")
+                        digest = hashlib.sha1(f"blob {meta.st_size}\0".encode())
+                        remaining = meta.st_size
+                        while remaining:
+                            chunk = stream.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise _Unsafe("workspace_entry_changed")
+                            remaining -= len(chunk)
+                            total += len(chunk)
+                            digest.update(chunk)
+                        if stream.read(1) or _stat_identity(os.fstat(stream.fileno())) != _stat_identity(meta):
+                            raise _Unsafe("workspace_entry_changed")
+                        if digest.hexdigest() != oid:
+                            raise _Unsafe("workspace_content_mismatch")
+                else:
+                    raise _Unsafe("unsupported_workspace_entry")
+                if _stat_identity(os.stat(entry.name, dir_fd=fd, follow_symlinks=False)) != _stat_identity(meta):
+                    raise _Unsafe("workspace_entry_changed")
+        if _stat_identity(os.fstat(fd)) != _stat_identity(before_dir):
+            raise _Unsafe("workspace_directory_changed")
+
+    try:
+        if len(reference_manifest) > _MAX_TREE_ENTRIES:
+            return result(False, "tree_entry_budget_exhausted")
+        raw = managed_workspace_path(project, task_id)
+        if raw is None:
+            return result(False, "runtime_roots_unconfigured")
+        workspace = Path(raw)
+        if workspace.name != task_id or workspace.parent.name != project_state_key(project):
+            return result(False, "workspace_identity_mismatch")
+        with open_directory(workspace.parent) as parent, _child(parent, task_id) as fd:
+            identity = os.fstat(fd)
+            if identity.st_dev != os.fstat(parent).st_dev:
+                return result(False, "tree_cross_device")
+            initial_head = _head(fd, _Budget(remaining=_MAX_METADATA))
+            if initial_head[0] != expected_head:
+                return result(False, "workspace_head_mismatch")
+            verify(fd, "", identity.st_dev, 0)
+            if len(seen) != len(reference_manifest):
+                return result(False, "missing_workspace_entry")
+            if (
+                _stat_identity(os.stat(task_id, dir_fd=parent, follow_symlinks=False)) != _stat_identity(identity)
+                or _head(fd, _Budget(remaining=_MAX_METADATA)) != initial_head
+            ):
+                return result(False, "workspace_identity_changed")
+        return result(True, "tree_matches_reference_git_metadata_unverified")
+    except _Unsafe as exc:
+        return result(False, str(exc))
+    except _BudgetExhausted:
+        return result(False, "metadata_budget_exhausted")
+    except (OSError, ValueError, TypeError, RecursionError):
+        return result(False, "workspace_tree_unavailable")
+
+
 def inventory_runtime_workspaces(
     project: str, *, max_entries: int = _MAX_ENTRIES,
 ) -> WorkspaceInventory:

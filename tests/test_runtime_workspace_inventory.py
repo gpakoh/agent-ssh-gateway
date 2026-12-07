@@ -344,3 +344,126 @@ def test_duplicate_packed_ref_is_not_authority(roots):
     assert row.head is None
     assert row.reason == "invalid_packed_ref"
     assert not row.deletion_authorized
+
+
+def _blob(data: bytes) -> str:
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def test_runtime_tree_exact_bytes_and_ignored_entries(roots):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    (workspace / "src").mkdir()
+    tracked = workspace / "src/main.py"
+    tracked.write_bytes(b"print(1)\n")
+    (workspace / "link").symlink_to("src/main.py")
+    manifest = {
+        "src": ("040000", "tree", BASE),
+        "src/main.py": ("100644", "blob", _blob(b"print(1)\n")),
+        "link": ("120000", "blob", _blob(b"src/main.py")),
+    }
+
+    def compare():
+        return inventory.compare_runtime_workspace_tree(
+            PROJECT, TASK, expected_head=BASE, reference_manifest=manifest,
+        )
+
+    row = compare()
+    assert row.matches_reference
+    assert row.entries_observed == 3
+    assert not row.deletion_authorized
+
+    ignored = workspace / ".env"
+    ignored.write_text("unpublished")
+    assert compare().reason == "extra_workspace_entry"
+    ignored.unlink()
+    tracked.write_bytes(b"print(2)\n")
+    assert compare().reason == "workspace_content_mismatch"
+    tracked.write_bytes(b"print(1)\n")
+    tracked.chmod(0o755)
+    assert compare().reason == "workspace_mode_mismatch"
+    tracked.unlink()
+    assert compare().reason == "missing_workspace_entry"
+
+
+def test_runtime_tree_rejects_hardlinks_and_unsafe_types(roots, tmp_path):
+    import os
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    external = tmp_path / "external"
+    external.write_bytes(b"data")
+    os.link(external, workspace / "file")
+    manifest = {"file": ("100644", "blob", _blob(b"data"))}
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=BASE, reference_manifest=manifest,
+    )
+    assert row.reason == "workspace_entry_type_mismatch"
+    assert not row.matches_reference
+    (workspace / "file").unlink()
+    os.mkfifo(workspace / "file")
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=BASE, reference_manifest=manifest,
+    )
+    assert row.reason == "unsupported_workspace_entry"
+
+
+def test_runtime_tree_budget_and_head_fences(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    (workspace / "file").write_bytes(b"data")
+    manifest = {"file": ("100644", "blob", _blob(b"data"))}
+    monkeypatch.setattr(inventory, "_MAX_TREE_BYTES", 3)
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=BASE, reference_manifest=manifest,
+    )
+    assert row.reason == "tree_byte_budget_exhausted"
+    assert not row.deletion_authorized
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head="b" * 40, reference_manifest=manifest,
+    )
+    assert row.reason == "workspace_head_mismatch"
+    monkeypatch.setattr(inventory, "_MAX_TREE_ENTRIES", 0)
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=BASE, reference_manifest=manifest,
+    )
+    assert row.reason == "tree_entry_budget_exhausted"
+
+
+def test_runtime_tree_uses_existing_trusted_git_manifest(roots, tmp_path):
+    import subprocess
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+    from examples.mcp_server.candidate_orphan_finalize import _tree_manifest
+
+    _, workspace, _, _ = roots
+    reference = tmp_path / "trusted-reference"
+    reference.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(reference), *args], text=True).strip()
+
+    git("init", "--object-format=sha1")
+    (reference / ".gitignore").write_text("*.local\n")
+    (reference / "file").write_bytes(b"actual git blob\n")
+    git("add", ".gitignore", "file")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "reference")
+    head = git("rev-parse", "HEAD")
+    (workspace / ".git/HEAD").write_text(head + "\n")
+    for name in (".gitignore", "file"):
+        (workspace / name).write_bytes((reference / name).read_bytes())
+    manifest = _tree_manifest(reference, head)
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=head, reference_manifest=manifest,
+    )
+    assert row.matches_reference
+    assert not row.deletion_authorized
+    (workspace / "secret.local").write_text("ignored unique bytes")
+    row = inventory.compare_runtime_workspace_tree(
+        PROJECT, TASK, expected_head=head, reference_manifest=manifest,
+    )
+    assert row.reason == "extra_workspace_entry"
+    assert not row.deletion_authorized
