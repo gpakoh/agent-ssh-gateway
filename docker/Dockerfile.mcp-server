@@ -9,9 +9,6 @@ FROM node:20.19.2-slim@sha256:7cd3fbc830c75c92256fe1122002add9a1c025831af8770cd0
 FROM python:3.12-slim
 LABEL description="agent-ssh-gateway MCP server (streamable-http, read/audit-first)"
 
-ARG BUILD_SHA
-ARG BUILD_TIME
-
 # Security: Install only necessary packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
@@ -76,19 +73,19 @@ RUN /app/.venv/bin/python /app/scripts/site_audit_crm_provisioner.py --help > /d
 RUN mkdir -p /app/data /var/lib/mcp-agent/sources /var/lib/mcp-supervisor /var/lib/mcp-candidates /var/lib/mcp-audit && \
     chown appuser:appuser /app/data /var/lib/mcp-agent /var/lib/mcp-agent/sources /var/lib/mcp-supervisor /var/lib/mcp-candidates /var/lib/mcp-audit
 
-# Build metadata is intentionally applied only after all expensive/static
-# dependency and application layers. BUILD_TIME changes on every CI run;
-# placing these ENV instructions near the top would invalidate the cache for
-# apt, Docker CLI, Compose, Node, Python dependencies, and application COPYs.
-ENV BUILD_SHA=${BUILD_SHA}
-ENV BUILD_TIME=${BUILD_TIME}
-
 # Switch to non-root user
 USER appuser
 
 # Build-time proof: the non-root runtime imports installed dependencies and
 # can write every dedicated volume root without changing the whole /app tree.
 RUN python -c "import fastapi, tempfile; [tempfile.TemporaryFile(dir=d).close() for d in ('/app/data', '/var/lib/mcp-agent', '/var/lib/mcp-agent/sources', '/var/lib/mcp-supervisor', '/var/lib/mcp-candidates', '/var/lib/mcp-audit')]"
+
+# Volatile provenance belongs after every RUN/COPY, including build smoke.
+# ARG values also affect subsequent RUN cache keys, even before ENV.
+ARG BUILD_SHA
+ARG BUILD_TIME
+ENV BUILD_SHA=${BUILD_SHA}
+ENV BUILD_TIME=${BUILD_TIME}
 
 # Read-only filesystem (except /tmp and /app/data)
 VOLUME ["/tmp", "/app/data"]
