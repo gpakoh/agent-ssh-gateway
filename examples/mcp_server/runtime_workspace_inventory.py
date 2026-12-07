@@ -692,6 +692,7 @@ class WorkspaceReconciliation:
     delivery_head_reachable: bool | None = None
     tree: WorkspaceTreeEvidence | None = None
     index: WorkspaceIndexEvidence | None = None
+    refs: WorkspaceRefsEvidence | None = None
     deletion_authorized: bool = False
 
 
@@ -792,6 +793,249 @@ def _reference_manifest(repo: Path, head: str) -> dict[str, tuple[str, str, str]
     return manifest
 
 
+@dataclass(frozen=True)
+class WorkspaceRefsEvidence:
+    all_commits_reachable: bool | None
+    reason: str
+    metadata_sha256: str | None = None
+    commits_observed: int = 0
+
+
+_MAX_REF_FILES = 2000
+_MAX_REF_COMMITS = 512
+_ZERO_SHA = "0" * 40
+
+
+def _reference_metadata(git_fd: int) -> tuple[str, set[str]]:
+    """Collect all observed ref and reflog commit IDs without Git execution.
+
+    Packed refs shadowed by loose refs are retained conservatively. Unknown
+    ref formats, operation state and tag objects require manual review.
+    """
+    budget = _Budget(remaining=_MAX_METADATA)
+    root_dev = os.fstat(git_fd).st_dev
+    records: dict[str, str] = {}
+    commits: set[str] = set()
+    refs: dict[str, str] = {}
+    symbols: dict[str, str] = {}
+    entries = 0
+
+    def add(sha: str, *, allow_zero: bool = False) -> None:
+        if not _SHA.fullmatch(sha) or (sha == _ZERO_SHA and not allow_zero):
+            raise _Unsafe("invalid_workspace_ref")
+        if sha != _ZERO_SHA:
+            commits.add(sha)
+        if len(commits) > _MAX_REF_COMMITS:
+            raise _Unsafe("ref_commit_budget_exhausted")
+
+    def read(fd: int, name: str, path: str) -> bytes:
+        meta = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if meta.st_dev != root_dev:
+            raise _Unsafe("tree_cross_device")
+        raw = _read(fd, name, budget)
+        if _stat_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != _stat_identity(meta):
+            raise _Unsafe("workspace_refs_changed")
+        records[path] = hashlib.sha256(raw).hexdigest()
+        return raw
+
+    def walk(fd: int, prefix: str, depth: int) -> None:
+        nonlocal entries
+        if depth > _MAX_TREE_DEPTH:
+            raise _Unsafe("ref_depth_budget_exhausted")
+        before = os.fstat(fd)
+        if before.st_dev != root_dev:
+            raise _Unsafe("tree_cross_device")
+        with os.scandir(fd) as children:
+            for child in children:
+                entries += 1
+                if entries > _MAX_REF_FILES:
+                    raise _Unsafe("ref_file_budget_exhausted")
+                name = child.name
+                path = prefix + "/" + name
+                if name.endswith(".lock"):
+                    raise _Unsafe("workspace_ref_locked")
+                meta = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(meta.st_mode):
+                    with _child(fd, name) as nested:
+                        if _stat_identity(os.fstat(nested)) != _stat_identity(meta):
+                            raise _Unsafe("workspace_refs_changed")
+                        walk(nested, path, depth + 1)
+                else:
+                    raw = read(fd, name, path)
+                    if prefix == "refs" or prefix.startswith("refs/"):
+                        value = raw.decode("ascii").strip()
+                        if not _valid_branch(path.removeprefix("refs/")):
+                            raise _Unsafe("invalid_workspace_ref")
+                        if value.startswith("ref: refs/"):
+                            target = value.removeprefix("ref: ")
+                            if not _valid_branch(target.removeprefix("refs/")):
+                                raise _Unsafe("invalid_workspace_ref")
+                            symbols[path] = target
+                        else:
+                            add(value)
+                            refs[path] = value
+                    else:
+                        for line in raw.splitlines():
+                            fields = line.split(b" ", 2)
+                            if len(fields) != 3 or not fields[2]:
+                                raise _Unsafe("invalid_workspace_reflog")
+                            add(fields[0].decode("ascii"), allow_zero=True)
+                            add(fields[1].decode("ascii"), allow_zero=True)
+        if _stat_identity(os.fstat(fd)) != _stat_identity(before):
+            raise _Unsafe("workspace_refs_changed")
+
+    for name in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+        "BISECT_HEAD", "AUTO_MERGE", "rebase-apply", "rebase-merge",
+        "sequencer", "BISECT_LOG", "shallow", "commondir", "gitdir",
+        "packed-refs.lock", "HEAD.lock", "index.lock",
+    ):
+        try:
+            os.stat(name, dir_fd=git_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise _Unsafe("workspace_git_operation_or_unsupported_layout")
+
+    try:
+        packed = read(git_fd, "packed-refs", "packed-refs").decode("ascii")
+    except FileNotFoundError:
+        packed = ""
+    previous = False
+    for line in packed.splitlines():
+        if line.startswith("#"):
+            previous = False
+            continue
+        if line.startswith("^") and previous:
+            add(line[1:])
+            previous = False
+            continue
+        fields = line.split(" ")
+        if (
+            len(fields) != 2 or not fields[1].startswith("refs/")
+            or not _valid_branch(fields[1].removeprefix("refs/"))
+            or fields[1] in refs
+        ):
+            raise _Unsafe("invalid_packed_ref")
+        add(fields[0])
+        refs[fields[1]] = fields[0]
+        previous = True
+
+    for name in ("refs", "logs"):
+        try:
+            with _child(git_fd, name) as fd:
+                walk(fd, name, 0)
+        except FileNotFoundError:
+            # Only absence of the root itself is allowed.
+            try:
+                os.stat(name, dir_fd=git_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise _Unsafe("workspace_refs_changed") from None
+
+    for path in symbols:
+        target = symbols[path]
+        visited = {path}
+        while target in symbols:
+            if target in visited:
+                raise _Unsafe("invalid_symbolic_ref")
+            visited.add(target)
+            target = symbols[target]
+        if target not in refs:
+            raise _Unsafe("unresolved_symbolic_ref")
+
+    for name in ("ORIG_HEAD", "FETCH_HEAD"):
+        try:
+            raw = read(git_fd, name, name)
+        except FileNotFoundError:
+            continue
+        if name == "ORIG_HEAD":
+            add(raw.decode("ascii").strip())
+        else:
+            for fetch_line in raw.splitlines():
+                fetch_fields = fetch_line.split(b"\t", 2)
+                if len(fetch_fields) != 3:
+                    raise _Unsafe("invalid_fetch_head")
+                add(fetch_fields[0].decode("ascii"))
+
+    digest = hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()
+    return digest, commits
+
+
+def observe_runtime_workspace_refs(
+    project: str, task_id: str, *, expected_head: str,
+    reference_repo: Path, remote_head: str,
+) -> WorkspaceRefsEvidence:
+    """Check all observed ref/reflog commits against the trusted remote tip.
+
+    The reference repo is the already resolved control-plane source, never
+    worker-provided. This is not a proof of unreachable object preservation.
+    """
+    validate_task_id(task_id)
+    if not _SHA.fullmatch(expected_head) or not _SHA.fullmatch(remote_head):
+        raise ValueError("invalid expected workspace or remote head")
+    digest = None
+    count = 0
+    try:
+        raw = managed_workspace_path(project, task_id)
+        if raw is None:
+            return WorkspaceRefsEvidence(None, "runtime_roots_unconfigured")
+        workspace = Path(raw)
+        if workspace.name != task_id or workspace.parent.name != project_state_key(project):
+            return WorkspaceRefsEvidence(None, "workspace_identity_mismatch")
+        with open_directory(workspace.parent) as parent, _child(parent, task_id) as fd:
+            identity = os.fstat(fd)
+            if identity.st_dev != os.fstat(parent).st_dev:
+                raise _Unsafe("tree_cross_device")
+            initial_head = _head(fd, _Budget(remaining=_MAX_METADATA))
+            if initial_head[0] != expected_head:
+                raise _Unsafe("workspace_head_mismatch")
+            with _child(fd, ".git") as git_fd:
+                git_identity = os.fstat(git_fd)
+                if git_identity.st_dev != identity.st_dev:
+                    raise _Unsafe("tree_cross_device")
+                digest, commits = _reference_metadata(git_fd)
+                commits.add(expected_head)
+                count = len(commits)
+                ordered = sorted(commits | {remote_head})
+                # Resolve each exact ID as a commit first. A tag, missing
+                # object or blob must not silently disappear from rev-list.
+                code, resolved = _reference_git(
+                    reference_repo, ["rev-parse", *[f"{sha}^{{commit}}" for sha in ordered]],
+                )
+                if code != 0 or resolved.splitlines() != [sha.encode("ascii") for sha in ordered]:
+                    raise _Unsafe("ref_commit_unavailable_or_unsupported")
+                code, outstanding = _reference_git(
+                    reference_repo, ["rev-list", "--max-count=1", *sorted(commits), "--not", remote_head],
+                )
+                if code != 0:
+                    raise _Unsafe("ref_ancestry_unavailable")
+                if outstanding and not _SHA.fullmatch(outstanding.decode("ascii").strip()):
+                    raise _Unsafe("ref_ancestry_unavailable")
+                reachable = not outstanding
+                if (
+                    _reference_metadata(git_fd)[0] != digest
+                    or _stat_identity(os.stat(".git", dir_fd=fd, follow_symlinks=False))
+                    != _stat_identity(git_identity)
+                ):
+                    raise _Unsafe("workspace_refs_changed")
+            if (
+                _stat_identity(os.stat(task_id, dir_fd=parent, follow_symlinks=False))
+                != _stat_identity(identity) or _head(fd, _Budget(remaining=_MAX_METADATA)) != initial_head
+            ):
+                raise _Unsafe("workspace_identity_changed")
+        return WorkspaceRefsEvidence(
+            reachable,
+            "refs_reachable_objects_unverified" if reachable else "local_ref_or_reflog_not_in_remote_default",
+            digest, count,
+        )
+    except _Unsafe as exc:
+        return WorkspaceRefsEvidence(None, str(exc), digest, count)
+    except _BudgetExhausted:
+        return WorkspaceRefsEvidence(None, "metadata_budget_exhausted", digest, count)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return WorkspaceRefsEvidence(None, "workspace_refs_unavailable", digest, count)
+
+
 def reconcile_runtime_workspace(
     project: str, task_id: str, *, config_dir: Path,
 ) -> WorkspaceReconciliation:
@@ -846,6 +1090,7 @@ def reconcile_runtime_workspace(
             )
             tree = None
             index = None
+            refs = None
             if reachable:
                 manifest = _reference_manifest(root, before.head)
                 tree = compare_runtime_workspace_tree(
@@ -855,6 +1100,10 @@ def reconcile_runtime_workspace(
                 index = compare_runtime_workspace_index(
                     project, task_id, expected_head=before.head,
                     reference_manifest=manifest,
+                )
+                refs = observe_runtime_workspace_refs(
+                    project, task_id, expected_head=before.head,
+                    reference_repo=root, remote_head=default.sha,
                 )
             # Do not publish even a negative ancestry observation if the
             # remote default or workspace identity changed during the scan.
@@ -872,11 +1121,12 @@ def reconcile_runtime_workspace(
                 if delivered is False else
                 tree.reason if tree is not None and not tree.matches_reference else
                 index.reason if index is not None and not index.matches_reference else
-                "remote_tree_index_observed_requires_objects_and_lifecycle_proof"
+                refs.reason if refs is not None and refs.all_commits_reachable is not True else
+                "remote_tree_index_refs_observed_requires_objects_and_lifecycle_proof"
             )
             return replace(
                 evidence, reason=reason, workspace_head_reachable=reachable,
-                delivery_head_reachable=delivered, tree=tree, index=index,
+                delivery_head_reachable=delivered, tree=tree, index=index, refs=refs,
             )
     except _Unsafe as exc:
         return replace(evidence, reason=str(exc))
@@ -935,11 +1185,26 @@ def inventory_runtime_workspaces(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
-    parser.add_argument("--max-entries", type=int, default=_MAX_ENTRIES)
+    parser.add_argument("--max-entries", type=int)
+    parser.add_argument("--task-id", help="Reconcile exactly one managed task, read-only")
+    parser.add_argument("--config-dir", type=Path, help="Trusted control-plane registry directory")
     args = parser.parse_args()
-    result = inventory_runtime_workspaces(args.project, max_entries=args.max_entries)
-    print(json.dumps(asdict(result), sort_keys=True))
-    return 0 if result.scan_complete else 2
+    if args.task_id is not None:
+        if args.config_dir is None or not args.config_dir.is_absolute():
+            parser.error("--task-id requires an absolute --config-dir")
+        if args.max_entries is not None:
+            parser.error("--max-entries is only supported for inventory")
+        result = reconcile_runtime_workspace(args.project, args.task_id, config_dir=args.config_dir)
+        print(json.dumps(asdict(result), sort_keys=True))
+        # Exit 0 denotes a completed evidence check, NOT deletion permission.
+        return 0 if result.reason == "remote_tree_index_refs_observed_requires_objects_and_lifecycle_proof" else 2
+    if args.config_dir is not None:
+        parser.error("--config-dir is only supported with --task-id")
+    inventory = inventory_runtime_workspaces(
+        args.project, max_entries=args.max_entries if args.max_entries is not None else _MAX_ENTRIES,
+    )
+    print(json.dumps(asdict(inventory), sort_keys=True))
+    return 0 if inventory.scan_complete else 2
 
 
 if __name__ == "__main__":
