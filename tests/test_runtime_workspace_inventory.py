@@ -265,3 +265,18 @@ def test_exact_observation_missing_workspace_is_not_authority(roots):
     row = observe_runtime_workspace(PROJECT, "missing-task-20261207")
     assert row.head is None
     assert not row.deletion_authorized
+
+
+def test_exact_observation_fails_closed_on_budget_and_path_mismatch(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    monkeypatch.setattr(inventory, "_MAX_METADATA", 40)
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.reason == "metadata_budget_exhausted"
+    assert not row.deletion_authorized
+
+    monkeypatch.setattr(inventory, "managed_workspace_path", lambda *_: str(workspace.parent / "wrong-task"))
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.reason == "workspace_identity_mismatch"
+    assert not row.deletion_authorized

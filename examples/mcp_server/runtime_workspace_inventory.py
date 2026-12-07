@@ -315,6 +315,8 @@ def observe_runtime_workspace(project: str, task_id: str) -> WorkspaceObservatio
     if raw is None or not tasks.is_absolute() or not archive.is_absolute() or not delivery:
         return WorkspaceObservation(task_id, reason="runtime_roots_unconfigured")
     workspace = Path(raw)
+    if workspace.name != task_id or workspace.parent.name != project_state_key(project):
+        return WorkspaceObservation(task_id, reason="workspace_identity_mismatch")
     try:
         with (
             open_directory(workspace.parent) as wfd,
@@ -323,9 +325,11 @@ def observe_runtime_workspace(project: str, task_id: str) -> WorkspaceObservatio
             open_directory(Path(delivery)) as delivery_fd,
         ):
             return _observe(
-                wfd, task_id, project, workspace, active_fd, archive_fd, delivery_fd, _Budget(),
+                wfd, task_id, project, workspace, active_fd, archive_fd, delivery_fd, _Budget(remaining=_MAX_METADATA),
             )
-    except (OSError, ValueError, TypeError):
+    except _BudgetExhausted:
+        return WorkspaceObservation(task_id, reason="metadata_budget_exhausted")
+    except (OSError, ValueError, TypeError, RecursionError):
         return WorkspaceObservation(task_id, reason="runtime_inventory_unavailable")
 
 
