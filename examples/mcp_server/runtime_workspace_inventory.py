@@ -693,6 +693,7 @@ class WorkspaceReconciliation:
     tree: WorkspaceTreeEvidence | None = None
     index: WorkspaceIndexEvidence | None = None
     refs: WorkspaceRefsEvidence | None = None
+    objects: WorkspaceObjectsEvidence | None = None
     deletion_authorized: bool = False
 
 
@@ -700,10 +701,12 @@ _REFERENCE_OUTPUT_LIMIT = 4_000_000
 _REFERENCE_TIMEOUT = 30
 
 
-def _reference_git(repo: Path, args: list[str]) -> tuple[int, bytes]:
+def _reference_git(repo: Path, args: list[str], *, pass_fds: tuple[int, ...] = ()) -> tuple[int, bytes]:
     """Bounded local object reads only, never fetch or trust worker Git config."""
     import selectors
+    import signal
     import subprocess
+    import sys
     import time
 
     env = {
@@ -722,12 +725,28 @@ def _reference_git(repo: Path, args: list[str]) -> tuple[int, bytes]:
         "git", "--no-replace-objects", "-c", f"safe.directory={repo}",
         "-c", "protocol.allow=never", "-c", "core.commitGraph=false", *args,
     ]
+    if pass_fds:
+        # Pack expansion is driven by untrusted bytes. Apply child-only
+        # resource limits before parsing and bound subprocess descendants.
+        launcher = (
+            "import os, resource, sys\n"
+            "for kind, cap in ((resource.RLIMIT_AS, 1073741824), "
+            "(resource.RLIMIT_CPU, 30), (resource.RLIMIT_FSIZE, 0), "
+            "(resource.RLIMIT_CORE, 0)):\n"
+            "    _, hard = resource.getrlimit(kind)\n"
+            "    bound = cap if hard == resource.RLIM_INFINITY else min(cap, hard)\n"
+            "    resource.setrlimit(kind, (bound, bound))\n"
+            "os.execvp(sys.argv[1], sys.argv[1:])\n"
+        )
+        command = [sys.executable, "-I", "-S", "-c", launcher, *command]
     deadline = time.monotonic() + _REFERENCE_TIMEOUT
     output = bytearray()
     with subprocess.Popen(
         command, cwd=repo, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
+        start_new_session=True,
     ) as process:
+        completed = False
         try:
             assert process.stdout is not None
             with selectors.DefaultSelector() as selector:
@@ -749,10 +768,14 @@ def _reference_git(repo: Path, args: list[str]) -> tuple[int, bytes]:
                 code = process.wait(timeout=remaining)
             except subprocess.TimeoutExpired as exc:
                 raise _Unsafe("reference_git_timeout") from exc
+            completed = True
             return code, bytes(output)
         finally:
-            if process.poll() is None:
-                process.kill()
+            if not completed:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def _reference_ancestor(repo: Path, head: str, remote: str) -> bool:
@@ -1036,6 +1059,250 @@ def observe_runtime_workspace_refs(
         return WorkspaceRefsEvidence(None, "workspace_refs_unavailable", digest, count)
 
 
+@dataclass(frozen=True)
+class WorkspaceObjectsEvidence:
+    all_objects_reachable: bool | None
+    reason: str
+    object_ids_sha256: str | None = None
+    objects_observed: int = 0
+
+
+_MAX_OBJECTS = 80_000
+_MAX_OBJECT_BYTES = 512 * 1024 * 1024
+_MAX_LOOSE_BYTES = 8 * 1024 * 1024
+_MAX_PACKS = 16
+_PACK_NAME = re.compile(r"pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap)")
+_LOOSE_DIR = re.compile(r"[0-9a-f]{2}")
+_LOOSE_NAME = re.compile(r"[0-9a-f]{38}")
+
+
+def _loose_object_oid(raw: bytes) -> str:
+    import zlib
+
+    try:
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(raw, _MAX_LOOSE_BYTES + 1)
+    except zlib.error as exc:
+        raise _Unsafe("invalid_loose_object") from exc
+    if len(data) > _MAX_LOOSE_BYTES or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise _Unsafe("unsupported_loose_object_size_or_format")
+    header, separator, body = data.partition(b"\0")
+    kind, space, length = header.partition(b" ")
+    if (
+        not separator or not space or kind not in {b"blob", b"tree", b"commit", b"tag"}
+        or length != str(len(body)).encode("ascii")
+    ):
+        raise _Unsafe("invalid_loose_object")
+    return hashlib.sha1(data).hexdigest()
+
+
+def _object_inventory(
+    git_fd: int, reference_repo: Path,
+) -> tuple[set[str], dict[str, tuple[int, ...]]]:
+    """Read worker object files as data; never use its repository as Git cwd.
+
+    Pack verification uses a pinned directory descriptor and a trusted Git
+    context. No Git config, alternate or hook from the worker is consumed.
+    This is still a non-atomic observation, not a lifecycle fence.
+    """
+    ids: set[str] = set()
+    observed: dict[str, tuple[int, ...]] = {}
+    total = 0
+    root_dev = os.fstat(git_fd).st_dev
+
+    def remember(fd: int, name: str, rel: str, *, directory: bool = False) -> os.stat_result:
+        nonlocal total
+        meta = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if meta.st_dev != root_dev:
+            raise _Unsafe("tree_cross_device")
+        if directory:
+            if not stat.S_ISDIR(meta.st_mode):
+                raise _Unsafe("unsupported_object_layout")
+        else:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise _Unsafe("unsupported_object_layout")
+            total += meta.st_size
+            if total > _MAX_OBJECT_BYTES:
+                raise _Unsafe("object_byte_budget_exhausted")
+        observed[rel] = _stat_identity(meta)
+        if len(observed) > _MAX_OBJECTS + 1024:
+            raise _Unsafe("object_entry_budget_exhausted")
+        return meta
+
+    def add(oid: str) -> None:
+        if not _SHA.fullmatch(oid):
+            raise _Unsafe("invalid_object_id")
+        ids.add(oid)
+        if len(ids) > _MAX_OBJECTS:
+            raise _Unsafe("object_count_budget_exhausted")
+
+    def verify_pack(fd: int, name: str) -> None:
+        # /proc/self/fd keeps the directory pinned across the trusted Git
+        # process and its index-pack child; no pack is copied or unpacked.
+        code, raw = _reference_git(
+            reference_repo, ["verify-pack", "-v", "--", f"/proc/self/fd/{fd}/{name}"],
+            pass_fds=(fd,),
+        )
+        if code != 0:
+            raise _Unsafe("workspace_pack_verification_failed")
+        count = 0
+        for line in raw.splitlines():
+            fields = line.split()
+            if fields and re.fullmatch(rb"[0-9a-f]{40}", fields[0]):
+                if len(fields) not in (5, 7) or fields[1] not in {b"commit", b"tree", b"blob", b"tag"}:
+                    raise _Unsafe("invalid_pack_inventory")
+                add(fields[0].decode("ascii"))
+                count += 1
+        if not count:
+            raise _Unsafe("empty_or_unreadable_pack_inventory")
+
+    with _child(git_fd, "objects") as objects_fd:
+        remember(git_fd, "objects", "objects", directory=True)
+        if _stat_identity(os.fstat(objects_fd)) != observed["objects"]:
+            raise _Unsafe("workspace_objects_changed")
+        with os.scandir(objects_fd) as roots:
+            for entry in roots:
+                name = entry.name
+                rel = "objects/" + name
+                meta = remember(objects_fd, name, rel, directory=True)
+                with _child(objects_fd, name) as fd:
+                    if _stat_identity(os.fstat(fd)) != _stat_identity(meta):
+                        raise _Unsafe("workspace_objects_changed")
+                    if name == "info":
+                        # Alternates, commit graphs and unknown extensions
+                        # require separate preservation analysis.
+                        with os.scandir(fd) as children:
+                            if next(children, None) is not None:
+                                raise _Unsafe("unsupported_object_info")
+                    elif name == "pack":
+                        packs: set[str] = set()
+                        indexes: set[str] = set()
+                        with os.scandir(fd) as children:
+                            for child in children:
+                                if not _PACK_NAME.fullmatch(child.name):
+                                    raise _Unsafe("unsupported_pack_entry")
+                                remember(fd, child.name, rel + "/" + child.name)
+                                stem, extension = child.name.rsplit(".", 1)
+                                if extension == "pack":
+                                    packs.add(stem)
+                                elif extension == "idx":
+                                    indexes.add(stem)
+                                if len(packs | indexes) > _MAX_PACKS:
+                                    raise _Unsafe("pack_count_budget_exhausted")
+                        if packs != indexes:
+                            raise _Unsafe("incomplete_pack_pair")
+                        for stem in sorted(packs):
+                            verify_pack(fd, stem + ".idx")
+                        with os.scandir(fd) as children:
+                            current = set()
+                            for child in children:
+                                key = rel + "/" + child.name
+                                if key not in observed or _stat_identity(
+                                    os.stat(child.name, dir_fd=fd, follow_symlinks=False),
+                                ) != observed[key]:
+                                    raise _Unsafe("workspace_objects_changed")
+                                current.add(key)
+                            if current != {key for key in observed if key.startswith(rel + "/")}:
+                                raise _Unsafe("workspace_objects_changed")
+                    elif _LOOSE_DIR.fullmatch(name):
+                        with os.scandir(fd) as children:
+                            for child in children:
+                                if not _LOOSE_NAME.fullmatch(child.name):
+                                    raise _Unsafe("unsupported_loose_object_entry")
+                                file_rel = rel + "/" + child.name
+                                remember(fd, child.name, file_rel)
+                                raw = _read(fd, child.name, _Budget(remaining=_MAX_LOOSE_BYTES), max_file=_MAX_LOOSE_BYTES)
+                                oid = name + child.name
+                                if _loose_object_oid(raw) != oid:
+                                    raise _Unsafe("loose_object_hash_mismatch")
+                                if _stat_identity(os.stat(child.name, dir_fd=fd, follow_symlinks=False)) != observed[file_rel]:
+                                    raise _Unsafe("workspace_objects_changed")
+                                add(oid)
+                    else:
+                        raise _Unsafe("unsupported_object_layout")
+                    if _stat_identity(os.fstat(fd)) != _stat_identity(meta):
+                        raise _Unsafe("workspace_objects_changed")
+        if _stat_identity(os.fstat(objects_fd)) != observed["objects"]:
+            raise _Unsafe("workspace_objects_changed")
+    return ids, observed
+
+
+def observe_runtime_workspace_objects(
+    project: str, task_id: str, *, expected_head: str,
+    reference_repo: Path, remote_head: str,
+) -> WorkspaceObjectsEvidence:
+    """Compare verified local object IDs to the trusted remote tip closure."""
+    validate_task_id(task_id)
+    if not _SHA.fullmatch(expected_head) or not _SHA.fullmatch(remote_head):
+        raise ValueError("invalid expected workspace or remote head")
+    digest = None
+    count = 0
+    try:
+        raw = managed_workspace_path(project, task_id)
+        if raw is None:
+            return WorkspaceObjectsEvidence(None, "runtime_roots_unconfigured")
+        workspace = Path(raw)
+        if workspace.name != task_id or workspace.parent.name != project_state_key(project):
+            return WorkspaceObjectsEvidence(None, "workspace_identity_mismatch")
+        with open_directory(workspace.parent) as parent, _child(parent, task_id) as fd:
+            identity = os.fstat(fd)
+            if identity.st_dev != os.fstat(parent).st_dev:
+                raise _Unsafe("tree_cross_device")
+            initial_head = _head(fd, _Budget(remaining=_MAX_METADATA))
+            if initial_head[0] != expected_head:
+                raise _Unsafe("workspace_head_mismatch")
+            with _child(fd, ".git") as git_fd:
+                git_identity = os.fstat(git_fd)
+                if git_identity.st_dev != identity.st_dev:
+                    raise _Unsafe("tree_cross_device")
+                ids, metadata = _object_inventory(git_fd, reference_repo)
+                count = len(ids)
+                digest = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+                if expected_head not in ids:
+                    raise _Unsafe("workspace_head_object_missing")
+                code, output = _reference_git(
+                    reference_repo, ["rev-list", "--objects", "--no-object-names", "--missing=error", remote_head],
+                )
+                if code != 0:
+                    raise _Unsafe("reference_object_closure_unavailable")
+                closure = set(output.decode("ascii").splitlines())
+                if remote_head not in closure or any(not _SHA.fullmatch(oid) for oid in closure):
+                    raise _Unsafe("invalid_reference_object_closure")
+                # Recheck the whole observed pathname/metadata set, including
+                # additions. A second pack verification is intentionally not
+                # performed; lifecycle fencing is still required.
+                with _child(git_fd, "objects") as object_fd:
+                    for rel, expected in metadata.items():
+                        parts = rel.split("/")
+                        with ExitStack() as stack:
+                            current_fd = git_fd
+                            for component in parts[:-1]:
+                                current_fd = stack.enter_context(_child(current_fd, component))
+                            if _stat_identity(os.stat(parts[-1], dir_fd=current_fd, follow_symlinks=False)) != expected:
+                                raise _Unsafe("workspace_objects_changed")
+                    if _stat_identity(os.fstat(object_fd)) != metadata["objects"]:
+                        raise _Unsafe("workspace_objects_changed")
+                if _stat_identity(os.stat(".git", dir_fd=fd, follow_symlinks=False)) != _stat_identity(git_identity):
+                    raise _Unsafe("workspace_objects_changed")
+            if (
+                _stat_identity(os.stat(task_id, dir_fd=parent, follow_symlinks=False))
+                != _stat_identity(identity) or _head(fd, _Budget(remaining=_MAX_METADATA)) != initial_head
+            ):
+                raise _Unsafe("workspace_identity_changed")
+        reachable = ids.issubset(closure)
+        return WorkspaceObjectsEvidence(
+            reachable,
+            "object_ids_reachable_requires_lifecycle_proof" if reachable else "local_objects_not_in_remote_default",
+            digest, count,
+        )
+    except _Unsafe as exc:
+        return WorkspaceObjectsEvidence(None, str(exc), digest, count)
+    except _BudgetExhausted:
+        return WorkspaceObjectsEvidence(None, "metadata_budget_exhausted", digest, count)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return WorkspaceObjectsEvidence(None, "workspace_objects_unavailable", digest, count)
+
+
 def reconcile_runtime_workspace(
     project: str, task_id: str, *, config_dir: Path,
 ) -> WorkspaceReconciliation:
@@ -1091,6 +1358,7 @@ def reconcile_runtime_workspace(
             tree = None
             index = None
             refs = None
+            objects = None
             if reachable:
                 manifest = _reference_manifest(root, before.head)
                 tree = compare_runtime_workspace_tree(
@@ -1105,6 +1373,11 @@ def reconcile_runtime_workspace(
                     project, task_id, expected_head=before.head,
                     reference_repo=root, remote_head=default.sha,
                 )
+                if tree.matches_reference and index.matches_reference and refs.all_commits_reachable is True:
+                    objects = observe_runtime_workspace_objects(
+                        project, task_id, expected_head=before.head,
+                        reference_repo=root, remote_head=default.sha,
+                    )
             # Do not publish even a negative ancestry observation if the
             # remote default or workspace identity changed during the scan.
             if _probe_remote_default_head(root) != default:
@@ -1122,11 +1395,12 @@ def reconcile_runtime_workspace(
                 tree.reason if tree is not None and not tree.matches_reference else
                 index.reason if index is not None and not index.matches_reference else
                 refs.reason if refs is not None and refs.all_commits_reachable is not True else
-                "remote_tree_index_refs_observed_requires_objects_and_lifecycle_proof"
+                objects.reason if objects is not None and objects.all_objects_reachable is not True else
+                "remote_tree_index_refs_objects_observed_requires_lifecycle_proof"
             )
             return replace(
                 evidence, reason=reason, workspace_head_reachable=reachable,
-                delivery_head_reachable=delivered, tree=tree, index=index, refs=refs,
+                delivery_head_reachable=delivered, tree=tree, index=index, refs=refs, objects=objects,
             )
     except _Unsafe as exc:
         return replace(evidence, reason=str(exc))
@@ -1197,7 +1471,7 @@ def main() -> int:
         result = reconcile_runtime_workspace(args.project, args.task_id, config_dir=args.config_dir)
         print(json.dumps(asdict(result), sort_keys=True))
         # Exit 0 denotes a completed evidence check, NOT deletion permission.
-        return 0 if result.reason == "remote_tree_index_refs_observed_requires_objects_and_lifecycle_proof" else 2
+        return 0 if result.reason == "remote_tree_index_refs_objects_observed_requires_lifecycle_proof" else 2
     if args.config_dir is not None:
         parser.error("--config-dir is only supported with --task-id")
     inventory = inventory_runtime_workspaces(
