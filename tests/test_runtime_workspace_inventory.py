@@ -467,3 +467,143 @@ def test_runtime_tree_uses_existing_trusted_git_manifest(roots, tmp_path):
     )
     assert row.reason == "extra_workspace_entry"
     assert not row.deletion_authorized
+
+
+@pytest.fixture
+def reference_history(roots, tmp_path, monkeypatch):
+    import subprocess
+
+    from examples.mcp_server import candidate_clone
+
+    state, workspace, _, _ = roots
+    reference = tmp_path / "ancestry-reference"
+    reference.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(reference), *args], text=True).strip()
+
+    git("init", "--object-format=sha1")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (reference / "file").write_bytes(b"first\n")
+    git("add", "file")
+    git("commit", "-m", "first")
+    first = git("rev-parse", "HEAD")
+    (workspace / "file").write_bytes(b"first\n")
+    (workspace / ".git/HEAD").write_text(first + "\n")
+    write_task(state, base_ref=first)
+    (reference / "file").write_bytes(b"second\n")
+    git("commit", "-am", "second")
+    second = git("rev-parse", "HEAD")
+    git("checkout", "--detach", first)
+    (reference / "file").write_bytes(b"divergent\n")
+    git("commit", "-am", "divergent")
+    divergent = git("rev-parse", "HEAD")
+    monkeypatch.setattr(candidate_clone, "_source_root", lambda *a, **kw: reference)
+    monkeypatch.setattr(candidate_clone, "_workspace_root", lambda *a: tmp_path)
+    monkeypatch.setattr(
+        candidate_clone, "_probe_remote_default_head",
+        lambda _: candidate_clone.RemoteDefaultHeadProbe(
+            candidate_clone.RemoteRefStatus.FOUND, "master", second,
+        ),
+    )
+    return reference, workspace, first, second, divergent
+
+
+def test_reconcile_runtime_workspace_uses_existing_reference(reference_history, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, second, _ = reference_history
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.remote_head == second
+    assert result.workspace_head_reachable is True
+    assert result.delivery_head_reachable is None
+    assert result.tree is not None and result.tree.matches_reference
+    assert not result.deletion_authorized
+    (workspace / "ignored.local").write_text("unique bytes")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "extra_workspace_entry"
+    assert result.workspace_head_reachable is True
+    assert not result.deletion_authorized
+
+
+def test_reconcile_distinguishes_divergent_from_missing_commit(reference_history, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _, divergent = reference_history
+    (workspace / ".git/HEAD").write_text(divergent + "\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.workspace_head_reachable is False
+    assert result.reason == "workspace_head_not_in_remote_default"
+    (workspace / ".git/HEAD").write_text("f" * 40 + "\n")
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.workspace_head_reachable is None
+    assert result.reason == "reference_commit_unavailable"
+    assert not result.deletion_authorized
+
+
+def test_reconcile_discards_remote_drift(reference_history, tmp_path, monkeypatch):
+    from examples.mcp_server import candidate_clone
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, _, first, second, _ = reference_history
+    probes = iter([
+        candidate_clone.RemoteDefaultHeadProbe(candidate_clone.RemoteRefStatus.FOUND, "master", second),
+        candidate_clone.RemoteDefaultHeadProbe(candidate_clone.RemoteRefStatus.FOUND, "master", first),
+    ])
+    monkeypatch.setattr(candidate_clone, "_probe_remote_default_head", lambda _: next(probes))
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "trusted_remote_changed"
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized
+
+
+def test_reconcile_rejects_untrusted_root_and_output_budget(reference_history, tmp_path, monkeypatch):
+    from examples.mcp_server import candidate_clone
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    reference, workspace, _, _, _ = reference_history
+    monkeypatch.setattr(candidate_clone, "_source_root", lambda *a, **kw: workspace)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "untrusted_reference_root"
+    monkeypatch.setattr(candidate_clone, "_source_root", lambda *a, **kw: reference)
+    monkeypatch.setattr(inventory, "_REFERENCE_OUTPUT_LIMIT", 4)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "reference_output_budget_exhausted"
+    assert result.workspace_head_reachable is None
+    assert not result.deletion_authorized
+
+
+def test_reconcile_missing_remote_object_is_not_negative_proof(reference_history, tmp_path, monkeypatch):
+    from examples.mcp_server import candidate_clone
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    monkeypatch.setattr(
+        candidate_clone, "_probe_remote_default_head",
+        lambda _: candidate_clone.RemoteDefaultHeadProbe(
+            candidate_clone.RemoteRefStatus.FOUND, "master", "f" * 40,
+        ),
+    )
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "reference_commit_unavailable"
+    assert result.workspace_head_reachable is None
+    assert not result.deletion_authorized
+
+
+def test_reconcile_checks_delivery_ancestry_separately(reference_history, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, _, _, _, divergent = reference_history
+    observe = inventory.observe_runtime_workspace
+    monkeypatch.setattr(
+        inventory, "observe_runtime_workspace",
+        lambda *args: replace(observe(*args), delivery_head=divergent),
+    )
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.workspace_head_reachable is True
+    assert result.delivery_head_reachable is False
+    assert result.reason == "delivery_head_not_in_remote_default"
+    assert not result.deletion_authorized
