@@ -538,6 +538,202 @@ def compare_runtime_workspace_tree(
         return result(False, "workspace_tree_unavailable")
 
 
+@dataclass(frozen=True)
+class WorkspaceReconciliation:
+    project: str
+    task_id: str
+    observation_sha256: str
+    reason: str
+    remote_branch: str | None = None
+    remote_head: str | None = None
+    workspace_head_reachable: bool | None = None
+    delivery_head_reachable: bool | None = None
+    tree: WorkspaceTreeEvidence | None = None
+    deletion_authorized: bool = False
+
+
+_REFERENCE_OUTPUT_LIMIT = 4_000_000
+_REFERENCE_TIMEOUT = 30
+
+
+def _reference_git(repo: Path, args: list[str]) -> tuple[int, bytes]:
+    """Bounded local object reads only, never fetch or trust worker Git config."""
+    import selectors
+    import subprocess
+    import time
+
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": "/nonexistent",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    command = [
+        "git", "--no-replace-objects", "-c", f"safe.directory={repo}",
+        "-c", "protocol.allow=never", "-c", "core.commitGraph=false", *args,
+    ]
+    deadline = time.monotonic() + _REFERENCE_TIMEOUT
+    output = bytearray()
+    with subprocess.Popen(
+        command, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            assert process.stdout is not None
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise _Unsafe("reference_git_timeout")
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if len(output) + len(chunk) > _REFERENCE_OUTPUT_LIMIT:
+                        raise _Unsafe("reference_output_budget_exhausted")
+                    output.extend(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _Unsafe("reference_git_timeout")
+            try:
+                code = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as exc:
+                raise _Unsafe("reference_git_timeout") from exc
+            return code, bytes(output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _reference_ancestor(repo: Path, head: str, remote: str) -> bool:
+    for sha in (head, remote):
+        if not _SHA.fullmatch(sha):
+            raise _Unsafe("invalid_reference_commit")
+        code, raw = _reference_git(repo, ["rev-parse", "--verify", f"{sha}^{{commit}}"])
+        if code != 0 or raw.strip() != sha.encode("ascii"):
+            raise _Unsafe("reference_commit_unavailable")
+    code, _ = _reference_git(repo, ["merge-base", "--is-ancestor", head, remote])
+    if code not in (0, 1):
+        raise _Unsafe("reference_ancestry_unavailable")
+    return code == 0
+
+
+def _reference_manifest(repo: Path, head: str) -> dict[str, tuple[str, str, str]]:
+    code, raw = _reference_git(repo, ["ls-tree", "-r", "-t", "-z", "--full-tree", head])
+    if code != 0 or (raw and not raw.endswith(b"\0")):
+        raise _Unsafe("reference_tree_unavailable")
+    manifest: dict[str, tuple[str, str, str]] = {}
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        identity, name = record.split(b"\t", 1)
+        mode, kind, oid = identity.decode("ascii").split(" ")
+        path = os.fsdecode(name)
+        if (
+            not path or path in manifest or not _SHA.fullmatch(oid)
+            or any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+            or (mode, kind) not in {
+                ("040000", "tree"), ("100644", "blob"), ("100755", "blob"), ("120000", "blob"),
+            }
+        ):
+            raise _Unsafe("unsupported_reference_tree")
+        if len(manifest) >= _MAX_TREE_ENTRIES:
+            raise _Unsafe("tree_entry_budget_exhausted")
+        manifest[path] = (mode, kind, oid)
+    return manifest
+
+
+def reconcile_runtime_workspace(
+    project: str, task_id: str, *, config_dir: Path,
+) -> WorkspaceReconciliation:
+    """Read-only reconciliation using an existing registered, trusted source.
+
+    No fetch, clone, bundle publication or cleanup is performed. A stale
+    source object store yields unavailable evidence, never a negative proof
+    of publication. A successful result remains a non-atomic observation:
+    index/objects, open references, lifecycle and leases are not yet fenced.
+    config_dir is supplied by the control plane, not by a worker.
+    """
+    from examples.mcp_server.agent_sources import (
+        ManagedSourceBundleError,
+        cleanup_remote_resolution_scope,
+    )
+    from examples.mcp_server.candidate_clone import (
+        CandidateCloneError,
+        RemoteRefStatus,
+        _probe_remote_default_head,
+        _source_root,
+        _workspace_root,
+    )
+
+    before = observe_runtime_workspace(project, task_id)
+    evidence = WorkspaceReconciliation(
+        project, task_id, observation_sha256(before), "workspace_identity_unavailable",
+    )
+    if before.state_location == "tasks":
+        return replace(evidence, reason="current_task_state")
+    if before.head is None or before.inode is None:
+        return evidence
+    try:
+        root = _source_root(config_dir, project, workspace_root=_workspace_root(config_dir))
+        runtime_root = Path(os.environ["MCP_AGENT_WORKSPACE_ROOT"]).resolve(strict=True)
+        if root == runtime_root or root.is_relative_to(runtime_root):
+            return replace(evidence, reason="untrusted_reference_root")
+        code, shallow = _reference_git(root, ["rev-parse", "--is-shallow-repository"])
+        if code != 0 or shallow.strip() != b"false":
+            return replace(evidence, reason="reference_history_incomplete")
+        with cleanup_remote_resolution_scope():
+            default = _probe_remote_default_head(root)
+            if (
+                default.status is not RemoteRefStatus.FOUND
+                or default.branch is None or default.sha is None
+            ):
+                return replace(evidence, reason="trusted_remote_unavailable")
+            evidence = replace(evidence, remote_branch=default.branch, remote_head=default.sha)
+            reachable = _reference_ancestor(root, before.head, default.sha)
+            delivered = (
+                _reference_ancestor(root, before.delivery_head, default.sha)
+                if before.delivery_head is not None else None
+            )
+            tree = None
+            if reachable:
+                tree = compare_runtime_workspace_tree(
+                    project, task_id, expected_head=before.head,
+                    reference_manifest=_reference_manifest(root, before.head),
+                )
+            # Do not publish even a negative ancestry observation if the
+            # remote default or workspace identity changed during the scan.
+            if _probe_remote_default_head(root) != default:
+                return replace(evidence, reason="trusted_remote_changed")
+            if (
+                _source_root(config_dir, project, workspace_root=_workspace_root(config_dir)) != root
+                or observation_sha256(observe_runtime_workspace(project, task_id)) != evidence.observation_sha256
+            ):
+                return replace(evidence, reason="workspace_or_reference_changed")
+            reason = (
+                "workspace_head_not_in_remote_default"
+                if not reachable else
+                "delivery_head_not_in_remote_default"
+                if delivered is False else
+                tree.reason if tree is not None and not tree.matches_reference else
+                "remote_and_tree_observed_requires_git_metadata_and_lifecycle_proof"
+            )
+            return replace(
+                evidence, reason=reason, workspace_head_reachable=reachable,
+                delivery_head_reachable=delivered, tree=tree,
+            )
+    except _Unsafe as exc:
+        return replace(evidence, reason=str(exc))
+    except (CandidateCloneError, ManagedSourceBundleError, OSError, ValueError, TypeError, KeyError):
+        return replace(evidence, reason="trusted_reference_unavailable")
+
+
 def inventory_runtime_workspaces(
     project: str, *, max_entries: int = _MAX_ENTRIES,
 ) -> WorkspaceInventory:
