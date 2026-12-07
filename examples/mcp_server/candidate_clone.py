@@ -2729,19 +2729,26 @@ def prepare_candidate_clone(
         _local_commit_or_none(source_root, base_sha) == base_sha
         and not source_is_shallow
     )
-    with _lineage_lock(workspace_root, project, branch):
-        return _prepare_candidate_locked(
-            workspace_root=workspace_root,
-            source_root=source_root,
-            project=project,
-            branch=branch,
-            base_ref=resolved_base_ref,
-            requested_ref=requested_ref,
-            base_sha=base_sha,
-            local_has_base=local_has_base,
-            config_dir=config_dir,
-            journal_root=journal_root,
-        )
+    # Retention must not observe the gap between cloning and publishing the
+    # durable creation record. The inner bundle reader may take a nested
+    # shared admission on the same inode.
+    try:
+        with managed_source_admission(project, create=True):
+            with _lineage_lock(workspace_root, project, branch):
+                return _prepare_candidate_locked(
+                    workspace_root=workspace_root,
+                    source_root=source_root,
+                    project=project,
+                    branch=branch,
+                    base_ref=resolved_base_ref,
+                    requested_ref=requested_ref,
+                    base_sha=base_sha,
+                    local_has_base=local_has_base,
+                    config_dir=config_dir,
+                    journal_root=journal_root,
+                )
+    except ManagedSourceBundleError as exc:
+        raise _fail("SOURCE_REPO_STALE", "managed source admission unavailable", retryable=True) from exc
 
 
 def _resolve_git_dependency_path(raw: str, *, relative_to: Path) -> Path | None:

@@ -19,6 +19,15 @@ worker state is absent. Project and task identities, hashed directory names,
 contract version and commit syntax must match. Unknown, incomplete or unsafe
 records and an unavailable delivery root suppress review candidates. The
 shared entry and metadata budgets include this store.
+The physical managed candidate store is also scanned under the same budgets,
+including unregistered candidate directories. Version-1 creation records must
+match the deterministic project/branch/base identity and relative root.
+The source project's base SHA and canonical bundle filename in clone_origin
+are conservative pins; foreign canonical filenames are pinned as well because
+mount aliases may identify the same bytes. Unknown entries, incomplete or
+legacy provenance, and inaccessible metadata suppress review candidates.
+No origin path is opened, no Git command is run by this scan. This is not a
+proof of current Git remotes or all registry/rollback references.
 
 Defaults: age threshold 30 days, at most 10,000 directory entries, 64 review
 candidates (oldest first), 1 MiB per task record and 32 MiB total metadata.
@@ -34,7 +43,9 @@ file is created or unlinked. Committed and dirty publishers, the task
 writer from publication through task/delivery metadata persistence, the
 worker's private digest-verified copy, managed candidate cloning and
 materialization, orphan delivery proof, trusted delivery-contract persistence,
-archive moves and trusted retry persistence take shared admission. The
+archive moves and trusted retry persistence take shared admission.
+Candidate creation retains admission through registry and creation-record
+publication, not just through the initial Git clone. The
 inventory takes exclusive, nonblocking admission and scans the held
 directory descriptor. Legacy unconfigured source storage retains its
 normal no-op admission; it cannot be inventoried for retention. Contention
@@ -48,7 +59,8 @@ synchronous response returns; a lost acknowledgement or older worker still
 requires independent reconciliation before destructive maintenance. Trusted
 retry remains disabled without the existing supervisor-owned seed and
 never-submitted proof. Historical/unupdated workers, external consumers,
-candidate origins, dirty-source digest pins, and archived replay evidence
+current candidate remote/registry and rollback references, dirty-source digest
+pins, and archived replay evidence
 still require independent proof. A managed candidate may keep a bundle as its origin even after the
 initial clone completed. Shared admission also does not serialize different
 publishers; the existing digest validation is not weakened.
