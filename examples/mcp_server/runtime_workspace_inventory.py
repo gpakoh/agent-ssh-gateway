@@ -150,18 +150,62 @@ def _task_metadata(parent: int | None, task_id: str, budget: _Budget) -> dict | 
         raise _Unsafe("incomplete_task_metadata") from None
 
 
+def _valid_branch(branch: str) -> bool:
+    return bool(
+        len(branch) <= 1024
+        and len(branch.split("/")) <= 64
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch)
+        and ".." not in branch
+        and not branch.endswith(".")
+        and all(
+            part and not part.startswith(".") and not part.endswith(".lock")
+            for part in branch.split("/")
+        )
+    )
+
+
+def _branch_head(git_fd: int, branch: str, budget: _Budget) -> str | None:
+    """Read only the exact validated local ref, without invoking Git."""
+    parts = ["refs", "heads", *branch.split("/")]
+    try:
+        with ExitStack() as stack:
+            parent = git_fd
+            for part in parts[:-1]:
+                parent = stack.enter_context(_child(parent, part))
+            raw = _read(parent, parts[-1], budget).decode("ascii").strip()
+    except FileNotFoundError:
+        # A packed ref may be used only when there is no loose ref.
+        try:
+            packed = _read(git_fd, "packed-refs", budget).decode("ascii")
+        except FileNotFoundError:
+            return None
+        name = "refs/heads/" + branch
+        matches: list[str] = []
+        for line in packed.splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            fields = line.split(" ")
+            if len(fields) == 2 and fields[1] == name:
+                matches.append(fields[0])
+        if not matches:
+            return None
+        if len(matches) != 1 or not _SHA.fullmatch(matches[0]):
+            raise _Unsafe("invalid_packed_ref") from None
+        return matches[0]
+    if not _SHA.fullmatch(raw):
+        raise _Unsafe("invalid_loose_ref")
+    return raw
+
+
 def _head(fd: int, budget: _Budget) -> tuple[str | None, str | None]:
     with _child(fd, ".git") as git_fd:
         raw = _read(git_fd, "HEAD", budget).decode("ascii").strip()
-    if _SHA.fullmatch(raw):
-        return raw, None
-    if raw.startswith("ref: refs/heads/"):
-        branch = raw.removeprefix("ref: refs/heads/")
-        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch) and (
-            ".." not in branch and "//" not in branch
-        ):
-            # Do not resolve arbitrary symbolic refs or execute repository config.
-            return None, branch
+        if _SHA.fullmatch(raw):
+            return raw, None
+        if raw.startswith("ref: refs/heads/"):
+            branch = raw.removeprefix("ref: refs/heads/")
+            if _valid_branch(branch):
+                return _branch_head(git_fd, branch, budget), branch
     raise _Unsafe("unknown_git_head")
 
 
@@ -290,7 +334,7 @@ def _observe(
             )
             if current is not None:
                 reason = "current_task_state"
-            elif head is None:
+            elif branch is not None or head is None:
                 reason = "symbolic_head_requires_review"
             elif head != source:
                 reason = "workspace_head_differs_from_source"

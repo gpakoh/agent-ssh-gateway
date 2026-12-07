@@ -280,3 +280,67 @@ def test_exact_observation_fails_closed_on_budget_and_path_mismatch(roots, monke
     row = inventory.observe_runtime_workspace(PROJECT, TASK)
     assert row.reason == "workspace_identity_mismatch"
     assert not row.deletion_authorized
+
+
+def test_symbolic_head_loose_and_packed_refs_are_observations_only(roots):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, workspace, _, _ = roots
+    write_task(state)
+    git = workspace / ".git"
+    (git / "HEAD").write_text("ref: refs/heads/feature/recovery\n")
+    (git / "packed-refs").write_text("# pack-refs with: peeled\n" + BASE + " refs/heads/feature/recovery\n")
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == BASE
+    assert row.branch == "feature/recovery"
+    assert row.reason == "symbolic_head_requires_review"
+    assert not row.deletion_authorized
+
+    loose = git / "refs/heads/feature/recovery"
+    loose.parent.mkdir(parents=True)
+    loose.write_text("c" * 40 + "\n")
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == "c" * 40
+    assert not row.deletion_authorized
+
+
+def test_symbolic_ref_symlink_does_not_fall_back_to_packed(roots, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    git = workspace / ".git"
+    (git / "HEAD").write_text("ref: refs/heads/recovery\n")
+    (git / "packed-refs").write_text(BASE + " refs/heads/recovery\n")
+    loose = git / "refs/heads/recovery"
+    loose.parent.mkdir(parents=True)
+    outside = tmp_path / "outside-ref"
+    outside.write_text("c" * 40)
+    loose.symlink_to(outside)
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head is None
+    assert not row.deletion_authorized
+
+
+@pytest.mark.parametrize("branch", ["feature/../recovery", "feature/.hidden", "feature/recovery.lock", "x/" * 65 + "y"])
+def test_symbolic_ref_invalid_branch_is_not_resolved(roots, branch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    (workspace / ".git/HEAD").write_text("ref: refs/heads/" + branch + "\n")
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head is None
+    assert row.reason == "unknown_git_head"
+    assert not row.deletion_authorized
+
+
+def test_duplicate_packed_ref_is_not_authority(roots):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, _, _ = roots
+    git = workspace / ".git"
+    (git / "HEAD").write_text("ref: refs/heads/recovery\n")
+    (git / "packed-refs").write_text((BASE + " refs/heads/recovery\n") * 2)
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head is None
+    assert row.reason == "invalid_packed_ref"
+    assert not row.deletion_authorized
