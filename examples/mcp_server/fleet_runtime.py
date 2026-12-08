@@ -46,6 +46,7 @@ from examples.mcp_server.fleet_state import (
     LeaseNotFoundError,
     TaskAlreadyTerminalError,
     TaskOutcome,
+    WorkspaceFencedError,
 )
 
 _T = TypeVar("_T")
@@ -358,6 +359,16 @@ class FleetRuntime:
                 coordinator_id=self.coordinator_id,
                 capacity=self.capacity,
             )
+        except WorkspaceFencedError:
+            self._gateway_io_gate.release()
+            return {
+                "task_id": task_id,
+                "status": "blocked",
+                "error_code": "WORKSPACE_CONTENDED",
+                "error": "Task workspace is fenced for maintenance",
+                "retryable": True,
+                "queued": False,
+            }
         except TaskAlreadyTerminalError as exc:
             self._gateway_io_gate.release()
             outcome = await self.state.get_outcome(durable_task_id)

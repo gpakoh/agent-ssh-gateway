@@ -8,6 +8,7 @@ existing ``test_fleet_state.py`` convention.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 import examples.mcp_server.fleet_state as fleet_state_module
-from examples.mcp_server.fleet_state import FleetState, LeaseNotFoundError
+from examples.mcp_server.fleet_state import FleetState, LeaseNotFoundError, WorkspaceFencedError
 
 _OLD_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS fleet_worker_pool (
@@ -458,3 +459,62 @@ class TestRaceFailClosed:
                 )
         finally:
             await state.close()
+
+@pytest.mark.asyncio
+async def test_live_workspace_fence_races_admission_and_survives_restart():
+    dsn = os.environ.get("FLEET_TEST_PG_DSN", "").strip()
+    if not dsn:
+        pytest.skip("FLEET_TEST_PG_DSN not configured")
+    import asyncpg
+
+    suffix = uuid.uuid4().hex[:12]
+    task = "fence-target-" + suffix
+    other = "fence-other-" + suffix
+    race = "fence-race-" + suffix
+    pool_a = "test/fence/a/" + suffix
+    pool_b = "test/fence/b/" + suffix
+    token = str(uuid.uuid4())
+    race_token = str(uuid.uuid4())
+    a, b = FleetState(dsn), FleetState(dsn)
+    try:
+        await a.ensure_schema()
+        await a.configure_pool(pool_a, capacity=2)
+        await b.configure_pool(pool_b, capacity=2)
+        await a.acquire_workspace_fence(task_id=task, owner_id="maintenance", fence_token=token)
+        await a.close()
+        await a.ensure_schema()
+        with pytest.raises(WorkspaceFencedError):
+            await b.acquire_slot(pool_name=pool_b, task_id=task, coordinator_id="worker", capacity=2)
+        # A legacy coordinator inserting directly must also be refused by SQL.
+        pg = await b._ensure_pool()
+        async with pg.acquire() as conn:
+            with pytest.raises(asyncpg.PostgresError, match="workspace maintenance fence present"):
+                await conn.fetchrow(fleet_state_module._INSERT_LEASE_SQL, task, pool_b, str(uuid.uuid4()), "old")
+        assert (await b.acquire_slot(
+            pool_name=pool_b, task_id=other, coordinator_id="worker", capacity=2,
+        )).acquired
+        with pytest.raises(WorkspaceFencedError, match="worker lease"):
+            await a.acquire_workspace_fence(task_id=other, owner_id="maintenance", fence_token=token)
+        results = await asyncio.gather(
+            a.acquire_workspace_fence(task_id=race, owner_id="maintenance", fence_token=race_token),
+            b.acquire_slot(pool_name=pool_b, task_id=race, coordinator_id="worker", capacity=2),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(item, WorkspaceFencedError) for item in results) == 1
+        await a.release_workspace_fence(task_id=task, owner_id="maintenance", fence_token=token)
+        # Free one test slot without affecting any other pool.
+        lease = await b.get_lease(other)
+        assert lease is not None
+        await b.release_never_dispatched(task_id=other, lease_token=lease.lease_token)
+        assert (await b.acquire_slot(
+            pool_name=pool_a, task_id=task, coordinator_id="worker", capacity=2,
+        )).acquired
+    finally:
+        pg = await a._ensure_pool()
+        async with pg.acquire() as conn:
+            await conn.execute("DELETE FROM fleet_workspace_fence WHERE task_id = ANY($1::text[])", [task, race])
+            await conn.execute("DELETE FROM fleet_worker_lease WHERE pool = ANY($1::text[])", [pool_a, pool_b])
+            await conn.execute("DELETE FROM fleet_lease_tombstone WHERE pool = ANY($1::text[])", [pool_a, pool_b])
+            await conn.execute("DELETE FROM fleet_worker_pool WHERE pool = ANY($1::text[])", [pool_a, pool_b])
+        await a.close()
+        await b.close()

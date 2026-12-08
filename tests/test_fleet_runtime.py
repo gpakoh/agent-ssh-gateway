@@ -23,6 +23,7 @@ from examples.mcp_server.fleet_state import (
     TaskAlreadyTerminalError,
     TaskOutcome,
     WorkerLease,
+    WorkspaceFencedError,
 )
 
 
@@ -2289,4 +2290,25 @@ async def test_watcher_rejects_mismatched_terminal_status_job_identity_without_d
     await asyncio.sleep(0.05)
     state.complete_task.assert_not_awaited()
     assert "job-42" in runtime._watchers_by_job
+    await runtime.close()
+
+@pytest.mark.asyncio
+async def test_workspace_fence_blocks_dispatch_without_leaking_gateway_gate():
+    state = _mk_state()
+    state.close = AsyncMock()
+    state.acquire_slot = AsyncMock(side_effect=WorkspaceFencedError("fenced"))
+    submit = MagicMock()
+    runtime = _runtime(state)
+    result = await runtime.submit(project="demo", task_id="task-1", submit_sync=submit)
+    assert result["status"] == "blocked"
+    assert result["error_code"] == "WORKSPACE_CONTENDED"
+    assert result["retryable"] is True
+    assert result["queued"] is False
+    submit.assert_not_called()
+    state.mark_submit_attempted.assert_not_called()
+    state.acquire_slot = AsyncMock(return_value=AdmissionResult(False, False, 2, 2, None))
+    result = await asyncio.wait_for(
+        runtime.submit(project="demo", task_id="task-2", submit_sync=submit), timeout=1,
+    )
+    assert result["error_code"] == "FLEET_CAPACITY_EXHAUSTED"
     await runtime.close()

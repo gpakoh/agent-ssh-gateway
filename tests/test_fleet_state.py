@@ -20,6 +20,7 @@ from examples.mcp_server.fleet_state import (
     LeaseNotFoundError,
     PoolCapacityMismatchError,
     TaskAlreadyTerminalError,
+    WorkspaceFencedError,
 )
 
 
@@ -62,11 +63,13 @@ class _FakeConn:
         fetchvals: list[Any] | None = None,
         execute_results: list[str] | None = None,
         fetchs: list[list[Any]] | None = None,
+        fence_rows: list[Any] | None = None,
     ):
         self.fetchrows = deque(fetchrows or [])
         self.fetchvals = deque(fetchvals or [])
         self.execute_results = deque(execute_results or [])
         self.fetchs = deque(fetchs or [])
+        self.fence_rows = deque(fence_rows or [])
         self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
 
     def transaction(self):
@@ -75,10 +78,14 @@ class _FakeConn:
 
     async def execute(self, sql: str, *args: Any):
         self.calls.append(("execute", sql, args))
+        if sql == fleet_state_module._WORKSPACE_LOCK_SQL:
+            return "SELECT 1"
         return self.execute_results.popleft() if self.execute_results else "OK"
 
     async def fetchrow(self, sql: str, *args: Any):
         self.calls.append(("fetchrow", sql, args))
+        if sql == fleet_state_module._GET_WORKSPACE_FENCE_SQL:
+            return self.fence_rows.popleft() if self.fence_rows else None
         if not self.fetchrows:
             raise AssertionError(f"unexpected fetchrow: {sql}")
         return self.fetchrows.popleft()
@@ -136,6 +143,14 @@ class TestSchemaInvariants:
         assert "for update" in fleet_state_module._POOL_LOCK_SQL.lower()
         assert "count(*)" in fleet_state_module._COUNT_LEASES_SQL.lower()
         assert "fleet_worker_lease" in fleet_state_module._COUNT_LEASES_SQL
+
+    def test_workspace_guard_sql_has_exact_dollar_delimiter(self):
+        delimiter = "$fleet_workspace_guard$"
+        assert SCHEMA_SQL.count(delimiter) == 2
+        assert f"LANGUAGE plpgsql AS {delimiter}\nBEGIN" in SCHEMA_SQL
+        assert f"END;\n{delimiter};" in SCHEMA_SQL
+        assert "BEFORE INSERT ON fleet_worker_lease" in SCHEMA_SQL
+        assert "pg_advisory_xact_lock" in SCHEMA_SQL
 
     def test_no_age_only_reaper_api_exists(self):
         public = {
@@ -729,3 +744,47 @@ def test_ambiguous_is_durable_terminal_status():
     from examples.mcp_server.fleet_state import TERMINAL_STATUSES
 
     assert "ambiguous" in TERMINAL_STATUSES
+
+
+@pytest.mark.asyncio
+async def test_workspace_fence_blocks_admission_before_lease_insert():
+    conn = _FakeConn(fetchrows=[{"capacity": 2}], fence_rows=[{"fence_token": str(uuid.uuid4())}])
+    with pytest.raises(WorkspaceFencedError, match="maintenance fence"):
+        await _state(conn).acquire_slot(
+            pool_name="test", task_id="target", coordinator_id="owner", capacity=2,
+        )
+    sql = [call[1] for call in conn.calls]
+    assert sql.index(fleet_state_module._WORKSPACE_LOCK_SQL) < sql.index(
+        fleet_state_module._GET_WORKSPACE_FENCE_SQL,
+    )
+    assert fleet_state_module._INSERT_LEASE_SQL not in sql
+
+
+@pytest.mark.asyncio
+async def test_workspace_fence_refuses_every_existing_lease():
+    conn = _FakeConn(fetchrows=[_lease_row()])
+    with pytest.raises(WorkspaceFencedError, match="worker lease"):
+        await _state(conn).acquire_workspace_fence(
+            task_id="task-1", owner_id="maintenance", fence_token=str(uuid.uuid4()),
+        )
+    assert all(sql != fleet_state_module._INSERT_WORKSPACE_FENCE_SQL for _, sql, _ in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_workspace_fence_exact_owner_and_token():
+    token = str(uuid.uuid4())
+    row = {"task_id": "target", "fence_token": token, "owner_id": "maintenance", "created_at": NOW}
+    conn = _FakeConn(fetchrows=[None, row, None, None], fence_rows=[None, row, row])
+    state = _state(conn)
+    first = await state.acquire_workspace_fence(task_id="target", owner_id="maintenance", fence_token=token)
+    again = await state.acquire_workspace_fence(task_id="target", owner_id="maintenance", fence_token=token)
+    assert first == again
+    with pytest.raises(WorkspaceFencedError, match="another operation"):
+        await state.acquire_workspace_fence(task_id="target", owner_id="maintenance", fence_token=str(uuid.uuid4()))
+    assert sum(sql == fleet_state_module._INSERT_WORKSPACE_FENCE_SQL for _, sql, _ in conn.calls) == 1
+    release = _FakeConn(execute_results=["DELETE 0", "DELETE 1"])
+    state = _state(release)
+    with pytest.raises(WorkspaceFencedError, match="identity changed"):
+        await state.release_workspace_fence(task_id="target", owner_id="wrong", fence_token=token)
+    await state.release_workspace_fence(task_id="target", owner_id="maintenance", fence_token=token)
+    assert release.calls[-1][2] == ("target", token, "maintenance")

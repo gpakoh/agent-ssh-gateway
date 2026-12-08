@@ -79,6 +79,30 @@ CREATE TABLE IF NOT EXISTS fleet_worker_lease (
 CREATE INDEX IF NOT EXISTS idx_fleet_worker_lease_pool
     ON fleet_worker_lease(pool);
 
+-- Persistent per-task maintenance fence. A process crash does not clear it.
+CREATE TABLE IF NOT EXISTS fleet_workspace_fence (
+    task_id TEXT PRIMARY KEY,
+    fence_token UUID NOT NULL UNIQUE,
+    owner_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- All lease inserts (including old coordinators) serialize with fence
+-- creation on the same global task identity, independent of pool.
+CREATE OR REPLACE FUNCTION fleet_guard_workspace_lease() RETURNS trigger
+LANGUAGE plpgsql AS $fleet_workspace_guard$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('fleet_workspace:' || NEW.task_id, 0));
+    IF EXISTS (SELECT 1 FROM fleet_workspace_fence WHERE task_id = NEW.task_id) THEN
+        RAISE EXCEPTION 'workspace maintenance fence present' USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+END;
+$fleet_workspace_guard$;
+DROP TRIGGER IF EXISTS fleet_guard_workspace_lease ON fleet_worker_lease;
+CREATE TRIGGER fleet_guard_workspace_lease BEFORE INSERT ON fleet_worker_lease
+FOR EACH ROW EXECUTE FUNCTION fleet_guard_workspace_lease();
+
 CREATE TABLE IF NOT EXISTS fleet_task_outcome (
     task_id TEXT PRIMARY KEY,
     pool TEXT NOT NULL,
@@ -157,6 +181,23 @@ _LEASE_COLUMNS: Final = (
 
 _LEASE_SELECT: Final = f"SELECT {_LEASE_COLUMNS} FROM fleet_worker_lease"
 _LEASE_RETURNING: Final = f"RETURNING {_LEASE_COLUMNS}"
+
+_WORKSPACE_LOCK_SQL: Final = """
+SELECT pg_advisory_xact_lock(hashtextextended('fleet_workspace:' || $1::text, 0))
+"""
+_GET_WORKSPACE_FENCE_SQL: Final = """
+SELECT task_id, fence_token::text AS fence_token, owner_id, created_at
+FROM fleet_workspace_fence WHERE task_id = $1
+"""
+_INSERT_WORKSPACE_FENCE_SQL: Final = """
+INSERT INTO fleet_workspace_fence(task_id, fence_token, owner_id)
+VALUES($1, $2::uuid, $3)
+RETURNING task_id, fence_token::text AS fence_token, owner_id, created_at
+"""
+_DELETE_WORKSPACE_FENCE_SQL: Final = """
+DELETE FROM fleet_workspace_fence
+WHERE task_id = $1 AND fence_token = $2::uuid AND owner_id = $3
+"""
 
 _GET_LEASE_SQL: Final = _LEASE_SELECT + " WHERE task_id = $1"
 
@@ -260,6 +301,10 @@ class LeaseConflictError(FleetStateError):
     """The task/job is already associated with a conflicting lease."""
 
 
+class WorkspaceFencedError(FleetStateError):
+    """Task admission or maintenance is blocked by a conflicting durable fence."""
+
+
 class LeaseNotFoundError(FleetStateError):
     """No lease exists for the requested task/token pair."""
 
@@ -283,6 +328,14 @@ class WorkerLease:
     heartbeat_at: datetime | None
     submit_state: str | None = None
     submit_attempted_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class WorkspaceFence:
+    task_id: str
+    fence_token: str
+    owner_id: str
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -423,6 +476,9 @@ class FleetState:
                     f"coordinator requested {capacity}"
                 )
 
+            await conn.execute(_WORKSPACE_LOCK_SQL, task_id)
+            if await conn.fetchrow(_GET_WORKSPACE_FENCE_SQL, task_id) is not None:
+                raise WorkspaceFencedError("task workspace maintenance fence present")
             existing = await conn.fetchrow(_GET_LEASE_SQL, task_id)
             if existing is not None:
                 lease = _lease_from_row(existing)
@@ -473,6 +529,47 @@ class FleetState:
                 active + 1,
                 _lease_from_row(inserted),
             )
+
+    async def acquire_workspace_fence(
+        self, *, task_id: str, owner_id: str, fence_token: str,
+    ) -> WorkspaceFence:
+        """Reserve exactly one task against fleet admission; never reaps a lease.
+
+        The caller supplies a durable operation token for idempotent retry.
+        This only fences fleet admission, not filesystem or delivery writers.
+        No deletion is authorized by acquiring it. No age-based release.
+        """
+        task_id = _require_name(task_id, "task_id")
+        owner_id = _require_name(owner_id, "owner_id")
+        fence_token = str(uuid.UUID(fence_token))
+        pg_pool = await self._ensure_pool()
+        async with pg_pool.acquire() as conn, conn.transaction():
+            await conn.execute(_WORKSPACE_LOCK_SQL, task_id)
+            if await conn.fetchrow(_GET_LEASE_SQL, task_id) is not None:
+                raise WorkspaceFencedError("task has a worker lease")
+            row = await conn.fetchrow(_GET_WORKSPACE_FENCE_SQL, task_id)
+            if row is not None:
+                if row["fence_token"] != fence_token or row["owner_id"] != owner_id:
+                    raise WorkspaceFencedError("workspace fence owned by another operation")
+            else:
+                row = await conn.fetchrow(_INSERT_WORKSPACE_FENCE_SQL, task_id, fence_token, owner_id)
+                if row is None:
+                    raise FleetStateError("workspace fence insert returned no row")
+            return WorkspaceFence(row["task_id"], row["fence_token"], row["owner_id"], row["created_at"])
+
+    async def release_workspace_fence(
+        self, *, task_id: str, owner_id: str, fence_token: str,
+    ) -> None:
+        """Exact-token release only after caller reconciles its operation."""
+        task_id = _require_name(task_id, "task_id")
+        owner_id = _require_name(owner_id, "owner_id")
+        fence_token = str(uuid.UUID(fence_token))
+        pg_pool = await self._ensure_pool()
+        async with pg_pool.acquire() as conn, conn.transaction():
+            await conn.execute(_WORKSPACE_LOCK_SQL, task_id)
+            result = await conn.execute(_DELETE_WORKSPACE_FENCE_SQL, task_id, fence_token, owner_id)
+            if result != "DELETE 1":
+                raise WorkspaceFencedError("workspace fence missing or identity changed")
 
     async def bind_job(self, *, task_id: str, lease_token: str, job_id: str) -> WorkerLease:
         """Bind a gateway job exactly once to an admitted task lease."""
@@ -980,4 +1077,6 @@ __all__ = [
     "TERMINAL_STATUSES",
     "TaskOutcome",
     "WorkerLease",
+    "WorkspaceFence",
+    "WorkspaceFencedError",
 ]
