@@ -820,11 +820,12 @@ class FleetRuntime:
                         classification = "bound_terminal_pending_reconcile"
                         gateway_status = "ambiguous"
                 else:
-                    gateway_status = str(result.get("status") or "") or None
-                    if gateway_status in _GATEWAY_TERMINAL:
-                        classification = "bound_terminal_pending_reconcile"
-                    elif gateway_status in _GATEWAY_ACTIVE:
-                        classification = "live"
+                    if isinstance(result, dict) and result.get("job_id", lease.job_id) == lease.job_id:
+                        gateway_status = str(result.get("status") or "") or None
+                        if gateway_status in _GATEWAY_TERMINAL:
+                            classification = "bound_terminal_pending_reconcile"
+                        elif gateway_status in _GATEWAY_ACTIVE:
+                            classification = "live"
             counts[classification] += 1
             items.append(
                 {
