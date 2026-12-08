@@ -1267,6 +1267,47 @@ except OSError:
     return f'python3 -c {shlex.quote(source)} "$TMP_ROOT" {action}'
 
 
+def _fallback_toolchain_fingerprint_command() -> str:
+    """Observe bounded runtime selection inputs, not a dependency artifact key."""
+    source = r"""
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+
+def executable_identity(path):
+    if not path:
+        raise ValueError("tool unavailable")
+    real = os.path.realpath(path)
+    info = os.stat(real)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("invalid tool identity")
+    return [real, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+try:
+    # Do not persist raw paths, environment values or credentials in the
+    # stamp. Only explicit interpreter/install-mode inputs are observed.
+    keys = (
+        "PATH", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_PYTHON_DOWNLOADS",
+        "UV_PYTHON_INSTALL_DIR", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
+        "UV_LINK_MODE", "UV_CACHE_DIR", "UV_NO_CACHE", "UV_CONFIG_FILE", "UV_NO_CONFIG",
+    )
+    identity = [
+        1, sys.version, os.uname().machine,
+        executable_identity(sys.executable),
+        executable_identity(shutil.which("uv")),
+        [[key, os.environ.get(key)] for key in keys],
+    ]
+    print(hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest())
+except (OSError, ValueError):
+    print("VERIFIER_BOOTSTRAP_FAILED: toolchain identity unavailable", file=sys.stderr)
+    raise SystemExit(90)
+"""
+    return "python3 -I -S -c " + shlex.quote(source)
+
+
 def _build_readonly_fallback_script(
     tool_key: str,
     project_dir: str,
@@ -1349,8 +1390,11 @@ def _build_readonly_fallback_script(
         "  fi",
         '  printf \'[project]\\nname = "mcp-verifier-requirements-only"\\nversion = "0.0.0"\\n\' > "$SOURCE_META_NEW"',
         "fi",
+        # A legacy empty stamp or changed interpreter/installer selection
+        # cannot authorize reuse, even with identical source manifests.
+        'TOOLCHAIN_KEY=$(' + _fallback_toolchain_fingerprint_command() + ') || exit 90',
         "NEED_SYNC=0",
-        'if [ ! -f "$STAMP" ]; then NEED_SYNC=1; fi',
+        'if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$TOOLCHAIN_KEY" ]; then NEED_SYNC=1; fi',
         'if [ ! -f "$SOURCE_META" ] || ! diff -q "$SOURCE_META_NEW" "$SOURCE_META" >/dev/null 2>&1; then NEED_SYNC=1; fi',
         'if [ -f "$PROJECT_DIR/uv.lock" ]; then',
         "  HAS_LOCK=1",
@@ -1438,7 +1482,10 @@ def _build_readonly_fallback_script(
         '    SYNC_PROJECT="$TMP_ROOT"',
         "  fi",
         '  cp "$SOURCE_META_NEW" "$SOURCE_META"',
-        '  touch "$STAMP"',
+        '  if [ "$(' + _fallback_toolchain_fingerprint_command() + ')" != "$TOOLCHAIN_KEY" ]; then',
+        '    echo "VERIFIER_BOOTSTRAP_FAILED: toolchain selection changed during sync" >&2; exit 90',
+        "  fi",
+        '  printf "%s\\n" "$TOOLCHAIN_KEY" > "$STAMP"',
         "else",
         '  if [ $HAS_LOCK -eq 1 ]; then SYNC_PROJECT="$PROJECT_DIR"; else SYNC_PROJECT="$TMP_ROOT"; fi',
         "fi",

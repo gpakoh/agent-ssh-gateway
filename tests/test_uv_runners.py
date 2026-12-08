@@ -883,6 +883,82 @@ def test_readonly_fallback_locked_project_executes_from_source_with_external_ven
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_fallback_reuse_requires_same_toolchain_selection(
+    tmp_path, trusted_verifier_root, locked,
+):
+    import subprocess
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.0.0"\n')
+    if locked:
+        (project / "uv.lock").write_text("version = 1\n")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    uv = fake_bin / "uv"
+    fake = (
+        '#!/bin/sh\n'
+        'if [ "$1" = sync ]; then\n'
+        '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        'fi\n'
+        'exit 0\n'
+    )
+    uv.write_text(fake)
+    uv.chmod(0o755)
+    env = dict(
+        os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}",
+        UV_PYTHON="3.12", UV_LINK_MODE="hardlink",
+    )
+    script = _build_readonly_fallback_script("pytest", str(project), ["."])
+
+    def run(expect_sync):
+        result = subprocess.run(
+            ["sh", "-c", script], env=env, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert ("VERIFIER_CHECK_PHASE: sync" in result.stderr) is expect_sync
+
+    run(True)
+    run(False)
+    env["UV_PYTHON"] = "3.13"
+    run(True)
+    run(False)
+    env["UV_LINK_MODE"] = "copy"
+    run(True)
+    run(False)
+    uv.write_text(fake + "# changed executable\n")
+    run(True)
+    run(False)
+    stamp = next(trusted_verifier_root.glob("*/fallback-u*/.uv_sync_stamp"))
+    assert len(stamp.read_text().strip()) == 64
+
+    # A legacy stamp is migrated once; identical inputs then reuse again.
+    stamp.write_text("")
+    run(True)
+    run(False)
+
+    # A changed installer during sync must not publish a success stamp.
+    uv.write_text(fake.replace('if [ "$1" = sync ]; then', 'if [ "$1" = sync ]; then\n'
+                              '  printf "# changed during sync\\n" >> "$0"'))
+    failed = subprocess.run(
+        ["sh", "-c", script], env=env, text=True, capture_output=True,
+        timeout=15, check=False,
+    )
+    assert failed.returncode == 90, failed.stdout + failed.stderr
+    assert "toolchain selection changed during sync" in failed.stderr
+    assert "VERIFIER_CHECK_PHASE: execute" not in failed.stderr
+    assert not stamp.exists()
+    uv.write_text(fake)
+    run(True)
+    run(False)
+
+
 @pytest.mark.parametrize("with_pyproject", [False, True])
 def test_readonly_fallback_legacy_requirements_execute_without_source_mutation(
     tmp_path, trusted_verifier_root, with_pyproject
