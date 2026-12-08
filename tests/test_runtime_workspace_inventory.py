@@ -1056,3 +1056,34 @@ def test_reconcile_preserves_ambiguous_or_foreign_task_state(
     assert result.workspace_head_reachable is None
     assert result.tree is None
     assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize("layout, reason", [
+    ("invalid_fingerprint", "invalid_attempt_binding"),
+    ("foreign_without_task", "delivery_identity_mismatch"),
+    ("blank_job", "invalid_attempt_binding"),
+    ("missing_binding", "missing_attempt_binding"),
+])
+def test_reconcile_blocks_unverifiable_trusted_attempt(
+    index_reference, roots, tmp_path, layout, reason,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, _, delivery, _ = roots
+    if layout == "invalid_fingerprint":
+        trusted_task(delivery, fingerprint=" ")
+    elif layout == "foreign_without_task":
+        (state / "archive" / TASK / "task.json").unlink()
+        (state / "archive" / TASK).rmdir()
+        trusted_task(delivery, project="foreign")
+    elif layout == "blank_job":
+        trusted_task(delivery, job_id=" ")
+    else:
+        task = trusted_task(delivery)
+        (task / "attempt-binding.json").unlink()
+
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == reason
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized

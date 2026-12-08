@@ -74,6 +74,7 @@ class WorkspaceObservation:
     verifier_key: str | None = None
     verifier_lock: str = "unknown"
     reason: str = "unverifiable_workspace"
+    delivery_reason: str | None = None
     deletion_authorized: bool = False
 
 
@@ -258,7 +259,12 @@ def _delivery(
         with _child(root, project_dir) as pfd, _child(pfd, task_dir) as tfd:
             # The trusted attempt reservation exists independently of
             # worker metadata and delivery contract publication.
-            binding = _json(tfd, ATTEMPT_BINDING_FILENAME, budget)
+            try:
+                binding = _json(tfd, ATTEMPT_BINDING_FILENAME, budget)
+            except FileNotFoundError:
+                # An existing trusted task directory is not evidence that
+                # no attempt was reserved: distinguish it from an absent root.
+                return None, None, None, None, "missing_attempt_binding"
             if (
                 type(binding.get("version")) is not int
                 or binding["version"] != 1
@@ -271,11 +277,13 @@ def _delivery(
             job = binding.get("job_id")
             if (
                 not isinstance(attempt, str) or not _ATTEMPT.fullmatch(attempt)
-                or not isinstance(fingerprint, str) or not fingerprint
+                or not isinstance(fingerprint, str) or not fingerprint.strip()
             ):
                 return None, None, None, None, "invalid_attempt_binding"
-            if not isinstance(job, str) or not job:
+            if job is None:
                 return attempt, None, None, None, "unbound_attempt"
+            if not isinstance(job, str) or not job.strip():
+                return attempt, None, None, None, "invalid_attempt_binding"
             try:
                 contract = _json(tfd, CONTRACT_FILENAME, budget)
             except FileNotFoundError:
@@ -333,9 +341,9 @@ def _observe(
                 verifier_key=verifier_key, verifier_lock=_verifier_lock_state(verifier_key),
             )
             if (current is not None and archived is not None) or (current is None and archived is None):
-                attempt, job, _, _, _ = _delivery(delivery, project, task_id, None, budget)
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
                 return replace(
-                    observation, attempt_id=attempt, job_id=job,
+                    observation, attempt_id=attempt, job_id=job, delivery_reason=delivery_reason,
                     reason="ambiguous_task_state" if current is not None else "missing_task_state",
                 )
             meta = current if current is not None else archived
@@ -345,10 +353,10 @@ def _observe(
                 # Preserve independent trusted attempt evidence even when the
                 # worker record belongs to a different task. Its base and
                 # source identities must not be used to qualify delivery.
-                attempt, job, _, _, _ = _delivery(delivery, project, task_id, None, budget)
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
                 return replace(
                     observation, state_location=location, attempt_id=attempt,
-                    job_id=job, reason="task_identity_mismatch",
+                    job_id=job, reason="task_identity_mismatch", delivery_reason=delivery_reason,
                 )
             contract = resolve_task_source_contract(meta)
             base = contract["base_ref"]
@@ -356,6 +364,7 @@ def _observe(
             attempt, job, delivered, receipt_digest, reason = _delivery(
                 delivery, project, task_id, base, budget,
             )
+            delivery_reason = reason
             if current is not None:
                 reason = "current_task_state"
             elif branch is not None or head is None:
@@ -365,7 +374,7 @@ def _observe(
             return replace(
                 observation, state_location=location, base_ref=base, source_ref=source,
                 attempt_id=attempt, job_id=job, delivery_head=delivered,
-                delivery_receipt_sha256=receipt_digest, reason=reason,
+                delivery_receipt_sha256=receipt_digest, reason=reason, delivery_reason=delivery_reason,
             )
     except _Unsafe as exc:
         return WorkspaceObservation(task_id, reason=str(exc))
@@ -1354,6 +1363,11 @@ def reconcile_runtime_workspace(
     )
     if before.state_location == "tasks":
         return replace(evidence, reason="current_task_state")
+    if before.delivery_reason in {
+        "invalid_attempt_binding", "delivery_identity_mismatch", "missing_attempt_binding",
+        "unverified_delivery_receipt",
+    }:
+        return replace(evidence, reason=before.delivery_reason)
     if before.attempt_id is not None and before.job_id is None:
         return replace(evidence, reason="unbound_attempt")
     if before.reason in {"ambiguous_task_state", "task_identity_mismatch"}:
