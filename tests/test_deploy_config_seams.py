@@ -2071,7 +2071,10 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         ("Build mcp-server image", "CI_SMOKE_MCP_IMAGE_ID"),
         ("Build sshd executor image", "CI_SMOKE_SSHD_IMAGE_ID"),
     ])
-    @pytest.mark.parametrize("mode", ["success", "failed", "missing", "mismatch"])
+    @pytest.mark.parametrize("mode", [
+        "success", "failed", "missing", "mismatch", "retry_missing", "fallback_missing",
+        "retry_success", "fallback_success",
+    ])
     def test_build_records_only_successful_immutable_id(
         self, tmp_path, monkeypatch, step_name, env_name, mode,
     ):
@@ -2100,6 +2103,17 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
             "  test -n \"$iidfile\"\n"
             "  printf '%s\\n' \"$iidfile\" >> \"$IID_LOG\"\n"
             "  [ \"$MODE\" != missing ] || exit 0\n"
+            "  case \"$MODE\" in\n"
+            "  retry_*|fallback_*)\n"
+            "    count=$(wc -l < \"$IID_LOG\")\n"
+            "    limit=1; [[ \"$MODE\" != fallback_* ]] || limit=3\n"
+            "    if [ \"$count\" -le \"$limit\" ]; then\n"
+            "      printf '%s\\n' \"$EXPECTED_ID\" > \"$iidfile\"\n"
+            "      echo 'TLS handshake timeout' >&2; exit 1\n"
+            "    fi\n"
+            "    [[ \"$MODE\" != *_missing ]] || exit 0\n"
+            "    test ! -s \"$iidfile\" || exit 99;;\n"
+            "  esac\n"
             "  printf '%s\\n' \"$EXPECTED_ID\" > \"$iidfile\"\n"
             "  [ \"$MODE\" != failed ] || exit 9;;\n"
             "image)\n"
@@ -2118,18 +2132,22 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         monkeypatch.setenv("IID_LOG", str(iid_log))
         monkeypatch.setenv("EXPECTED_ID", image_id)
         monkeypatch.setenv("MODE", mode)
+        monkeypatch.setenv("CI_DOCKER_BUILD_RETRY_DELAY_SECONDS", "0")
+        monkeypatch.setenv("CI_DOCKER_BUILD_MAX_ATTEMPTS", "3")
         for key in ("DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY", "DOCKER_NO_PROXY"):
             monkeypatch.setenv(key, "")
         result = subprocess.run(
             ["bash", "-c", run], cwd=tmp_path, capture_output=True, text=True, check=False,
         )
-        if mode == "success":
+        if mode in {"success", "retry_success", "fallback_success"}:
             assert result.returncode == 0, result.stderr
             assert env_file.read_text() == f"{env_name}={image_id}\n"
         else:
             assert result.returncode != 0
             assert not env_file.exists()
-        assert all(not Path(name).exists() for name in iid_log.read_text().splitlines())
+        attempts = iid_log.read_text().splitlines()
+        assert len(attempts) == (4 if mode.startswith("fallback_") else 2 if mode.startswith("retry_") else 1)
+        assert all(not Path(name).exists() for name in attempts)
 
     def test_pre_push_smoke_uses_immutable_local_image_ids(self):
         """The smoke gate runs before registry push, so it must never fall

@@ -25,9 +25,27 @@ is_transient_network_failure() {
 
 original_args=("$@")
 proxy_build_arg_present=0
+iidfile=""
 direct_args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --iidfile)
+      if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$iidfile" ]; then
+        echo "expected one nonempty --iidfile path" >&2
+        exit 2
+      fi
+      iidfile="$2"
+      direct_args+=("$1" "$2")
+      shift
+      ;;
+    --iidfile=*)
+      if [ -z "${1#*=}" ] || [ -n "$iidfile" ]; then
+        echo "expected one nonempty --iidfile path" >&2
+        exit 2
+      fi
+      iidfile="${1#*=}"
+      direct_args+=("$1")
+      ;;
     --build-arg)
       direct_args+=("$1")
       shift
@@ -101,8 +119,20 @@ notice() {
   printf '::notice::docker-build-%s %s\n' "$1" "$2" >&2
 }
 
+# An image ID is evidence from one successful build, not from an earlier
+# failed attempt. Reset only the caller's explicit output file, never a tag.
+reset_iidfile() {
+  [ -n "$iidfile" ] || return 0
+  if [ -L "$iidfile" ] || { [ -e "$iidfile" ] && [ ! -f "$iidfile" ]; }; then
+    echo "unsafe --iidfile output path" >&2
+    return 2
+  fi
+  rm -f -- "$iidfile"
+}
+
 attempt=1
 while [ "$attempt" -le "$max_attempts" ]; do
+  reset_iidfile || exit 2
   : > "$log_file"
   start_epoch=$(date +%s)
   notice start "phase=${phase} runner=${runner} run_id=${run_id} job=${job} attempt=${attempt}/${max_attempts}"
@@ -126,6 +156,7 @@ while [ "$attempt" -le "$max_attempts" ]; do
   if [ "$attempt" -ge "$max_attempts" ]; then
     if [ "$proxy_build_arg_present" -eq 1 ]; then
       echo "::warning::docker build proxy retries exhausted; trying one direct fallback with proxy build args cleared" >&2
+      reset_iidfile || exit 2
       : > "$log_file"
       start_epoch=$(date +%s)
       notice direct-fallback-start "phase=${phase} runner=${runner} run_id=${run_id} job=${job}"
