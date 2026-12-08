@@ -4751,13 +4751,17 @@ class TestPrepareAgentTaskRetry:
         assert result["code"] == "AGENT_TASK_NOT_TERMINAL"
         assert not (tmp_path / ".ai-bridge" / "tasks" / "retry-task-002").exists()
 
-    def test_refuses_to_overwrite_existing_retry_task(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("existing_folder", ["tasks", "archive"])
+    def test_refuses_to_overwrite_existing_retry_task(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_folder: str) -> None:
         monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
         source = "source-task-003"
         retry = "retry-task-003"
         self._write_source_task(tmp_path, source, status="failed", job_id="job-failed")
         self._mark_never_submitted(tmp_path, source)
-        (tmp_path / ".ai-bridge" / "tasks" / retry).mkdir(parents=True)
+        existing = tmp_path / ".ai-bridge" / existing_folder / retry
+        existing.mkdir(parents=True)
+        evidence = existing / "task.json"
+        evidence.write_text("original evidence", encoding="utf-8")
 
         result = prepare_agent_task_retry(
             self._shell_run_cmd(tmp_path),
@@ -4772,6 +4776,38 @@ class TestPrepareAgentTaskRetry:
 
         assert result["exit_code"] == 1
         assert result["code"] == "ALREADY_EXISTS"
+        assert evidence.read_text(encoding="utf-8") == "original evidence"
+        if existing_folder == "archive":
+            assert not (tmp_path / ".ai-bridge" / "tasks" / retry).exists()
+
+    def test_retry_claim_refuses_raced_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
+        source, retry = "source-task-race-001", "retry-task-race-001"
+        self._write_source_task(tmp_path, source, status="created", job_id="")
+        self._mark_never_submitted(tmp_path, source)
+
+        def raced_write(project, script):
+            marker = 'mkdir "$td" || exit 47'
+            assert script.count(marker) == 1
+            # Deterministic interleaving: another writer wins the claim.
+            script = script.replace(
+                marker, 'mkdir "$td"\nprintf %s winner > "$td/task.json"\n' + marker,
+            )
+            return self._shell_run_script(tmp_path)(project, script)
+
+        result = prepare_agent_task_retry(
+            self._shell_run_cmd(tmp_path),
+            raced_write,
+            project="my-proj",
+            source_task_id=source,
+            retry_task_id=retry,
+            trusted_never_submitted=True,
+            trusted_retry_seed=self._trusted_seed(tmp_path, source),
+        )
+        assert result["exit_code"] != 0
+        target = tmp_path / ".ai-bridge" / "tasks" / retry
+        assert (target / "task.json").read_text(encoding="utf-8") == "winner"
+        assert not (target / "current-plan.md").exists()
 
     def test_allows_retry_with_trusted_never_submitted_proof(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)

@@ -256,15 +256,15 @@ def _delivery(
     task_dir = "task-" + hashlib.sha256(task_id.encode()).hexdigest()[:24]
     try:
         with _child(root, project_dir) as pfd, _child(pfd, task_dir) as tfd:
-            contract = _json(tfd, CONTRACT_FILENAME, budget)
+            # The trusted attempt reservation exists independently of
+            # worker metadata and delivery contract publication.
             binding = _json(tfd, ATTEMPT_BINDING_FILENAME, budget)
-            if any(
-                type(record.get("version")) is not int
-                or record["version"] != 1
-                or record.get("project") != project
-                or record.get("task_id") != task_id
-                for record in (contract, binding)
-            ) or not base or contract.get("base_ref") != base:
+            if (
+                type(binding.get("version")) is not int
+                or binding["version"] != 1
+                or binding.get("project") != project
+                or binding.get("task_id") != task_id
+            ):
                 return None, None, None, None, "delivery_identity_mismatch"
             attempt = binding.get("attempt_id")
             fingerprint = binding.get("fingerprint")
@@ -276,6 +276,18 @@ def _delivery(
                 return None, None, None, None, "invalid_attempt_binding"
             if not isinstance(job, str) or not job:
                 return attempt, None, None, None, "unbound_attempt"
+            try:
+                contract = _json(tfd, CONTRACT_FILENAME, budget)
+            except FileNotFoundError:
+                return attempt, job, None, None, "missing_trusted_task_state"
+            if (
+                type(contract.get("version")) is not int
+                or contract["version"] != 1
+                or contract.get("project") != project
+                or contract.get("task_id") != task_id
+                or not base or contract.get("base_ref") != base
+            ):
+                return attempt, job, None, None, "delivery_identity_mismatch"
             attempt_dir = "attempt-" + hashlib.sha256(attempt.encode()).hexdigest()[:24]
             try:
                 with _child(tfd, attempt_dir) as afd:
@@ -320,11 +332,14 @@ def _observe(
                 head=head, branch=branch,
                 verifier_key=verifier_key, verifier_lock=_verifier_lock_state(verifier_key),
             )
-            if current is not None and archived is not None:
-                return replace(observation, reason="ambiguous_task_state")
+            if (current is not None and archived is not None) or (current is None and archived is None):
+                attempt, job, _, _, _ = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, attempt_id=attempt, job_id=job,
+                    reason="ambiguous_task_state" if current is not None else "missing_task_state",
+                )
             meta = current if current is not None else archived
-            if meta is None:
-                return replace(observation, reason="missing_task_state")
+            assert meta is not None
             location = "tasks" if current is not None else "archive"
             if meta.get("task_id") != task_id:
                 return replace(observation, reason="task_identity_mismatch")
@@ -1332,6 +1347,8 @@ def reconcile_runtime_workspace(
     )
     if before.state_location == "tasks":
         return replace(evidence, reason="current_task_state")
+    if before.attempt_id is not None and before.job_id is None:
+        return replace(evidence, reason="unbound_attempt")
     if before.head is None or before.inode is None:
         return evidence
     try:

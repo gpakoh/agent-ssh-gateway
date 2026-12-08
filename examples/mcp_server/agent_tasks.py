@@ -3735,7 +3735,11 @@ def write_agent_task(
         parts.append(_encoded_write(f"{td}/worktree-path.txt", worktree_path))
     if base_ref:
         parts.append(_encoded_write(f"{td}/base-ref.txt", base_ref))
-    result = run_cmd(project, "\n".join(parts))
+    try:
+        with source_directory_admission(project, create=True):
+            result = run_cmd(project, "\n".join(parts))
+    except SourceLifecycleError as exc:
+        return {"stdout": "", "stderr": str(exc), "exit_code": 1, "code": "WORKSPACE_CONTENDED"}
     if result.get("exit_code") != 0:
         return {
             "stdout": "",
@@ -4038,14 +4042,22 @@ def prepare_agent_task_retry(
         ),
     }
     tasks_dir = task_tasks_dir(project)
-    guard_paths = [tasks_dir, td, *files]
+    archived = task_archive_path(project, retry_task_id)
+    guard_paths = [tasks_dir, td, archived, *files]
     parts = [
         f"tasks_dir={shlex.quote(tasks_dir)}",
         f"td={shlex.quote(td)}",
+        f"archived={shlex.quote(archived)}",
         *_symlink_guard_lines(guard_paths),
-        'if [ -e "$td" ]; then exit 48; fi',
-        'mkdir -p "$td" || exit 47',
+        'if [ -e "$td" ] || [ -e "$archived" ]; then exit 48; fi',
+        'mkdir -p "$tasks_dir" || exit 47',
         *_symlink_guard_lines(guard_paths),
+        'if [ -e "$archived" ]; then exit 48; fi',
+        # Claim the fresh retry directory atomically; never join another
+        # retry writer's directory after an existence check.
+        'mkdir "$td" || exit 47',
+        *_symlink_guard_lines(guard_paths),
+        'if [ -e "$archived" ]; then exit 48; fi',
     ]
     for target, content in files.items():
         parts.append(_encoded_write(target, content))

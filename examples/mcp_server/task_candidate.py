@@ -740,7 +740,10 @@ def resolve_task_attempt_identity(
     normalized_fingerprint = fingerprint.strip()
     if not normalized_fingerprint:
         raise CandidateError("trusted attempt identity requires fingerprint")
-    with _candidate_root_lock():
+    # Reserve execution identity under the same admission used by task
+    # writers. An unbound preclaim must remain protected until reconciled;
+    # post-dispatch job binding must still be able to record acceptance.
+    with managed_source_admission(project, create=True), _candidate_root_lock():
         path = _candidate_task_dir(project, task_id) / ATTEMPT_BINDING_FILENAME
         if path.exists() or path.is_symlink():
             existing = _read_json(path)
