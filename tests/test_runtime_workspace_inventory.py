@@ -1064,6 +1064,91 @@ def test_reconcile_preserves_ambiguous_or_foreign_task_state(
 
 
 @pytest.mark.parametrize("folder", ["tasks", "archive"])
+@pytest.mark.parametrize("invalid", ["missing", "malformed", "list", "symlink"])
+@pytest.mark.parametrize("binding", ["absent", "unbound", "bound"])
+def test_invalid_worker_metadata_preserves_observed_identity(
+    index_reference, roots, tmp_path, folder, invalid, binding,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, workspace, delivery, _ = roots
+    _, _, first = index_reference
+    directory = state / "archive" / TASK
+    if folder == "tasks":
+        destination = state / folder / TASK
+        directory.rename(destination)
+        directory = destination
+    metadata = directory / "task.json"
+    if invalid == "missing":
+        metadata.unlink()
+    elif invalid == "malformed":
+        metadata.write_text("{")
+    elif invalid == "list":
+        metadata.write_text("[]")
+    else:
+        metadata.unlink()
+        metadata.symlink_to(workspace / ".git/HEAD")
+    if binding != "absent":
+        trusted_task(delivery, job_id=None if binding == "unbound" else "job-id")
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == first
+    assert row.inode == workspace.stat().st_ino
+    assert row.state_location == folder
+    assert row.reason == "invalid_task_metadata"
+    assert row.base_ref is None and row.source_ref is None
+    assert row.attempt_id == ("b" * 32 if binding != "absent" else None)
+    assert row.job_id == ("job-id" if binding == "bound" else None)
+    assert row.delivery_head is None
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == (
+        "current_task_state" if folder == "tasks" else
+        "unbound_attempt" if binding == "unbound" else
+        "delivery_identity_mismatch" if binding == "bound" else
+        "invalid_task_metadata"
+    )
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize("invalid_folder", ["tasks", "archive", "both"])
+def test_unreadable_duplicate_task_state_keeps_current_guard(
+    index_reference, roots, tmp_path, invalid_folder,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, _, _, _ = roots
+    _, _, first = index_reference
+    current = write_task(state, "tasks", base_ref=first)
+    archive = state / "archive" / TASK
+    for folder, path in (("tasks", current), ("archive", archive)):
+        if invalid_folder in {folder, "both"}:
+            (path / "task.json").unlink()
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == first
+    assert row.state_location == "tasks"
+    assert row.reason == "invalid_task_metadata"
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "current_task_state"
+    assert result.workspace_head_reachable is None
+    assert not result.deletion_authorized
+
+
+def test_task_metadata_read_preserves_aggregate_budget_failure(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, _, _, _ = roots
+    write_task(state)
+    monkeypatch.setattr(inventory, "_MAX_METADATA", 42)
+    result = inventory.inventory_runtime_workspaces(PROJECT)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "metadata_budget_exhausted"
+    assert result.workspaces == ()
+
+
+@pytest.mark.parametrize("folder", ["tasks", "archive"])
 @pytest.mark.parametrize("invalid", [
     {"source_ref": 123},
     {"source_mode": "dirty_worktree_snapshot"},

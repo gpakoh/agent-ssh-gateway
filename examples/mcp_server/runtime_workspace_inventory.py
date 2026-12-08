@@ -153,6 +153,20 @@ def _task_metadata(parent: int | None, task_id: str, budget: _Budget) -> dict | 
         raise _Unsafe("incomplete_task_metadata") from None
 
 
+def _task_metadata_observation(
+    parent: int | None, task_id: str, budget: _Budget,
+) -> tuple[dict | None, bool]:
+    """Distinguish unavailable metadata from an absent task directory.
+
+    The aggregate budget exception must propagate, not qualify a partial
+    inventory as complete.
+    """
+    try:
+        return _task_metadata(parent, task_id, budget), False
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None, True
+
+
 def _valid_branch(branch: str) -> bool:
     return bool(
         len(branch) <= 1024
@@ -332,14 +346,23 @@ def _observe(
         with _child(root, task_id) as fd:
             identity = os.fstat(fd)
             head, branch = _head(fd, budget)
-            current = _task_metadata(active, task_id, budget)
-            archived = _task_metadata(archive, task_id, budget)
             verifier_key = Path(verifier_project_root(str(workspace))).name
             observation = WorkspaceObservation(
                 task_id=task_id, device=identity.st_dev, inode=identity.st_ino,
                 head=head, branch=branch,
                 verifier_key=verifier_key, verifier_lock=_verifier_lock_state(verifier_key),
             )
+            current, current_invalid = _task_metadata_observation(active, task_id, budget)
+            archived, archive_invalid = _task_metadata_observation(archive, task_id, budget)
+            if current_invalid or archive_invalid:
+                # A failed read is not proof of absence. Prefer the current
+                # task guard whenever current state exists or is uncertain.
+                location = "tasks" if current_invalid or current is not None else "archive"
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, state_location=location, attempt_id=attempt,
+                    job_id=job, reason="invalid_task_metadata", delivery_reason=delivery_reason,
+                )
             if (current is not None and archived is not None) or (current is None and archived is None):
                 attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
                 return replace(
@@ -1397,6 +1420,7 @@ def reconcile_runtime_workspace(
         return replace(evidence, reason="unbound_attempt")
     if before.reason in {
         "ambiguous_task_state", "task_identity_mismatch", "invalid_task_source_contract",
+        "invalid_task_metadata",
     }:
         return replace(evidence, reason=before.reason)
     if before.head is None or before.inode is None:
