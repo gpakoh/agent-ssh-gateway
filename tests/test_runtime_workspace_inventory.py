@@ -1063,6 +1063,49 @@ def test_reconcile_preserves_ambiguous_or_foreign_task_state(
     assert not result.deletion_authorized
 
 
+@pytest.mark.parametrize("folder", ["tasks", "archive"])
+@pytest.mark.parametrize("invalid", [
+    {"source_ref": 123},
+    {"source_mode": "dirty_worktree_snapshot"},
+    {"base_ref": "master"},
+])
+@pytest.mark.parametrize("preclaim", [False, True])
+def test_invalid_source_preserves_independent_attempt(
+    index_reference, roots, tmp_path, folder, invalid, preclaim,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, workspace, delivery, _ = roots
+    _, _, first = index_reference
+    directory = state / "archive" / TASK
+    if folder == "tasks":
+        destination = state / folder / TASK
+        directory.rename(destination)
+        directory = destination
+    (directory / "task.json").write_text(json.dumps({
+        "task_id": TASK, "base_ref": first, **invalid,
+    }))
+    if preclaim:
+        trusted_task(delivery, job_id=None)
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == first
+    assert row.inode == workspace.stat().st_ino
+    assert row.state_location == folder
+    assert row.reason == "invalid_task_source_contract"
+    assert row.base_ref is None and row.source_ref is None
+    assert row.attempt_id == ("b" * 32 if preclaim else None)
+    assert row.job_id is None and row.delivery_head is None
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    expected = "current_task_state" if folder == "tasks" else (
+        "unbound_attempt" if preclaim else "invalid_task_source_contract"
+    )
+    assert result.reason == expected
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized
+
+
 @pytest.mark.parametrize("layout, reason", [
     ("invalid_fingerprint", "invalid_attempt_binding"),
     ("foreign_without_task", "delivery_identity_mismatch"),
