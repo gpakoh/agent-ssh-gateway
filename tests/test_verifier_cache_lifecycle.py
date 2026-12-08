@@ -83,6 +83,39 @@ def test_reclaim_exact_terminal_generated_trees_preserves_lock_and_metadata(cach
         assert lease.reclaim(source) == {"state": "reclaimed", "removed_trees": 0}
 
 
+@pytest.mark.parametrize("with_venv", [False, True])
+def test_terminal_reclaim_includes_owned_fallback_bytecode(cache_tree, with_venv):
+    source, root, lock = cache_tree
+    fallback = root / "fallback-u1000-mcpuser"
+    if not with_venv:
+        import shutil
+
+        shutil.rmtree(fallback / ".venv")
+    pycache = fallback / ".pycache"
+    pycache.mkdir(mode=0o700)
+    (pycache / "generated.pyc").write_bytes(b"fixture")
+    (fallback / "unknown").write_text("retain")
+    inode = lock.stat().st_ino
+    with storage.terminal_verifier_lease(source) as lease:
+        result = lease.reclaim(source)
+    assert result == {"state": "reclaimed", "removed_trees": 7 if with_venv else 6}
+    assert not pycache.exists()
+    assert (fallback / "unknown").read_text() == "retain"
+    assert lock.stat().st_ino == inode
+
+
+def test_unsafe_fallback_bytecode_preserves_all_trees(cache_tree, tmp_path):
+    source, root, _ = cache_tree
+    outside = tmp_path / "outside-cache"
+    outside.mkdir()
+    (outside / "preserve").touch()
+    (root / "fallback-u1000-mcpuser" / ".pycache").symlink_to(outside)
+    with storage.terminal_verifier_lease(source) as lease:
+        assert lease.reclaim(source) == {"state": "deferred_unsafe", "removed_trees": 0}
+    assert (outside / "preserve").exists()
+    assert (root / ".venv" / "payload").exists()
+
+
 def test_first_use_lock_blocks_writer_before_source_removal(tmp_path, monkeypatch):
     base = tmp_path / "verifier"
     base.mkdir(mode=0o700)

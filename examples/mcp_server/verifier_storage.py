@@ -127,6 +127,12 @@ def _generated_trees(root: Path, device: int) -> list[Path]:
                 _real_owned_dir(child, device)
                 if _generated_venv(child / ".venv", device):
                     targets.append(child / ".venv")
+                # The read-only fallback writes bytecode here, independently
+                # of the venv and the primary cache/pycache directory.
+                bytecode = child / ".pycache"
+                if _stat(bytecode) is not None:
+                    _real_owned_dir(bytecode, device)
+                    targets.append(bytecode)
     return targets
 
 
