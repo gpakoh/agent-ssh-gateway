@@ -73,6 +73,7 @@ class RetentionInventory:
     allocated_bytes: int
     excluded_entries: int
     deletion_authorized: bool = False
+    bundle_inventory_complete: bool = False
 
 
 class _Incomplete(RuntimeError):
@@ -238,6 +239,8 @@ def inventory_source_retention(
     All existing task and archive records protect their base and source refs,
     irrespective of state. Unknown legacy/malformed metadata fails closed.
     No blob contents, task messages, host paths or digest values are returned.
+    Physical bundle totals are observed before pin resolution. They are complete
+    only when bundle_inventory_complete is true, even if pin resolution fails.
     The scan is not a snapshot; concurrent writers may invalidate observations.
     """
     if type(min_age_days) is not int or not 1 <= min_age_days <= 3650:
@@ -251,22 +254,11 @@ def inventory_source_retention(
     rows: list[BundleObservation] = []
     total = allocated = excluded = 0
     budget = _Budget(max_entries)
+    bundle_inventory_complete = False
     try:
         with source_directory_admission(project, exclusive=True) as source_fd:
             if source_fd is None:
                 raise _Incomplete("source_root_unconfigured")
-            for folder in (task_tasks_dir(project), task_archive_dir(project)):
-                with open_directory(Path(folder)) as fd, os.scandir(fd) as entries:
-                    for entry in entries:
-                        budget.entry()
-                        contract = resolve_task_source_contract(_task_metadata(fd, entry.name, budget))
-                        for key in ("base_ref", "source_ref"):
-                            ref = contract[key]
-                            if not ref:
-                                raise _Incomplete("unknown_task_source")
-                            pins.add(ref.lower())
-            _delivery_pins(project, budget, pins)
-            _candidate_pins(project, budget, pins)
             with os.scandir(source_fd) as entries:
                 for entry in entries:
                     budget.entry()
@@ -279,16 +271,34 @@ def inventory_source_retention(
                     size_on_disk = st.st_blocks * 512
                     allocated += size_on_disk
                     ref = match.group(1)
-                    if ref not in pins and st.st_mtime_ns <= cutoff_ns:
+                    if st.st_mtime_ns <= cutoff_ns:
                         rows.append(BundleObservation(
                             ref, st.st_dev, st.st_ino, st.st_size, size_on_disk,
                             st.st_mtime_ns, st.st_ctime_ns,
                         ))
+            bundle_inventory_complete = True
+            for folder in (task_tasks_dir(project), task_archive_dir(project)):
+                with open_directory(Path(folder)) as fd, os.scandir(fd) as entries:
+                    for entry in entries:
+                        budget.entry()
+                        contract = resolve_task_source_contract(_task_metadata(fd, entry.name, budget))
+                        for key in ("base_ref", "source_ref"):
+                            ref = contract[key]
+                            if not ref:
+                                raise _Incomplete("unknown_task_source")
+                            pins.add(ref.lower())
+            _delivery_pins(project, budget, pins)
+            _candidate_pins(project, budget, pins)
     except SourceLifecycleError as exc:
-        return RetentionInventory(False, exc.reason, tuple(sorted(pins)), (), total, allocated, excluded)
+        return RetentionInventory(False, exc.reason, tuple(sorted(pins)), (), total, allocated, excluded,
+                                  bundle_inventory_complete=bundle_inventory_complete)
     except _Incomplete as exc:
-        return RetentionInventory(False, str(exc), tuple(sorted(pins)), (), total, allocated, excluded)
+        return RetentionInventory(False, str(exc), tuple(sorted(pins)), (), total, allocated, excluded,
+                                  bundle_inventory_complete=bundle_inventory_complete)
     except (OSError, ValueError, TypeError, RecursionError, CandidateCloneError, WorkspacePolicyError):
-        return RetentionInventory(False, "unverifiable_inventory", tuple(sorted(pins)), (), total, allocated, excluded)
+        return RetentionInventory(False, "unverifiable_inventory", tuple(sorted(pins)), (), total, allocated, excluded,
+                                  bundle_inventory_complete=bundle_inventory_complete)
+    rows = [row for row in rows if row.ref not in pins]
     rows.sort(key=lambda row: (row.mtime_ns, row.ref))
-    return RetentionInventory(True, None, tuple(sorted(pins)), tuple(rows[:max_candidates]), total, allocated, excluded)
+    return RetentionInventory(True, None, tuple(sorted(pins)), tuple(rows[:max_candidates]), total, allocated, excluded,
+                              bundle_inventory_complete=bundle_inventory_complete)

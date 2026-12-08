@@ -66,6 +66,7 @@ def test_active_and_archive_pin_exact_source_refs(roots):
     })
     result = inventory_source_retention(PROJECT, now=NOW)
     assert result.scan_complete
+    assert result.bundle_inventory_complete
     assert result.protected_refs == (A, B)
     assert [row.ref for row in result.review_candidates] == [C]
     assert result.total_bundles == 4
@@ -102,6 +103,7 @@ def test_scan_budget_and_unsafe_bundle_types(roots):
     assert [row.ref for row in result.review_candidates] == [B]
     limited = inventory_source_retention(PROJECT, now=NOW, max_entries=1)
     assert not limited.scan_complete
+    assert not limited.bundle_inventory_complete
     assert not limited.review_candidates
 
 
@@ -337,6 +339,27 @@ def test_uncertain_candidate_provenance_suppresses_review(roots, damage):
     assert not result.scan_complete
     assert not result.review_candidates
     assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize("blocker", ["staging", "invalid_task", "budget"])
+def test_physical_bundle_totals_survive_incomplete_pin_scan(roots, blocker):
+    first = bundle(A)
+    second = bundle(B, NOW)
+    expected_bytes = sum(path.stat().st_blocks * 512 for path in (first, second))
+    if blocker == "staging":
+        (roots / "workspace" / ".mcp-candidate-clones" / ".candidate-tmp").mkdir()
+    elif blocker == "invalid_task":
+        (Path(task_tasks_dir(PROJECT)) / "broken-task-001").mkdir()
+    else:
+        task(task_tasks_dir(PROJECT), "active-task-001", {"base_ref": A})
+    result = inventory_source_retention(PROJECT, now=NOW, max_entries=2 if blocker == "budget" else 100)
+    assert not result.scan_complete
+    assert result.bundle_inventory_complete
+    assert result.total_bundles == 2
+    assert result.allocated_bytes == expected_bytes
+    assert not result.review_candidates
+    assert not result.deletion_authorized
+    assert first.exists() and second.exists()
 
 
 def test_task_write_obeys_existing_source_maintenance_lock(roots):
