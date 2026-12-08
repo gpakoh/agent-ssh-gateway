@@ -169,6 +169,33 @@ def _running_status() -> MagicMock:
     return MagicMock(return_value={"status": "running"})
 
 
+@pytest.mark.parametrize("runner", [project_run_agent, project_run_opencode])
+@pytest.mark.parametrize("path", ["wait", "status"])
+@pytest.mark.parametrize("bad", [
+    {"job_id": "foreign", "status": "completed", "exit_code": 0},
+    {"job_id": None, "status": "running"},
+    None,
+    {"status": []},
+    {"status": "ambiguous", "exit_code": 0},
+])
+def test_unverifiable_job_receipt_stays_unknown(runner, path, bad):
+    _, read, claim, write = _attempt_store()
+    keys = []
+    wait = MagicMock(return_value=bad) if path == "wait" else MagicMock(side_effect=RuntimeError("lost wait"))
+    status = MagicMock(return_value=bad)
+    result = runner(
+        _run_cmd(task_json=_task_json()), project="test", task_id=TASK_ID,
+        run_script_async=_submit(keys, "bound-job"), run_script_wait=wait,
+        read_attempt_state=read, claim_attempt_state=claim, write_attempt_state=write,
+        job_status=status,
+    )
+    assert result["status"] == "unknown"
+    assert result["job_id"] == "bound-job"
+    assert result["exit_code"] is None
+    assert result["finished_at"] is None
+    assert len(keys) == 1
+
+
 class TestDurableSyncContractRunAgent:
     """run_agent: the default sync path must be durable + idempotent."""
 

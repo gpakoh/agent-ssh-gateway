@@ -324,24 +324,47 @@ def _wait_same_job(
     never fabricates "running" without proof and never returns an opaque
     timeout with no way forward -- every receipt carries job_id.
     """
-    for _attempt in range(_WAIT_RETRY_ATTEMPTS):
-        try:
-            return run_script_wait(job_id)
-        except Exception:
-            continue  # wait is a read; a retry can never duplicate execution
+    def matches_job(snapshot: Any) -> bool:
+        # Legacy exact-job reads omit job_id. An explicit null or foreign
+        # identity is never evidence about the requested durable attempt.
+        return (
+            isinstance(snapshot, dict)
+            and ("job_id" not in snapshot or snapshot["job_id"] == job_id)
+            and isinstance(snapshot.get("status"), str)
+        )
 
-    try:
-        snapshot = job_status(job_id)
-    except Exception as exc:
+    def unknown(message: str) -> dict[str, Any]:
         return {
             "status": "unknown",
             "job_id": job_id,
-            "error": _error_text(exc),
+            "error": message,
             "wait_timed_out": False,
             "reconciled_via": "job_status",
         }
 
-    if _job_status_terminal(snapshot):
+    for _attempt in range(_WAIT_RETRY_ATTEMPTS):
+        try:
+            snapshot = run_script_wait(job_id)
+        except Exception:
+            continue  # wait is a read; a retry can never duplicate execution
+        if not matches_job(snapshot):
+            continue
+        if _job_status_terminal(snapshot) and not snapshot.get("wait_timed_out"):
+            return snapshot
+        if _job_status_active(snapshot):
+            return {**snapshot, "job_id": job_id, "status": "running", "wait_timed_out": True}
+        # Ambiguous, contradictory or unknown outcomes require fresh status
+        # evidence, never terminal classification based on their exit_code.
+
+    try:
+        snapshot = job_status(job_id)
+    except Exception as exc:
+        return unknown(_error_text(exc))
+
+    if not matches_job(snapshot):
+        return unknown("invalid or mismatched job status evidence")
+
+    if _job_status_terminal(snapshot) and not snapshot.get("wait_timed_out"):
         return {
             "status": snapshot.get("status", "completed"),
             "job_id": job_id,
