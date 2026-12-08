@@ -133,7 +133,8 @@ def _run(
     with process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
+            # Cancellation has the same child ownership as a timeout.
             # The subprocess-created session has PGID == PID. SIGKILL the
             # entire private group, even if Git's leader has already exited.
             try:
@@ -154,6 +155,8 @@ def _run(
                 if process.stderr is not None:
                     process.stderr.close()
                 process.wait(timeout=3)
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
             raise RegisteredSourceCloneError(
                 "registered source materialization timed out",
                 phase=phase,

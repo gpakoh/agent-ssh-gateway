@@ -263,16 +263,35 @@ def test_bundle_clone_refuses_destination_modified_during_staging(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX Git process-group regression")
-def test_git_timeout_reaps_descendant_holding_capture_pipes(tmp_path: Path) -> None:
-    """A timed-out Git parent must not strand children or wait on their pipe FDs."""
+@pytest.mark.parametrize("interrupt", [None, KeyboardInterrupt, SystemExit])
+def test_git_timeout_reaps_descendant_holding_capture_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException] | None,
+) -> None:
+    """A timed-out or interrupted Git parent must not strand child processes."""
     pid_marker = tmp_path / "git-worker.pid"
     # Use a native shell worker, not a new Python interpreter: CI runners
     # can be heavily loaded, but /bin/sh starts fast enough for this fixture.
     parent = 'sleep 12 & echo $! > "$1"; wait'
     worker_pid: int | None = None
+    if interrupt is not None:
+        original_communicate = subprocess.Popen.communicate
+        interrupted = False
+
+        def interrupt_once(process, *args, **kwargs):
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                deadline = time.monotonic() + 2
+                while not pid_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert pid_marker.exists(), "Git-like child did not start"
+                raise interrupt()
+            return original_communicate(process, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_once)
     started = time.monotonic()
     try:
-        with pytest.raises(RegisteredSourceCloneError) as excinfo:
+        with pytest.raises(interrupt or RegisteredSourceCloneError) as excinfo:
             registered_source_clone._run(
                 ["/bin/sh", "-c", parent, "git-like-worker", str(pid_marker)],
                 cwd=tmp_path,
@@ -281,12 +300,16 @@ def test_git_timeout_reaps_descendant_holding_capture_pipes(tmp_path: Path) -> N
                 timeout=2,
             )
         elapsed = time.monotonic() - started
-        assert excinfo.value.phase == "clone_bundle"
-        assert excinfo.value.failure_class == "git_timeout"
-        assert excinfo.value.retryable is True
+        if interrupt is None:
+            assert isinstance(excinfo.value, RegisteredSourceCloneError)
+            assert excinfo.value.phase == "clone_bundle"
+            assert excinfo.value.failure_class == "git_timeout"
+            assert excinfo.value.retryable is True
+        else:
+            assert type(excinfo.value) is interrupt
         # subprocess.run kills only the immediate parent; its Git-like worker
         # survives unless the whole private process group is terminated.
-        assert elapsed < 7, f"timed-out Git descendants survived deadline for {elapsed:.1f}s"
+        assert elapsed < 7, f"Git descendants survived interruption for {elapsed:.1f}s"
         assert pid_marker.exists()
         worker_pid = int(pid_marker.read_text(encoding="utf-8"))
         deadline = time.monotonic() + 2
