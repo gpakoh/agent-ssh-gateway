@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS fleet_workspace_fence (
 -- All lease inserts (including old coordinators) serialize with fence
 -- creation on the same global task identity, independent of pool.
 CREATE OR REPLACE FUNCTION fleet_guard_workspace_lease() RETURNS trigger
-LANGUAGE plpgsql AS $
+LANGUAGE plpgsql AS $fleet_workspace_guard$
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('fleet_workspace:' || NEW.task_id, 0));
     IF EXISTS (SELECT 1 FROM fleet_workspace_fence WHERE task_id = NEW.task_id) THEN
@@ -98,7 +98,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
-$;
+$fleet_workspace_guard$;
 DROP TRIGGER IF EXISTS fleet_guard_workspace_lease ON fleet_worker_lease;
 CREATE TRIGGER fleet_guard_workspace_lease BEFORE INSERT ON fleet_worker_lease
 FOR EACH ROW EXECUTE FUNCTION fleet_guard_workspace_lease();

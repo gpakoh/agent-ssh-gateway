@@ -144,6 +144,14 @@ class TestSchemaInvariants:
         assert "count(*)" in fleet_state_module._COUNT_LEASES_SQL.lower()
         assert "fleet_worker_lease" in fleet_state_module._COUNT_LEASES_SQL
 
+    def test_workspace_guard_sql_has_exact_dollar_delimiter(self):
+        delimiter = "$fleet_workspace_guard$"
+        assert SCHEMA_SQL.count(delimiter) == 2
+        assert f"LANGUAGE plpgsql AS {delimiter}\nBEGIN" in SCHEMA_SQL
+        assert f"END;\n{delimiter};" in SCHEMA_SQL
+        assert "BEFORE INSERT ON fleet_worker_lease" in SCHEMA_SQL
+        assert "pg_advisory_xact_lock" in SCHEMA_SQL
+
     def test_no_age_only_reaper_api_exists(self):
         public = {
             name
