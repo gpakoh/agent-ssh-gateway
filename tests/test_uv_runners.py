@@ -5,6 +5,7 @@ import pwd
 import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -40,8 +41,7 @@ def trusted_verifier_root(monkeypatch, tmp_path):
     if parent is None:
         pytest.skip("no writable parent with trusted ancestry for verifier integration fixture")
 
-    root = parent / f".mcp-verifier-test-{tmp_path.name}"
-    root.mkdir(mode=0o700, exist_ok=False)
+    root = Path(tempfile.mkdtemp(prefix=f".mcp-verifier-test-{tmp_path.name}-", dir=parent))
     monkeypatch.setenv("MCP_VERIFIER_ROOT", str(root))
     try:
         yield root
