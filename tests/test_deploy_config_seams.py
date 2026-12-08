@@ -78,6 +78,22 @@ def _env_dict(env_list: list[str]) -> dict[str, str]:
     return result
 
 
+class TestMcpShutdownBudget:
+    def test_mcp_stop_grace_covers_default_cleanup_budget(self):
+        services = _load_compose()["services"]
+        oauth_source = (ROOT / "examples/mcp_client_remote/server.py").read_text()
+        private_source = (ROOT / "scripts/mcp_streamable_http_serve.py").read_text()
+        cleanup = re.search(r"_PROCESS_SHUTDOWN_TIMEOUT_DEFAULT: float = ([0-9.]+)", oauth_source)
+        drain = re.search(r"uvicorn.run\(proxy_app,.*timeout_graceful_shutdown=(\d+)\)", oauth_source)
+        join = re.search(r"t.join\(timeout=(\d+)\)", oauth_source)
+        assert cleanup and drain and join
+        oauth_budget = int(drain[1]) + 2 * float(cleanup[1]) + int(join[1])
+        assert int(services["mcp-oauth"]["stop_grace_period"].removesuffix("s")) > oauth_budget
+        private_drains = re.findall(r"uvicorn.run\(app,.*timeout_graceful_shutdown=(\d+)\)", private_source)
+        assert len(private_drains) == 2
+        assert int(services["mcp-server"]["stop_grace_period"].removesuffix("s")) > max(map(int, private_drains))
+
+
 class TestAgentRuntimeIsolationWiring:
     def test_oauth_and_sshd_share_managed_agent_runtime_volume(self):
         compose = _load_compose()

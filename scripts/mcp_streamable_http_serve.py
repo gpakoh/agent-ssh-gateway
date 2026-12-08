@@ -333,9 +333,9 @@ def main() -> int:
         file=sys.stderr,
     )
     if os.environ.get(TRUSTED_CLIENT_IPS_ENV_VAR, "").strip():
-        uvicorn.run(app, host=host, port=port, proxy_headers=False)
+        uvicorn.run(app, host=host, port=port, proxy_headers=False, timeout_graceful_shutdown=15)
     else:
-        uvicorn.run(app, host=host, port=port)
+        uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=15)
     return 0
 
 
