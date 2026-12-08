@@ -118,7 +118,10 @@ def _task_metadata(directory_fd: int, name: str, budget: _Budget) -> dict:
     validate_task_id(name)
     fd = os.open(name, _DIR_FLAGS, dir_fd=directory_fd)
     try:
-        return _read_metadata(fd, "task.json", budget)
+        metadata = _read_metadata(fd, "task.json", budget)
+        if metadata.get("task_id") != name:
+            raise _Incomplete("invalid_task_identity")
+        return metadata
     finally:
         os.close(fd)
 

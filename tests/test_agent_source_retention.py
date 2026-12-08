@@ -50,7 +50,7 @@ def bundle(ref, stamp=OLD):
 def task(folder, name, data):
     path = Path(folder) / name
     path.mkdir()
-    (path / "task.json").write_text(json.dumps(data))
+    (path / "task.json").write_text(json.dumps({"task_id": name, **data}))
     return path
 
 
@@ -387,3 +387,31 @@ def test_attempt_preclaim_obeys_source_maintenance_lock(roots):
         bound = bind_task_attempt_job(**kwargs, attempt_id=attempt, job_id="accepted-job")
         assert bound["job_id"] == "accepted-job"
     assert resolve_task_attempt_identity(**kwargs) == (attempt, "accepted-job")
+
+
+@pytest.mark.parametrize("folder", [task_tasks_dir, task_archive_dir])
+@pytest.mark.parametrize("identity", ["foreign-task-001", None])
+def test_task_pin_identity_must_match_directory(roots, folder, identity):
+    bundle(A)
+    bundle(B)
+    path = task(folder(PROJECT), "identity-pin-001", {"task_id": identity, "base_ref": A})
+    before = (path / "task.json").read_bytes()
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "invalid_task_identity"
+    assert not result.review_candidates
+    assert not result.deletion_authorized
+    assert (path / "task.json").read_bytes() == before
+
+
+def test_preclaim_without_delivery_contract_suppresses_bundle_review(roots):
+    from examples.mcp_server.task_candidate import resolve_task_attempt_identity
+
+    bundle(A)
+    resolve_task_attempt_identity(
+        project=PROJECT, task_id="preclaim-only-001", fingerprint="fixture",
+    )
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert not result.review_candidates
+    assert not result.deletion_authorized
