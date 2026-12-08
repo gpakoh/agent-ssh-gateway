@@ -7,6 +7,7 @@ Only the trusted server's existing private audit volume is used.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -279,16 +280,48 @@ async def verified_push_with_receipt(
                 os.close(parent)
             save_receipt(path, record)
 
+            dispatch_attempted = False
+
             def before_dispatch(audit_id: str) -> None:
+                nonlocal dispatch_attempted
+                dispatch_attempted = True
                 if not _AUDIT_ID.fullmatch(audit_id):
                     raise _unavailable()
                 next_record = {**record, "phase": "dispatching", "audit_intent_id": audit_id}
                 save_receipt(path, next_record)
                 record.update(next_record)
 
-            # CancelledError is deliberately not converted to a terminal
-            # result. The last durable phase is left for read-only recovery.
-            result = await invoke(before_dispatch)
+            try:
+                result = await invoke(before_dispatch)
+            except asyncio.CancelledError:
+                # The trusted adapter cannot start its Git mutation before
+                # calling before_dispatch synchronously. A cancellation
+                # caught here before even attempting that callback is a
+                # terminal observation for this invocation only. A crash,
+                # failed callback, or post-dispatch cancellation remains
+                # uncertain. Never reclassify an older receipt.
+                if not dispatch_attempted:
+                    terminal = {
+                        **record,
+                        "phase": "terminal",
+                        "terminal": _terminal(
+                            {"ok": False, "error": {
+                                "code": "CANCELLED_BEFORE_DISPATCH",
+                                "details": {
+                                    "mutation_started": False,
+                                    "mutation_occurred": False,
+                                },
+                            }},
+                            expected_head_sha,
+                        ),
+                    }
+                    try:
+                        save_receipt(path, terminal)
+                    except Exception:
+                        # Preserve cancellation and the replay fence even
+                        # when the terminal receipt cannot be persisted.
+                        pass
+                raise
             details = (
                 result.get("result") if result.get("ok") is True
                 else (result.get("error") or {}).get("details")

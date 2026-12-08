@@ -2289,8 +2289,18 @@ async def test_keyed_push_busy_and_cancelled_receipt_never_replays(
         with pytest.raises(asyncio.CancelledError):
             await task
     status = await remote.gitea_push_verified_commit(**_keyed_push_args(), receipt_only=True)
-    assert status["result"]["state"] == expected_phase
-    assert status["result"]["operation_lock_observation"]["state"] == "not_held"
+    if dispatching:
+        assert status["result"]["state"] == "dispatching"
+        assert status["result"]["operation_lock_observation"]["state"] == "not_held"
+        assert status["result"]["terminal_observation"] is False
+    else:
+        assert status["result"]["state"] == "terminal"
+        assert status["result"]["terminal_observation"] is True
+        assert status["result"]["error_code"] == "CANCELLED_BEFORE_DISPATCH"
+        assert status["result"]["mutation_started"] is False
+        assert status["result"]["mutation_occurred"] is False
+        assert status["result"]["audit_intent_id"] is None
+        assert "operation_lock_observation" not in status["result"]
     assert status["result"]["authorizes_mutation"] is False
     assert status["result"]["current_remote_state_verified"] is False
     assert status["result"]["replay_allowed"] is False

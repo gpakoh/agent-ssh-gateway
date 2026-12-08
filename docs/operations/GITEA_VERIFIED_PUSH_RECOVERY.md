@@ -107,6 +107,14 @@ the following observed receipt states:
   diagnostic-bearing receipt after rollback. Preserve it and restore a
   compatible reader; never delete it or retry the mutation.
 
+A cooperative cancellation caught before the trusted adapter even attempts
+its dispatch callback records `terminal` with `CANCELLED_BEFORE_DISPATCH`,
+`mutation_started=false` and `mutation_occurred=false`, if persistence
+succeeds. The original cancellation still propagates. A callback attempt,
+hard process interruption or persistence failure can leave an unfinished
+receipt. No existing unfinished receipt is repaired or reclassified by this
+behavior, and the same operation key remains single-use.
+
 The receipt is historical, not a fresh remote-ref attestation:
 `current_remote_state_verified=false`, `authorizes_mutation=false` and
 `replay_allowed=false` apply to every state. Do not infer safe-negative
