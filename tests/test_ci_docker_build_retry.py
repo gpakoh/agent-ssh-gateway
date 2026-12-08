@@ -587,3 +587,45 @@ def test_observability_unchanged_defaults_and_validation_exit_codes(
     assert result.returncode == 2
     assert "invalid CI_DOCKER_BUILD_MAX_ATTEMPTS: 0" in result.stderr
 
+def test_iidfile_equals_form_clears_old_output(tmp_path: Path) -> None:
+    env, counter = _fake_docker(tmp_path, "always_success")
+    output = tmp_path / "image-id"
+    output.write_text("stale")
+    result = subprocess.run(
+        ["bash", str(SCRIPT), f"--iidfile={output}", "."],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert counter.read_text().strip() == "1"
+    assert not output.exists()
+
+
+def test_iidfile_symlink_is_refused_without_touching_target(tmp_path: Path) -> None:
+    env, counter = _fake_docker(tmp_path, "always_success")
+    target = tmp_path / "preserve"
+    target.write_text("original")
+    output = tmp_path / "image-id"
+    output.symlink_to(target)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--iidfile", str(output), "."],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False, timeout=10,
+    )
+    assert result.returncode == 2
+    assert "unsafe --iidfile output path" in result.stderr
+    assert not counter.exists()
+    assert output.is_symlink()
+    assert target.read_text() == "original"
+
+
+def test_duplicate_iidfile_is_refused_before_build(tmp_path: Path) -> None:
+    env, counter = _fake_docker(tmp_path, "always_success")
+    output = tmp_path / "image-id"
+    output.write_text("original")
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--iidfile", str(output), f"--iidfile={output}", "."],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False, timeout=10,
+    )
+    assert result.returncode == 2
+    assert "expected one nonempty --iidfile path" in result.stderr
+    assert not counter.exists()
+    assert output.read_text() == "original"

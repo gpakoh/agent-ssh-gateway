@@ -352,9 +352,10 @@ class TestNoTokenOrOriginInOutput:
 
         called = {}
 
-        def fake_run(app, host, port):
+        def fake_run(app, host, port, timeout_graceful_shutdown):
             called["host"] = host
             called["port"] = port
+            called["shutdown_timeout"] = timeout_graceful_shutdown
 
         monkeypatch.setattr("uvicorn.run", fake_run)
 
@@ -368,6 +369,7 @@ class TestNoTokenOrOriginInOutput:
         assert exit_code == 0
         assert called["host"] == "127.0.0.1"
         assert called["port"] == 8087
+        assert called["shutdown_timeout"] == 15
         assert "must-not-leak-either" not in out.getvalue()
         assert "must-not-leak-either" not in err.getvalue()
 
@@ -516,6 +518,7 @@ class TestPrivateNetworkAuthentication:
         monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: observed.update(kwargs))
         assert private_env.main() == 0
         assert observed["proxy_headers"] is False
+        assert observed["timeout_graceful_shutdown"] == 15
 
     @pytest.mark.parametrize("profile", ["readonly", "developer", "full"])
     def test_write_mode_keeps_separate_profile_catalogs_and_sessions(self, private_env, monkeypatch, profile):

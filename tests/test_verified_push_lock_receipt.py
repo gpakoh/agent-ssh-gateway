@@ -73,11 +73,20 @@ def test_receipt_observes_writer_without_changing_replay_fence(tmp_path, dispatc
             with pytest.raises(asyncio.CancelledError):
                 await task
         after = await journal.verified_push_with_receipt(**{**args, "receipt_only": True})
-        assert after["state"] == view["state"]
-        assert after["operation_lock_observation"]["state"] == "not_held"
-        assert after["terminal_observation"] is False
+        if dispatching:
+            assert after["state"] == "dispatching"
+            assert after["operation_lock_observation"]["state"] == "not_held"
+            assert after["terminal_observation"] is False
+            assert receipt.read_bytes() == saved
+        else:
+            assert after["state"] == "terminal"
+            assert after["terminal_observation"] is True
+            assert after["error_code"] == "CANCELLED_BEFORE_DISPATCH"
+            assert after["mutation_started"] is False
+            assert after["mutation_occurred"] is False
+            assert after["audit_intent_id"] is None
+            assert "operation_lock_observation" not in after
         _no_authority(after)
-        assert receipt.read_bytes() == saved
         with pytest.raises(journal.PushJournalError) as replay:
             await journal.verified_push_with_receipt(**args)
         assert replay.value.code == "OPERATION_KEY_ALREADY_USED"
@@ -130,10 +139,11 @@ def test_unavailable_lock_does_not_repair_or_authorize(tmp_path, unsafe):
         root = tmp_path / "journal"
 
         async def invoke(_before_dispatch):
-            raise asyncio.CancelledError
+            # Simulate interruption without cooperative cancellation handling.
+            raise SystemExit
 
         args = _args(root, invoke)
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(SystemExit):
             await journal.verified_push_with_receipt(**args)
         receipt = root / (digest(KEY) + ".json")
         lock = root / (digest(KEY) + ".lock")
@@ -227,5 +237,37 @@ def test_unknown_receipt_omits_unsafe_diagnostics_and_refuses_tampered_record(tm
             assert "private-token" not in str(denied.value)
         assert calls == 1
         assert receipt.read_bytes() == saved
+
+    asyncio.run(scenario())
+
+@pytest.mark.parametrize("failure", ["dispatch_callback", "terminal_save"])
+def test_cancellation_receipt_persistence_failure_keeps_unknown_fence(tmp_path, monkeypatch, failure):
+    async def scenario():
+        root = tmp_path / "journal"
+        original_save = journal.save_receipt
+
+        def save(path, record):
+            if record["phase"] != "started":
+                raise OSError("injected journal persistence failure")
+            original_save(path, record)
+
+        monkeypatch.setattr(journal, "save_receipt", save)
+
+        async def invoke(before_dispatch):
+            if failure == "dispatch_callback":
+                with pytest.raises(OSError):
+                    before_dispatch("c" * 32)
+            raise asyncio.CancelledError
+
+        args = _args(root, invoke)
+        with pytest.raises(asyncio.CancelledError):
+            await journal.verified_push_with_receipt(**args)
+        view = await journal.verified_push_with_receipt(**{**args, "receipt_only": True})
+        assert view["state"] == "started"
+        assert view["terminal_observation"] is False
+        _no_authority(view)
+        with pytest.raises(journal.PushJournalError) as denied:
+            await journal.verified_push_with_receipt(**args)
+        assert denied.value.code == "OPERATION_KEY_ALREADY_USED"
 
     asyncio.run(scenario())

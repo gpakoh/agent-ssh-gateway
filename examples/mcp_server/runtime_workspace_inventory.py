@@ -74,6 +74,7 @@ class WorkspaceObservation:
     verifier_key: str | None = None
     verifier_lock: str = "unknown"
     reason: str = "unverifiable_workspace"
+    delivery_reason: str | None = None
     deletion_authorized: bool = False
 
 
@@ -150,6 +151,20 @@ def _task_metadata(parent: int | None, task_id: str, budget: _Budget) -> dict | 
         except FileNotFoundError:
             return None
         raise _Unsafe("incomplete_task_metadata") from None
+
+
+def _task_metadata_observation(
+    parent: int | None, task_id: str, budget: _Budget,
+) -> tuple[dict | None, bool]:
+    """Distinguish unavailable metadata from an absent task directory.
+
+    The aggregate budget exception must propagate, not qualify a partial
+    inventory as complete.
+    """
+    try:
+        return _task_metadata(parent, task_id, budget), False
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None, True
 
 
 def _valid_branch(branch: str) -> bool:
@@ -258,7 +273,12 @@ def _delivery(
         with _child(root, project_dir) as pfd, _child(pfd, task_dir) as tfd:
             # The trusted attempt reservation exists independently of
             # worker metadata and delivery contract publication.
-            binding = _json(tfd, ATTEMPT_BINDING_FILENAME, budget)
+            try:
+                binding = _json(tfd, ATTEMPT_BINDING_FILENAME, budget)
+            except FileNotFoundError:
+                # An existing trusted task directory is not evidence that
+                # no attempt was reserved: distinguish it from an absent root.
+                return None, None, None, None, "missing_attempt_binding"
             if (
                 type(binding.get("version")) is not int
                 or binding["version"] != 1
@@ -271,11 +291,13 @@ def _delivery(
             job = binding.get("job_id")
             if (
                 not isinstance(attempt, str) or not _ATTEMPT.fullmatch(attempt)
-                or not isinstance(fingerprint, str) or not fingerprint
+                or not isinstance(fingerprint, str) or not fingerprint.strip()
             ):
                 return None, None, None, None, "invalid_attempt_binding"
-            if not isinstance(job, str) or not job:
+            if job is None:
                 return attempt, None, None, None, "unbound_attempt"
+            if not isinstance(job, str) or not job.strip():
+                return attempt, None, None, None, "invalid_attempt_binding"
             try:
                 contract = _json(tfd, CONTRACT_FILENAME, budget)
             except FileNotFoundError:
@@ -324,31 +346,57 @@ def _observe(
         with _child(root, task_id) as fd:
             identity = os.fstat(fd)
             head, branch = _head(fd, budget)
-            current = _task_metadata(active, task_id, budget)
-            archived = _task_metadata(archive, task_id, budget)
             verifier_key = Path(verifier_project_root(str(workspace))).name
             observation = WorkspaceObservation(
                 task_id=task_id, device=identity.st_dev, inode=identity.st_ino,
                 head=head, branch=branch,
                 verifier_key=verifier_key, verifier_lock=_verifier_lock_state(verifier_key),
             )
-            if (current is not None and archived is not None) or (current is None and archived is None):
-                attempt, job, _, _, _ = _delivery(delivery, project, task_id, None, budget)
+            current, current_invalid = _task_metadata_observation(active, task_id, budget)
+            archived, archive_invalid = _task_metadata_observation(archive, task_id, budget)
+            if current_invalid or archive_invalid:
+                # A failed read is not proof of absence. Prefer the current
+                # task guard whenever current state exists or is uncertain.
+                location = "tasks" if current_invalid or current is not None else "archive"
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
                 return replace(
-                    observation, attempt_id=attempt, job_id=job,
+                    observation, state_location=location, attempt_id=attempt,
+                    job_id=job, reason="invalid_task_metadata", delivery_reason=delivery_reason,
+                )
+            if (current is not None and archived is not None) or (current is None and archived is None):
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, attempt_id=attempt, job_id=job, delivery_reason=delivery_reason,
                     reason="ambiguous_task_state" if current is not None else "missing_task_state",
                 )
             meta = current if current is not None else archived
             assert meta is not None
             location = "tasks" if current is not None else "archive"
             if meta.get("task_id") != task_id:
-                return replace(observation, reason="task_identity_mismatch")
-            contract = resolve_task_source_contract(meta)
+                # Preserve independent trusted attempt evidence even when the
+                # worker record belongs to a different task. Its base and
+                # source identities must not be used to qualify delivery.
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, state_location=location, attempt_id=attempt,
+                    job_id=job, reason="task_identity_mismatch", delivery_reason=delivery_reason,
+                )
+            try:
+                contract = resolve_task_source_contract(meta)
+            except (ValueError, TypeError):
+                # Invalid worker provenance must not erase the independent
+                # trusted preclaim or make a current task look absent.
+                attempt, job, _, _, delivery_reason = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, state_location=location, attempt_id=attempt,
+                    job_id=job, reason="invalid_task_source_contract", delivery_reason=delivery_reason,
+                )
             base = contract["base_ref"]
             source = contract["source_ref"]
             attempt, job, delivered, receipt_digest, reason = _delivery(
                 delivery, project, task_id, base, budget,
             )
+            delivery_reason = reason
             if current is not None:
                 reason = "current_task_state"
             elif branch is not None or head is None:
@@ -358,7 +406,7 @@ def _observe(
             return replace(
                 observation, state_location=location, base_ref=base, source_ref=source,
                 attempt_id=attempt, job_id=job, delivery_head=delivered,
-                delivery_receipt_sha256=receipt_digest, reason=reason,
+                delivery_receipt_sha256=receipt_digest, reason=reason, delivery_reason=delivery_reason,
             )
     except _Unsafe as exc:
         return WorkspaceObservation(task_id, reason=str(exc))
@@ -927,12 +975,28 @@ def _reference_metadata(git_fd: int) -> tuple[str, set[str]]:
         "BISECT_HEAD", "AUTO_MERGE", "rebase-apply", "rebase-merge",
         "sequencer", "BISECT_LOG", "shallow", "commondir", "gitdir",
         "packed-refs.lock", "HEAD.lock", "index.lock",
+        "worktrees", "modules", "reftable", "MERGE_AUTOSTASH",
     ):
         try:
             os.stat(name, dir_fd=git_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
         raise _Unsafe("workspace_git_operation_or_unsupported_layout")
+
+    # Grafts alter commit ancestry outside refs. Never follow a worker's
+    # info directory symlink to inspect this legacy metadata.
+    try:
+        with _child(git_fd, "info") as info_fd:
+            if os.fstat(info_fd).st_dev != root_dev:
+                raise _Unsafe("tree_cross_device")
+            try:
+                os.stat("grafts", dir_fd=info_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise _Unsafe("workspace_git_operation_or_unsupported_layout")
+    except FileNotFoundError:
+        pass
 
     try:
         packed = read(git_fd, "packed-refs", "packed-refs").decode("ascii")
@@ -1347,8 +1411,18 @@ def reconcile_runtime_workspace(
     )
     if before.state_location == "tasks":
         return replace(evidence, reason="current_task_state")
+    if before.delivery_reason in {
+        "invalid_attempt_binding", "delivery_identity_mismatch", "missing_attempt_binding",
+        "unverified_delivery_receipt",
+    }:
+        return replace(evidence, reason=before.delivery_reason)
     if before.attempt_id is not None and before.job_id is None:
         return replace(evidence, reason="unbound_attempt")
+    if before.reason in {
+        "ambiguous_task_state", "task_identity_mismatch", "invalid_task_source_contract",
+        "invalid_task_metadata",
+    }:
+        return replace(evidence, reason=before.reason)
     if before.head is None or before.inode is None:
         return evidence
     try:

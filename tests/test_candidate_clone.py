@@ -547,6 +547,48 @@ def test_prepare_candidate_clone_removes_only_owned_failed_staging(
     assert not list(clones.glob(f".{project_id}.tmp"))
 
 
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("staging", ["empty", "nonempty", "replaced"])
+def test_prepare_candidate_clone_interruption_removes_only_owned_empty_staging(
+    registry_fixture, monkeypatch: pytest.MonkeyPatch,
+    interrupt: type[BaseException], staging: str,
+) -> None:
+    from examples.mcp_server import candidate_clone as candidate_clone_module
+
+    workspace, _source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/interrupted-owned-staging"
+    project_id = candidate_clone_module._project_id("source-project", branch, base)
+    clones = workspace / ".mcp-candidate-clones"
+    observed: list[Path] = []
+
+    def interrupted_clone(*, destination: Path, **_kwargs: object) -> None:
+        observed.append(destination)
+        if staging == "nonempty":
+            (destination / "retained.txt").write_text("unfinished work", encoding="utf-8")
+        elif staging == "replaced":
+            destination.rmdir()
+            destination.mkdir()
+        raise interrupt()
+
+    monkeypatch.setattr(
+        candidate_clone_module, "clone_registered_commit_via_bundle", interrupted_clone,
+    )
+    with pytest.raises(interrupt):
+        prepare_candidate_clone(
+            "source-project", branch, base, config_dir=config_dir, journal_root=journal_root,
+        )
+
+    assert len(observed) == 1
+    assert not (clones / project_id).exists()
+    if staging == "empty":
+        assert not observed[0].exists()
+    else:
+        assert observed[0].is_dir()
+        if staging == "nonempty":
+            assert (observed[0] / "retained.txt").read_text(encoding="utf-8") == "unfinished work"
+
+
+
 def test_prepare_candidate_clone_never_deletes_replaced_scratch_inode(
     registry_fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -186,6 +186,8 @@ services:
         BUILD_SHA: ${BUILD_SHA:-unknown}
         BUILD_TIME: ${BUILD_TIME:-unknown}
     container_name: mcp-server
+    # Leave time for bounded HTTP drain and lifespan shutdown before SIGKILL.
+    stop_grace_period: 60s
     hostname: mcp-server
     networks:
       internal_net: {}
@@ -283,6 +285,9 @@ services:
     # forever. docker-init/tini reaps them as PID 1.
     init: true
     container_name: mcp-oauth
+    # HTTP drain (15s), two resource cleanup deadlines (10s each),
+    # private-listener join (10s), plus scheduling margin.
+    stop_grace_period: 60s
     hostname: mcp-oauth
     networks:
       internal_net: {}

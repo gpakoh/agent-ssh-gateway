@@ -2515,7 +2515,7 @@ def _prepare_candidate_locked(
                 operation="configure candidate git user.email",
             )
             tmp.replace(candidate_root)
-        except Exception:
+        except (Exception, KeyboardInterrupt, SystemExit) as exc:
             # Only remove the exact directory created by this invocation.
             # An unrelated replacement or symlink must never be traversed.
             try:
@@ -2528,7 +2528,16 @@ def _prepare_candidate_locked(
                     and current_tmp_stat.st_dev == owned_tmp_stat.st_dev
                     and current_tmp_stat.st_ino == owned_tmp_stat.st_ino
                 ):
-                    shutil.rmtree(tmp, ignore_errors=True)
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        # An interrupted external writer may not have reached
+                        # its normal teardown. Only empty staging is safe to
+                        # remove here; rmdir refuses nonempty trees atomically.
+                        try:
+                            tmp.rmdir()
+                        except OSError:
+                            pass
+                    else:
+                        shutil.rmtree(tmp, ignore_errors=True)
             raise
         finally:
             os.close(owned_tmp_fd)

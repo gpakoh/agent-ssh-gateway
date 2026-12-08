@@ -78,6 +78,22 @@ def _env_dict(env_list: list[str]) -> dict[str, str]:
     return result
 
 
+class TestMcpShutdownBudget:
+    def test_mcp_stop_grace_covers_default_cleanup_budget(self):
+        services = _load_compose()["services"]
+        oauth_source = (ROOT / "examples/mcp_client_remote/server.py").read_text()
+        private_source = (ROOT / "scripts/mcp_streamable_http_serve.py").read_text()
+        cleanup = re.search(r"_PROCESS_SHUTDOWN_TIMEOUT_DEFAULT: float = ([0-9.]+)", oauth_source)
+        drain = re.search(r"uvicorn.run\(proxy_app,.*timeout_graceful_shutdown=(\d+)\)", oauth_source)
+        join = re.search(r"t.join\(timeout=(\d+)\)", oauth_source)
+        assert cleanup and drain and join
+        oauth_budget = int(drain[1]) + 2 * float(cleanup[1]) + int(join[1])
+        assert int(services["mcp-oauth"]["stop_grace_period"].removesuffix("s")) > oauth_budget
+        private_drains = re.findall(r"uvicorn.run\(app,.*timeout_graceful_shutdown=(\d+)\)", private_source)
+        assert len(private_drains) == 2
+        assert int(services["mcp-server"]["stop_grace_period"].removesuffix("s")) > max(map(int, private_drains))
+
+
 class TestAgentRuntimeIsolationWiring:
     def test_oauth_and_sshd_share_managed_agent_runtime_volume(self):
         compose = _load_compose()
@@ -2052,6 +2068,103 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
                 found += 1
         assert found == len(build_and_smoke_names)
 
+    @pytest.mark.parametrize("step_name", [
+        "Build web-ssh-gateway image",
+        "Build mcp-server image",
+        "Build sshd executor image",
+    ])
+    def test_build_does_not_mutate_shared_release_tags(self, step_name):
+        steps = _load_workflow(CI_WORKFLOW_PATH)["jobs"]["build-and-push"]["steps"]
+        run = next(step["run"] for step in steps if step.get("name") == step_name)
+        assert not re.search(r"(?:^|\s)(?:-t|--tag)(?:\s|=)", run)
+        assert '--iidfile "$iidfile"' in run
+        assert 'set -euo pipefail' in run
+        assert 'trap ' in run
+        assert ':latest' not in run
+
+    @pytest.mark.parametrize("step_name,env_name", [
+        ("Build web-ssh-gateway image", "CI_SMOKE_GW_IMAGE_ID"),
+        ("Build mcp-server image", "CI_SMOKE_MCP_IMAGE_ID"),
+        ("Build sshd executor image", "CI_SMOKE_SSHD_IMAGE_ID"),
+    ])
+    @pytest.mark.parametrize("mode", [
+        "success", "failed", "missing", "mismatch", "retry_missing", "fallback_missing",
+        "retry_success", "fallback_success",
+    ])
+    def test_build_records_only_successful_immutable_id(
+        self, tmp_path, monkeypatch, step_name, env_name, mode,
+    ):
+        steps = _load_workflow(CI_WORKFLOW_PATH)["jobs"]["build-and-push"]["steps"]
+        run = next(step["run"] for step in steps if step.get("name") == step_name)
+        run = run.replace("${{ github.sha }}", "a" * 40)
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "ci-docker-build-retry.sh").write_bytes(
+            (ROOT / "scripts" / "ci-docker-build-retry.sh").read_bytes()
+        )
+        docker = tmp_path / "docker"
+        docker.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            "case \"$1\" in\n"
+            "build)\n"
+            "  shift; iidfile=''\n"
+            "  while [ \"$#\" -gt 0 ]; do\n"
+            "    case \"$1\" in\n"
+            "      --iidfile) iidfile=\"$2\"; shift;;\n"
+            "      -t|--tag) exit 99;;\n"
+            "    esac\n"
+            "    shift\n"
+            "  done\n"
+            "  test -n \"$iidfile\"\n"
+            "  printf '%s\\n' \"$iidfile\" >> \"$IID_LOG\"\n"
+            "  [ \"$MODE\" != missing ] || exit 0\n"
+            "  case \"$MODE\" in\n"
+            "  retry_*|fallback_*)\n"
+            "    count=$(wc -l < \"$IID_LOG\")\n"
+            "    limit=1; [[ \"$MODE\" != fallback_* ]] || limit=3\n"
+            "    if [ \"$count\" -le \"$limit\" ]; then\n"
+            "      printf '%s\\n' \"$EXPECTED_ID\" > \"$iidfile\"\n"
+            "      echo 'TLS handshake timeout' >&2; exit 1\n"
+            "    fi\n"
+            "    [[ \"$MODE\" != *_missing ]] || exit 0\n"
+            "    test ! -s \"$iidfile\" || exit 99;;\n"
+            "  esac\n"
+            "  printf '%s\\n' \"$EXPECTED_ID\" > \"$iidfile\"\n"
+            "  [ \"$MODE\" != failed ] || exit 9;;\n"
+            "image)\n"
+            "  test \"$2\" = inspect && test \"$5\" = \"$EXPECTED_ID\"\n"
+            "  if [ \"$MODE\" = mismatch ]; then echo wrong; else echo \"$EXPECTED_ID\"; fi;;\n"
+            "*) exit 99;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        docker.chmod(0o755)
+        env_file = tmp_path / "github-env"
+        iid_log = tmp_path / "iid-log"
+        image_id = "sha256:" + "b" * 64
+        monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
+        monkeypatch.setenv("GITHUB_ENV", str(env_file))
+        monkeypatch.setenv("IID_LOG", str(iid_log))
+        monkeypatch.setenv("EXPECTED_ID", image_id)
+        monkeypatch.setenv("MODE", mode)
+        monkeypatch.setenv("CI_DOCKER_BUILD_RETRY_DELAY_SECONDS", "0")
+        monkeypatch.setenv("CI_DOCKER_BUILD_MAX_ATTEMPTS", "3")
+        for key in ("DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY", "DOCKER_NO_PROXY"):
+            monkeypatch.setenv(key, "")
+        result = subprocess.run(
+            ["bash", "-c", run], cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        if mode in {"success", "retry_success", "fallback_success"}:
+            assert result.returncode == 0, result.stderr
+            assert env_file.read_text() == f"{env_name}={image_id}\n"
+        else:
+            assert result.returncode != 0
+            assert not env_file.exists()
+        attempts = iid_log.read_text().splitlines()
+        assert len(attempts) == (4 if mode.startswith("fallback_") else 2 if mode.startswith("retry_") else 1)
+        assert all(not Path(name).exists() for name in attempts)
+
     def test_pre_push_smoke_uses_immutable_local_image_ids(self):
         """The smoke gate runs before registry push, so it must never fall
         back to pulling an exact-SHA tag that does not exist remotely yet."""
@@ -2076,7 +2189,9 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         for step_name, (env_name, exact_tag) in expected.items():
             run = by_name[step_name]["run"]
             assert "docker image inspect --format '{{.Id}}'" in run
-            assert exact_tag in run
+            assert exact_tag not in run
+            assert '--iidfile "$iidfile"' in run
+            assert '="$(cat "$iidfile")"' in run
             assert "^sha256:[0-9a-f]{64}$" in run
             assert f'echo "{env_name}=' in run
             assert '" >> "$GITHUB_ENV"' in run
@@ -2564,7 +2679,8 @@ class TestSshdVersionedArtifact:
         steps = wf["jobs"]["build-and-push"]["steps"]
         build = next(s for s in steps if s.get("name") == "Build sshd executor image")
         assert "docker/sshd/Dockerfile" in build["run"]
-        assert "ssh-gateway-sshd:${{ github.sha }}" in build["run"]
+        assert '--iidfile "$iidfile"' in build["run"]
+        assert "ssh-gateway-sshd:${{ github.sha }}" not in build["run"]
         smoke = next(
             s
             for s in steps

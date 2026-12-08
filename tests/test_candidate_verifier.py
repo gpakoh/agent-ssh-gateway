@@ -5,7 +5,6 @@ import hashlib
 import os
 import re
 import shlex
-import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -804,21 +803,20 @@ def test_workspace_materializer_routes_registered_source_through_bundle_bridge(
         text=True,
         capture_output=True,
     ).stdout.strip()
-    original_clone = candidate_verifier_module.clone_registered_commit_via_bundle
+    original_materialize = candidate_verifier_module.materialize_registered_commit_bundle
     captured: list[dict[str, Any]] = []
 
-    def recording_clone(**kwargs: Any) -> None:
+    def recording_materialize(**kwargs: Any) -> None:
         captured.append(dict(kwargs))
-        original_clone(**kwargs)
+        original_materialize(**kwargs)
 
     monkeypatch.setattr(
         candidate_verifier_module,
-        "clone_registered_commit_via_bundle",
-        recording_clone,
+        "materialize_registered_commit_bundle",
+        recording_materialize,
     )
 
-    staging = candidate_verifier_module._materialize_workspace_source(source, expected_sha)
-    try:
+    with candidate_verifier_module._materialize_workspace_source(source, expected_sha) as staging:
         assert len(captured) == 1
         call = captured[0]
         assert call["source_root"] == source.resolve()
@@ -827,15 +825,103 @@ def test_workspace_materializer_routes_registered_source_through_bundle_bridge(
         env = call["base_env"]
         assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
         assert env["GIT_CONFIG_NOSYSTEM"] == "1"
-        actual = subprocess.run(
-            ["git", "-C", str(staging), "rev-parse", "HEAD"],
-            check=True,
-            text=True,
-            capture_output=True,
-        ).stdout.strip()
-        assert actual == expected_sha
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        assert sorted(path.name for path in staging.iterdir()) == ["source.bundle"]
+        bundle = staging / "source.bundle"
+        original_bundle = bundle.read_bytes()
+
+        # Source changes cannot affect the self-contained snapshot. Run the
+        # real verifier shell from that bundle, not from a host-side clone.
+        (source / "file.txt").write_text("newer\n")
+        subprocess.run(["git", "commit", "-qam", "newer"], cwd=source, check=True)
+        script = build_candidate_verifier_script(
+            staging_root=staging,
+            expected_sha=expected_sha,
+            required_checks=['test "$(cat file.txt)" = base && test "$(git rev-parse HEAD)" = ' + expected_sha],
+            source_bundle=True,
+        )
+        script = script.replace("SOURCE=/candidate-src/source.bundle", f"SOURCE={shlex.quote(str(bundle))}", 1)
+        result = subprocess.run(
+            ["sh"], input=script, text=True, capture_output=True, check=False, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert sorted(path.name for path in staging.iterdir()) == ["source.bundle"]
+        assert bundle.read_bytes() == original_bundle
+        assert (source / "file.txt").read_text() == "newer\n"
+
+        # A header-readable but corrupt pack must not reach checks.
+        bundle.write_bytes(original_bundle[:-1] + bytes([original_bundle[-1] ^ 1]))
+        failed = subprocess.run(
+            ["sh"], input=script, text=True, capture_output=True, check=False, timeout=30,
+        )
+        assert failed.returncode == 81
+        assert "MCP_CHECK_RECEIPT_V1:" not in failed.stdout
+    assert staging.is_dir()
+    assert bundle.exists()  # changed transport evidence is preserved
+
+
+@pytest.mark.parametrize("layout", ["normal", "unknown", "replacement", "replaced_during_build"])
+def test_workspace_materializer_avoids_host_object_database_clone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layout: str,
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=source, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=source, check=True)
+    (source / "file.txt").write_text("base\n")
+    subprocess.run(["git", "add", "file.txt"], cwd=source, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=source, check=True)
+    expected_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    from examples.mcp_server import registered_source_clone
+
+    phases = []
+    real_run = registered_source_clone._run
+    candidate_root = Path(os.environ["MCP_TASK_CANDIDATE_ROOT"])
+
+    def recording_run(argv, **kwargs):
+        phase = kwargs["phase"]
+        phases.append(phase)
+        result = real_run(argv, **kwargs)
+        if layout == "replaced_during_build" and phase == "verify_bundle_head":
+            staged = next((candidate_root / "verified-workspaces").glob("verified-workspace-*"))
+            staged.rename(staged.with_name(staged.name + "-retained"))
+            staged.mkdir()
+            (staged / "foreign").write_text("preserve")
+        return result
+
+    monkeypatch.setattr(registered_source_clone, "_run", recording_run)
+    if layout == "replaced_during_build":
+        with pytest.raises(CandidateVerificationError) as error:
+            with candidate_verifier_module._materialize_workspace_source(source, expected_sha):
+                pytest.fail("changed destination admitted")
+        assert error.value.details["materialization_phase"] == "validate_destination"
+        assert len(list((candidate_root / "verified-workspaces").glob("*/foreign"))) == 1
+        assert "clone_bundle" not in phases
+        return
+
+    with candidate_verifier_module._materialize_workspace_source(source, expected_sha) as staging:
+        assert sorted(path.name for path in staging.iterdir()) == ["source.bundle"]
+        assert subprocess.check_output(
+            ["git", "bundle", "list-heads", str(staging / "source.bundle")], text=True,
+        ).strip() == f"{expected_sha} refs/heads/source"
+        assert "verify_self_contained_bundle" in phases
+        assert "clone_bundle" not in phases
+        if layout == "unknown":
+            (staging / "foreign").write_text("preserve")
+        elif layout == "replacement":
+            retained = staging.with_name(staging.name + "-retained")
+            staging.rename(retained)
+            staging.mkdir()
+            (staging / "foreign").write_text("preserve")
+    if layout == "normal":
+        assert not staging.exists()
+    else:
+        assert (staging / "foreign").read_text() == "preserve"
+        if layout == "unknown":
+            assert (staging / "source.bundle").is_file()
+        else:
+            assert (retained / "source.bundle").is_file()
 
 
 def test_workspace_verifier_materializes_external_workspace_under_candidate_root(
@@ -882,6 +968,7 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
     assert "volume-subpath=verified-workspaces/verified-workspace-" in joined
     assert str(repo) not in joined
     assert str(repo) not in kwargs["input"]
+    assert "SOURCE=/candidate-src/source.bundle" in kwargs["input"]
     assert list((candidate_root / "verified-workspaces").iterdir()) == []
 
 

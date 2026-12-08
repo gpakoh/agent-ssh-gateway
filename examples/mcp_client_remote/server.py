@@ -936,7 +936,7 @@ def run():
     print(f"  mcp_token    : {tok_display}", file=sys.stderr)
 
     try:
-        uvicorn.run(proxy_app, host=public_host, port=public_port)
+        uvicorn.run(proxy_app, host=public_host, port=public_port, timeout_graceful_shutdown=15)
     finally:
         if shared_server is not None:
             shared_server.should_exit = True

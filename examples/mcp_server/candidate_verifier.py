@@ -12,24 +12,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import shlex
-import shutil
+import stat
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from tool_results import _redact_error_message
 
-from examples.mcp_server.git_trust import with_scoped_safe_directories
 from examples.mcp_server.registered_source_clone import (
     RegisteredSourceCloneError,
-    clone_registered_commit_via_bundle,
+    materialize_registered_commit_bundle,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CandidateVerificationError(RuntimeError):
@@ -929,6 +932,7 @@ def build_candidate_verifier_script(
     required_checks: list[str],
     run_id: str | None = None,
     verifier_image: str = "",
+    source_bundle: bool = False,
 ) -> str:
     """Build a fail-closed verifier script that never writes candidate storage.
 
@@ -942,7 +946,9 @@ def build_candidate_verifier_script(
     # candidate-controlled checks cannot traverse sibling task receipts or
     # staging repositories in the candidate store.
     receipt_run_id = run_id or secrets.token_hex(16)
-    source = _CONTAINER_SOURCE
+    # Only the trusted external-workspace materializer selects bundle mode.
+    # Direct candidate verification continues to clone the existing repository.
+    source = _CONTAINER_SOURCE + "/source.bundle" if source_bundle else _CONTAINER_SOURCE
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -1286,6 +1292,7 @@ def verify_candidate_via_docker(
     expected_sha: str,
     required_checks: list[str],
     runner: Callable[..., Any] = subprocess.run,
+    source_bundle: bool = False,
 ) -> dict[str, Any]:
     """Verify one candidate in a fresh container; return the check receipt.
 
@@ -1308,6 +1315,7 @@ def verify_candidate_via_docker(
         required_checks=required_checks,
         run_id=run_id,
         verifier_image=image,
+        source_bundle=source_bundle,
     )
     argv = build_ephemeral_verifier_argv(
         staging_root=staging,
@@ -1396,72 +1404,58 @@ def _git_env(home: Path) -> dict[str, str]:
     }
 
 
-def _run_materialize_git(
-    argv: list[str],
-    *,
-    cwd: Path,
-    home: Path,
-    timeout: int = 120,
-    safe_directories: tuple[Path, ...] = (),
-) -> str:
+def _staging_identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _bundle_identity(info: os.stat_result) -> tuple[int, ...]:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("unsafe verifier bundle")
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _cleanup_workspace_bundle(
+    staging: Path, fd: int, bundle_identity: tuple[int, ...] | None,
+) -> None:
+    """Remove only our unchanged transport file and empty staging directory."""
     try:
-        env = _git_env(home)
-        if safe_directories:
-            env = with_scoped_safe_directories(safe_directories, base_env=env)
-        result = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-            env=env,
-        )
-    except ValueError as exc:
-        raise CandidateVerificationError(
-            "candidate verifier Git trust configuration is invalid",
-            code="VERIFIER_ENV_UNAVAILABLE",
-            phase="verifier_env",
-            retryable=False,
-            details={"phase": "verifier_env", "mutation_occurred": False},
-        ) from exc
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CandidateVerificationError(
-            "candidate verifier could not materialize registered workspace source",
-            code="CANDIDATE_SOURCE_UNAVAILABLE",
-            phase="source_resolution",
-            retryable=True,
-            details={"phase": "source_resolution", "mutation_occurred": False},
-        ) from exc
-    if result.returncode != 0:
-        tail = sanitize_verifier_output_tail(f"{result.stdout or ''}\n{result.stderr or ''}")
-        details: dict[str, Any] = {
-            "phase": "source_resolution",
-            "mutation_occurred": False,
-            "exit_code": result.returncode,
-        }
-        if tail:
-            details["output_tail"] = tail
-        raise CandidateVerificationError(
-            "candidate verifier could not materialize registered workspace source",
-            code="CANDIDATE_SOURCE_UNAVAILABLE",
-            phase="source_resolution",
-            retryable=True,
-            details=details,
-        )
-    return result.stdout.strip()
+        if _staging_identity(staging.lstat()) != _staging_identity(os.fstat(fd)):
+            raise ValueError("staging directory changed")
+        entries = os.listdir(fd)
+        if bundle_identity is not None:
+            if entries != ["source.bundle"] or _bundle_identity(
+                os.stat("source.bundle", dir_fd=fd, follow_symlinks=False)
+            ) != bundle_identity:
+                raise ValueError("staging bundle changed")
+            os.unlink("source.bundle", dir_fd=fd)
+        elif entries:
+            raise ValueError("unverified staging contents")
+        if _staging_identity(staging.lstat()) != _staging_identity(os.fstat(fd)):
+            raise ValueError("staging directory changed")
+        staging.rmdir()
+    except (OSError, ValueError):
+        # Never recursively remove unknown work or replace a verification
+        # result with a cleanup error. Historical recovery is separate.
+        logger.warning("verifier workspace bundle cleanup deferred")
 
 
-def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Path:
-    """Copy one verified delivery workspace into the candidate volume for Docker.
+@contextmanager
+def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Iterator[Path]:
+    """Lease one exact self-contained bundle in the candidate volume.
 
-    Docker verification deliberately mounts only subpaths of
-    ``MCP_TASK_CANDIDATE_ROOT``. Prepared delivery workspaces can live in the
-    workspace registry instead, so materialize an exact, no-hardlinks Git clone
-    under the candidate volume and verify that disposable source. The caller is
-    responsible for removing the returned path.
+    The verifier clones this read-only bundle inside its isolated container.
+    Keep the original staging identity for nonrecursive cleanup.
     """
     workspace = workspace_root.resolve()
+    if not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+        raise _cfg_failure(
+            "registered delivery workspace commit is invalid",
+            code="CANDIDATE_SOURCE_UNAVAILABLE",
+            phase="source_resolution",
+        )
     if not workspace.is_dir() or not (workspace / ".git").exists():
         raise _cfg_failure(
             "registered delivery workspace must be a Git worktree",
@@ -1478,6 +1472,7 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Pa
                 dir=str(materialized_root),
             )
         )
+        fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         raise _cfg_failure(
             "candidate verifier staging root is unavailable",
@@ -1486,9 +1481,10 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Pa
             retryable=True,
         ) from exc
 
+    bundle_identity = None
     try:
         try:
-            clone_registered_commit_via_bundle(
+            materialize_registered_commit_bundle(
                 source_root=workspace,
                 expected_sha=expected_sha,
                 destination=staging,
@@ -1508,28 +1504,27 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Pa
                     "mutation_occurred": False,
                 },
             ) from exc
-        _run_materialize_git(
-            ["git", "-C", str(staging), "checkout", "--detach", "--quiet", expected_sha],
-            cwd=staging,
-            home=staging,
-        )
-        actual = _run_materialize_git(
-            ["git", "-C", str(staging), "rev-parse", "HEAD"],
-            cwd=staging,
-            home=staging,
-        ).strip().lower()
-        if actual != expected_sha:
-            raise CandidateVerificationError(
-                "candidate verifier materialized the wrong registered workspace commit",
+        try:
+            if (
+                _staging_identity(staging.lstat()) != _staging_identity(os.fstat(fd))
+                or os.listdir(fd) != ["source.bundle"]
+            ):
+                raise ValueError("staging directory changed")
+            bundle_identity = _bundle_identity(
+                os.stat("source.bundle", dir_fd=fd, follow_symlinks=False)
+            )
+        except (OSError, ValueError) as exc:
+            raise _cfg_failure(
+                "candidate verifier bundle identity is unavailable",
                 code="CANDIDATE_SOURCE_UNAVAILABLE",
                 phase="source_resolution",
-                retryable=False,
-                details={"phase": "source_resolution", "mutation_occurred": False},
-            )
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return staging
+            ) from exc
+        yield staging
+    finally:
+        try:
+            _cleanup_workspace_bundle(staging, fd, bundle_identity)
+        finally:
+            os.close(fd)
 
 
 def verify_workspace_via_docker(
@@ -1552,13 +1547,11 @@ def verify_workspace_via_docker(
             runner=runner,
         )
 
-    staging = _materialize_workspace_source(workspace, expected_sha)
-    try:
+    with _materialize_workspace_source(workspace, expected_sha) as staging:
         return verify_candidate_via_docker(
             staging_root=staging,
             expected_sha=expected_sha,
             required_checks=required_checks,
             runner=runner,
+            source_bundle=True,
         )
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)

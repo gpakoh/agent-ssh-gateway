@@ -1187,6 +1187,10 @@ def _require_terminal_job(
         if fallback is not None:
             return str(fallback["status"]), fallback.get("exit_code"), fallback
         raise CandidateError("authoritative agent job result is invalid")
+    if "job_id" in result and result["job_id"] != job_id:
+        # A contradictory authoritative identity is not a transport outage.
+        # Do not let a runner verdict override it.
+        raise CandidateError("authoritative agent job identity mismatch")
     status = str(result.get("status") or "").strip().lower()
     if status in _GATEWAY_TERMINAL_STATUSES:
         exit_code_raw = result.get("exit_code")

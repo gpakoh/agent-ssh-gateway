@@ -23,6 +23,7 @@ _ROOT_ENV = "MCP_VERIFIER_ROOT"
 _ROOT_DEFAULT = "/var/lib/mcp-agent/verifier"
 _CACHE_NAMES = ("pytest", "mypy", "ruff", "pycache")
 _FALLBACK_NAME = re.compile(r"fallback-u[0-9]+-[A-Za-z0-9_.-]+\Z")
+_COVERAGE_RUN_NAME = re.compile(r"coverage\.[A-Za-z0-9]{8}\Z")
 _MAX_ENTRIES = 200_000
 
 
@@ -122,15 +123,31 @@ def _generated_trees(root: Path, device: int) -> list[Path]:
         for index, entry in enumerate(entries):
             if index >= 256:
                 raise ValueError("verifier root inventory exceeded")
-            if _FALLBACK_NAME.fullmatch(entry.name):
+            if _COVERAGE_RUN_NAME.fullmatch(entry.name):
+                # The pytest wrapper deliberately retains these private
+                # invocation directories after a timeout or signal.
+                child = root / entry.name
+                if _real_owned_dir(child, device).st_mode & 0o077:
+                    raise ValueError("unsafe coverage run directory")
+                targets.append(child)
+            elif _FALLBACK_NAME.fullmatch(entry.name):
                 child = root / entry.name
                 _real_owned_dir(child, device)
                 if _generated_venv(child / ".venv", device):
                     targets.append(child / ".venv")
+                # The read-only fallback writes bytecode here, independently
+                # of the venv and the primary cache/pycache directory.
+                bytecode = child / ".pycache"
+                if _stat(bytecode) is not None:
+                    _real_owned_dir(bytecode, device)
+                    targets.append(bytecode)
     return targets
 
 
 def _require_owned_trees(targets: list[Path], device: int) -> None:
+    # Only the invocation directories themselves have the narrow coverage
+    # file contract; similarly named directories inside a venv do not.
+    coverage_runs = {path for path in targets if _COVERAGE_RUN_NAME.fullmatch(path.name)}
     pending = list(targets)
     count = 0
     while pending:
@@ -144,7 +161,14 @@ def _require_owned_trees(targets: list[Path], device: int) -> None:
                 info = entry.stat(follow_symlinks=False)
                 if info.st_dev != device or info.st_uid != os.geteuid():
                     raise ValueError("foreign verifier entry")
-                if stat.S_ISDIR(info.st_mode):
+                if directory in coverage_runs:
+                    if (
+                        not (entry.name == ".coverage" or entry.name.startswith(".coverage."))
+                        or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1
+                    ):
+                        raise ValueError("unrecognized coverage run entry")
+                elif stat.S_ISDIR(info.st_mode):
                     pending.append(Path(entry.path))
                 elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
                     raise ValueError("special verifier entry")

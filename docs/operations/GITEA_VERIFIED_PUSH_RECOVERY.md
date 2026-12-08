@@ -107,6 +107,14 @@ the following observed receipt states:
   diagnostic-bearing receipt after rollback. Preserve it and restore a
   compatible reader; never delete it or retry the mutation.
 
+A cooperative cancellation caught before the trusted adapter even attempts
+its dispatch callback records `terminal` with `CANCELLED_BEFORE_DISPATCH`,
+`mutation_started=false` and `mutation_occurred=false`, if persistence
+succeeds. The original cancellation still propagates. A callback attempt,
+hard process interruption or persistence failure can leave an unfinished
+receipt. No existing unfinished receipt is repaired or reclassified by this
+behavior, and the same operation key remains single-use.
+
 The receipt is historical, not a fresh remote-ref attestation:
 `current_remote_state_verified=false`, `authorizes_mutation=false` and
 `replay_allowed=false` apply to every state. Do not infer safe-negative
@@ -125,6 +133,38 @@ a changed contract with `OPERATION_KEY_CONFLICT`; a different caller
 with `AUTH_ERROR`; invalid or unavailable journal evidence with
 `RECEIPT_UNAVAILABLE`. None is a retry lease. Do not choose a new key to
 bypass an ambiguous operation or delete its receipt.
+
+## Offline evidence for an interrupted pre-dispatch writer
+
+For the audited v1 writer implementation, the trusted host operator can use
+`scripts/verified_push_pre_dispatch_recovery.py` to qualify one exact incident
+without starting a verifier or a Git mutation. First independently establish
+the original deployed writer build, live observed build, and continuity of
+the private audit volume and authoritative bare Gitea repository (no restore
+or privileged modification). Recover the original normalized contract and
+validate the caller and contract through the ordinary `receipt_only` mode.
+Pin the original record SHA-256, lock and receipt inodes, receipt ctime,
+exact destination ref, previous/head SHAs and complete server reflog SHA-256.
+Supply those observations and the exact normalized contract JSON to the
+offline command; never put credentials in the contract.
+
+The command recognizes only explicitly qualified writer source blobs. It
+requires the existing exclusive operation lock, exact unchanged private
+receipt in `started`, no audit intent ID, a complete continuous reflog from
+branch creation with no expected-head update, the exact unchanged ref and
+an absent expected Git object. Any mismatch, busy/missing lock, unknown
+writer, `dispatching`, terminal or incomplete evidence is refused. It never
+creates a lock, rewrites a receipt, changes a ref or invokes push.
+
+The output `pre_dispatch_recovery_evidence_verified` is an independently
+qualified observation for operator adjudication, NOT the original terminal
+receipt or a retry lease. Attach it to the existing incident. The original
+key remains consumed. This helper does not establish historical deployment
+or storage continuity by itself, does not authorize a fresh key, and does
+not change the recovery gate above. Acceptance of an independent
+no-mutation adjudication in place of the missing original terminal receipt
+requires an explicitly approved recovery contract; do not self-authorize
+an exception using this output.
 
 Keep journal records as recovery evidence; there is no automatic expiry
 or receipt-deletion operation. This is a caller-bound observation journal,

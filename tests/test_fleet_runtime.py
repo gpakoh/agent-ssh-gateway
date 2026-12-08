@@ -2312,3 +2312,31 @@ async def test_workspace_fence_blocks_dispatch_without_leaking_gateway_gate():
     )
     assert result["error_code"] == "FLEET_CAPACITY_EXHAUSTED"
     await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    {"job_id": "foreign-job", "status": "completed"},
+    {"job_id": "foreign-job", "status": "running"},
+    {"job_id": None, "status": "completed"},
+    None,
+    [],
+])
+async def test_fleet_status_rejects_contradictory_or_invalid_job_snapshot(response):
+    state = _mk_state()
+    state.list_bound_leases = AsyncMock(return_value=[
+        _lease_state(submit_state="attempted", job_id="expected-job"),
+    ])
+    state.list_unbound_leases = AsyncMock(return_value=[])
+    state.close = AsyncMock()
+    runtime = _runtime(state)
+    try:
+        snapshot = await runtime.fleet_status(job_status_fn=lambda _: response)
+        assert snapshot["counts"]["bound_status_unknown"] == 1
+        assert snapshot["counts"]["bound_terminal_pending_reconcile"] == 0
+        assert snapshot["counts"]["live"] == 0
+        assert snapshot["leases"][0]["gateway_status"] is None
+        assert snapshot["leases"][0]["recovery_action"] == "retry_fleet_status"
+        state.complete_task.assert_not_called()
+    finally:
+        await runtime.close()

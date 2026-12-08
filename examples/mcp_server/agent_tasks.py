@@ -2063,6 +2063,8 @@ def _safe_job_summary(job_status, job_id: str | None) -> dict[str, Any] | None:
         return summary
     if not isinstance(snapshot, dict):
         return {"job_id": job_id, "known": False, "error": "job_status returned non-object"}
+    if "job_id" in snapshot and snapshot["job_id"] != job_id:
+        return {"job_id": job_id, "known": False, "error": "gateway job identity mismatch"}
     summary = {"job_id": job_id, "known": True}
     for key in ("status", "exit_code", "created_at", "started_at", "finished_at"):
         value = snapshot.get(key)

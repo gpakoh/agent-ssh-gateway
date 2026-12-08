@@ -1468,7 +1468,11 @@ jobs:
           bash scripts/ci-registry-token-stream.sh | bash scripts/ci-docker-login-retry.sh "$REGISTRY" gpakoh
       - name: Build web-ssh-gateway image
         run: |
+          set -euo pipefail
+          iidfile="$(mktemp)"
+          trap 'rm -f -- "$iidfile"' EXIT
           bash scripts/ci-docker-build-retry.sh -f docker/Dockerfile \
+            --iidfile "$iidfile" \
             --build-arg BUILD_SHA=${{ github.sha }} \
             --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
@@ -1477,15 +1481,18 @@ jobs:
             --build-arg HTTP_PROXY="$DOCKER_HTTP_PROXY" \
             --build-arg HTTPS_PROXY="$DOCKER_HTTPS_PROXY" \
             --build-arg NO_PROXY="$DOCKER_NO_PROXY" \
-            -t "$REGISTRY/gpakoh/agent-ssh-gateway:${{ github.sha }}" \
-            -t "$REGISTRY/gpakoh/agent-ssh-gateway:latest" \
             .
-          GW_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$REGISTRY/gpakoh/agent-ssh-gateway:${{ github.sha }}")"
+          GW_IMAGE_ID="$(cat "$iidfile")"
           printf '%s\n' "$GW_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::invalid local gateway image id: $GW_IMAGE_ID"; exit 1; }
+          test "$(docker image inspect --format '{{.Id}}' "$GW_IMAGE_ID")" = "$GW_IMAGE_ID"
           echo "CI_SMOKE_GW_IMAGE_ID=$GW_IMAGE_ID" >> "$GITHUB_ENV"
       - name: Build mcp-server image
         run: |
+          set -euo pipefail
+          iidfile="$(mktemp)"
+          trap 'rm -f -- "$iidfile"' EXIT
           bash scripts/ci-docker-build-retry.sh -f docker/Dockerfile.mcp-server \
+            --iidfile "$iidfile" \
             --build-arg BUILD_SHA=${{ github.sha }} \
             --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
@@ -1494,15 +1501,18 @@ jobs:
             --build-arg HTTP_PROXY="$DOCKER_HTTP_PROXY" \
             --build-arg HTTPS_PROXY="$DOCKER_HTTPS_PROXY" \
             --build-arg NO_PROXY="$DOCKER_NO_PROXY" \
-            -t "$REGISTRY/gpakoh/mcp-server:${{ github.sha }}" \
-            -t "$REGISTRY/gpakoh/mcp-server:latest" \
             .
-          MCP_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$REGISTRY/gpakoh/mcp-server:${{ github.sha }}")"
+          MCP_IMAGE_ID="$(cat "$iidfile")"
           printf '%s\n' "$MCP_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::invalid local mcp-server image id: $MCP_IMAGE_ID"; exit 1; }
+          test "$(docker image inspect --format '{{.Id}}' "$MCP_IMAGE_ID")" = "$MCP_IMAGE_ID"
           echo "CI_SMOKE_MCP_IMAGE_ID=$MCP_IMAGE_ID" >> "$GITHUB_ENV"
       - name: Build sshd executor image
         run: |
+          set -euo pipefail
+          iidfile="$(mktemp)"
+          trap 'rm -f -- "$iidfile"' EXIT
           bash scripts/ci-docker-build-retry.sh -f docker/sshd/Dockerfile \
+            --iidfile "$iidfile" \
             --build-arg BUILD_SHA=${{ github.sha }} \
             --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
@@ -1511,11 +1521,10 @@ jobs:
             --build-arg HTTP_PROXY="$DOCKER_HTTP_PROXY" \
             --build-arg HTTPS_PROXY="$DOCKER_HTTPS_PROXY" \
             --build-arg NO_PROXY="$DOCKER_NO_PROXY" \
-            -t "$REGISTRY/gpakoh/ssh-gateway-sshd:${{ github.sha }}" \
-            -t "$REGISTRY/gpakoh/ssh-gateway-sshd:latest" \
             docker/sshd
-          SSHD_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$REGISTRY/gpakoh/ssh-gateway-sshd:${{ github.sha }}")"
+          SSHD_IMAGE_ID="$(cat "$iidfile")"
           printf '%s\n' "$SSHD_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::invalid local sshd image id: $SSHD_IMAGE_ID"; exit 1; }
+          test "$(docker image inspect --format '{{.Id}}' "$SSHD_IMAGE_ID")" = "$SSHD_IMAGE_ID"
           echo "CI_SMOKE_SSHD_IMAGE_ID=$SSHD_IMAGE_ID" >> "$GITHUB_ENV"
       - name: Smoke-test built images (before pushing, on a push; standalone, on a PR)
         # M18: until now, the freshly built image was never actually

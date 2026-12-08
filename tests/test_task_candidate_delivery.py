@@ -1491,3 +1491,19 @@ def test_push_rejects_missing_legacy_verifier_evidence(
 
     with pytest.raises(CandidateError, match="missing trusted verifier evidence"):
         _validate_for_push(root, receipt["candidate_head_sha"])
+
+
+def test_foreign_job_result_cannot_prove_candidate_terminality():
+    from examples.mcp_server.task_candidate import _require_terminal_job
+
+    with pytest.raises(CandidateError, match="job identity mismatch"):
+        _require_terminal_job(
+            "expected-job",
+            lambda _: {"job_id": "foreign-job", "status": "completed", "exit_code": 0},
+            runner_terminal_verdict={"status": "completed", "exit_code": 0},
+        )
+    status, code, _ = _require_terminal_job(
+        "expected-job",
+        lambda _: {"job_id": "expected-job", "status": "completed", "exit_code": 0},
+    )
+    assert (status, code) == ("completed", 0)

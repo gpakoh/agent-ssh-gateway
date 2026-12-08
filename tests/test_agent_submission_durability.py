@@ -169,6 +169,72 @@ def _running_status() -> MagicMock:
     return MagicMock(return_value={"status": "running"})
 
 
+@pytest.mark.parametrize("runner", [project_run_agent, project_run_opencode])
+@pytest.mark.parametrize("path", ["wait", "status"])
+@pytest.mark.parametrize("bad", [
+    {"job_id": "foreign", "status": "completed", "exit_code": 0},
+    {"job_id": None, "status": "running"},
+    None,
+    {"status": []},
+    {"status": "ambiguous", "exit_code": 0},
+])
+def test_unverifiable_job_receipt_stays_unknown(runner, path, bad):
+    _, read, claim, write = _attempt_store()
+    keys = []
+    wait = MagicMock(return_value=bad) if path == "wait" else MagicMock(side_effect=RuntimeError("lost wait"))
+    status = MagicMock(return_value=bad)
+    result = runner(
+        _run_cmd(task_json=_task_json()), project="test", task_id=TASK_ID,
+        run_script_async=_submit(keys, "bound-job"), run_script_wait=wait,
+        read_attempt_state=read, claim_attempt_state=claim, write_attempt_state=write,
+        job_status=status,
+    )
+    assert result["status"] == "unknown"
+    assert result["job_id"] == "bound-job"
+    assert result["exit_code"] is None
+    assert result["finished_at"] is None
+    assert len(keys) == 1
+
+
+@pytest.mark.parametrize("runner", [project_run_agent, project_run_opencode])
+@pytest.mark.parametrize("async_submit", [False, True])
+@pytest.mark.parametrize("invalid", [True, 123, ["job"], " ", " job-id "])
+@pytest.mark.parametrize("recover", [False, True])
+def test_malformed_submission_identity_never_binds_attempt(runner, async_submit, invalid, recover):
+    data, read, claim, write = _attempt_store()
+    keys = []
+
+    def submit(project, script, key):
+        keys.append(key)
+        return {"job_id": "job-valid" if recover and len(keys) == 2 else invalid}
+
+    record = MagicMock()
+    wait = MagicMock(return_value=_completed())
+    result = runner(
+        _run_cmd(task_json=_task_json()), project="test", task_id=TASK_ID,
+        run_script_async=submit, run_script_wait=wait,
+        read_attempt_state=read, claim_attempt_state=claim, write_attempt_state=write,
+        job_status=_running_status(), record_trusted_attempt=record,
+        async_submit=async_submit,
+    )
+    assert len(set(keys)) == 1
+    assert result["attempt_id"] == data["test"][TASK_ID]["attempt_id"]
+    if recover:
+        assert len(keys) == 2
+        assert result["job_id"] == "job-valid"
+        assert data["test"][TASK_ID]["job_id"] == "job-valid"
+        record.assert_called_once()
+        assert record.call_args.args[-1] == "job-valid"
+    else:
+        assert len(keys) == 3
+        assert result["status"] == "not-accepted"
+        assert result["job_id"] is None
+        assert data["test"][TASK_ID]["job_id"] is None
+        record.assert_not_called()
+        write.assert_not_called()
+        wait.assert_not_called()
+
+
 class TestDurableSyncContractRunAgent:
     """run_agent: the default sync path must be durable + idempotent."""
 
