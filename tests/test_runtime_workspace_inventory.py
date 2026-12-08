@@ -1022,3 +1022,37 @@ def test_clean_workspace_with_unbound_preclaim_is_not_reconciled(index_reference
     assert blocked.workspace_head_reachable is None
     assert blocked.tree is None
     assert not blocked.deletion_authorized
+
+
+@pytest.mark.parametrize("layout, reason", [
+    ("both", "ambiguous_task_state"),
+    ("foreign_current", "current_task_state"),
+    ("foreign_archive", "unbound_attempt"),
+])
+def test_reconcile_preserves_ambiguous_or_foreign_task_state(
+    index_reference, roots, tmp_path, layout, reason,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, _, delivery, _ = roots
+    _, _, first = index_reference
+    archive = state / "archive" / TASK
+    if layout == "both":
+        write_task(state, "tasks", base_ref=first)
+    elif layout == "foreign_current":
+        current = state / "tasks" / TASK
+        archive.rename(current)
+        (current / "task.json").write_text(json.dumps({"task_id": "foreign", "base_ref": first}))
+    else:
+        (archive / "task.json").write_text(json.dumps({"task_id": "foreign", "base_ref": first}))
+        trusted_task(delivery, job_id=None)
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    if layout == "foreign_archive":
+        assert row.attempt_id == "b" * 32
+        assert row.job_id is None
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == reason
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized

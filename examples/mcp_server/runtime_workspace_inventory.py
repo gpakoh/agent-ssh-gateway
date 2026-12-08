@@ -342,7 +342,14 @@ def _observe(
             assert meta is not None
             location = "tasks" if current is not None else "archive"
             if meta.get("task_id") != task_id:
-                return replace(observation, reason="task_identity_mismatch")
+                # Preserve independent trusted attempt evidence even when the
+                # worker record belongs to a different task. Its base and
+                # source identities must not be used to qualify delivery.
+                attempt, job, _, _, _ = _delivery(delivery, project, task_id, None, budget)
+                return replace(
+                    observation, state_location=location, attempt_id=attempt,
+                    job_id=job, reason="task_identity_mismatch",
+                )
             contract = resolve_task_source_contract(meta)
             base = contract["base_ref"]
             source = contract["source_ref"]
@@ -1349,6 +1356,8 @@ def reconcile_runtime_workspace(
         return replace(evidence, reason="current_task_state")
     if before.attempt_id is not None and before.job_id is None:
         return replace(evidence, reason="unbound_attempt")
+    if before.reason in {"ambiguous_task_state", "task_identity_mismatch"}:
+        return replace(evidence, reason=before.reason)
     if before.head is None or before.inode is None:
         return evidence
     try:
