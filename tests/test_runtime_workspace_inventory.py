@@ -788,6 +788,11 @@ def test_reconcile_real_stash_and_missing_ref(index_reference, tmp_path):
     ("logs/HEAD", "invalid log\n", "invalid_workspace_reflog"),
     ("MERGE_HEAD", "", "workspace_git_operation_or_unsupported_layout"),
     ("commondir", "../other\n", "workspace_git_operation_or_unsupported_layout"),
+    ("worktrees/linked/HEAD", "ref: refs/heads/unique\n", "workspace_git_operation_or_unsupported_layout"),
+    ("modules/retained/HEAD", "ref: refs/heads/unique\n", "workspace_git_operation_or_unsupported_layout"),
+    ("reftable/tables.list", "unique.ref\n", "workspace_git_operation_or_unsupported_layout"),
+    ("info/grafts", "unreviewed history override\n", "workspace_git_operation_or_unsupported_layout"),
+    ("MERGE_AUTOSTASH", "f" * 40 + "\n", "workspace_git_operation_or_unsupported_layout"),
 ])
 def test_reconcile_refs_fail_closed(index_reference, tmp_path, name, content, reason):
     from examples.mcp_server import runtime_workspace_inventory as inventory

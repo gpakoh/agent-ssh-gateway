@@ -943,12 +943,28 @@ def _reference_metadata(git_fd: int) -> tuple[str, set[str]]:
         "BISECT_HEAD", "AUTO_MERGE", "rebase-apply", "rebase-merge",
         "sequencer", "BISECT_LOG", "shallow", "commondir", "gitdir",
         "packed-refs.lock", "HEAD.lock", "index.lock",
+        "worktrees", "modules", "reftable", "MERGE_AUTOSTASH",
     ):
         try:
             os.stat(name, dir_fd=git_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
         raise _Unsafe("workspace_git_operation_or_unsupported_layout")
+
+    # Grafts alter commit ancestry outside refs. Never follow a worker's
+    # info directory symlink to inspect this legacy metadata.
+    try:
+        with _child(git_fd, "info") as info_fd:
+            if os.fstat(info_fd).st_dev != root_dev:
+                raise _Unsafe("tree_cross_device")
+            try:
+                os.stat("grafts", dir_fd=info_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise _Unsafe("workspace_git_operation_or_unsupported_layout")
+    except FileNotFoundError:
+        pass
 
     try:
         packed = read(git_fd, "packed-refs", "packed-refs").decode("ascii")
