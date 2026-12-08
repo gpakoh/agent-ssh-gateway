@@ -557,3 +557,28 @@ def test_read_agent_artifact_rejects_task_directory_symlink(tmp_path, monkeypatc
     assert marker not in str(result.get("stdout", ""))
     assert result["available"] is False
     assert result["log_unavailable"] == {"reason": "not_found_or_unsafe_path"}
+
+
+@pytest.mark.parametrize("configured_state", [False, True])
+def test_write_agent_task_cannot_recreate_archived_task(tmp_path, monkeypatch, configured_state):
+    task_id = "a12345678901"
+    project = "p"
+    if configured_state:
+        monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(tmp_path / "state"))
+        bridge = tmp_path / "state" / project_state_key(project)
+    else:
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
+        bridge = tmp_path / ".ai-bridge"
+    archived = bridge / "archive" / task_id
+    archived.mkdir(parents=True)
+    evidence = archived / "agent-report.md"
+    evidence.write_text("preserved historical result", encoding="utf-8")
+
+    result = write_agent_task(
+        _shell_runner(tmp_path), project=project, task_id=task_id,
+        agent="opencode", task="must not reuse an archived identity",
+    )
+
+    assert result["exit_code"] != 0
+    assert not (bridge / "tasks" / task_id).exists()
+    assert evidence.read_text(encoding="utf-8") == "preserved historical result"
