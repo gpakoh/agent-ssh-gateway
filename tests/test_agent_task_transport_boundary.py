@@ -582,3 +582,24 @@ def test_write_agent_task_cannot_recreate_archived_task(tmp_path, monkeypatch, c
     assert result["exit_code"] != 0
     assert not (bridge / "tasks" / task_id).exists()
     assert evidence.read_text(encoding="utf-8") == "preserved historical result"
+
+
+def test_foreign_job_status_cannot_prove_task_terminal():
+    from examples.mcp_server.agent_tasks import (
+        _gateway_job_terminal_proven,
+        _safe_job_summary,
+    )
+
+    snapshot = _safe_job_summary(
+        lambda _: {"job_id": "foreign-job", "status": "completed", "exit_code": 0},
+        "expected-job",
+    )
+    assert snapshot is not None
+    assert snapshot["known"] is False
+    assert snapshot["job_id"] == "expected-job"
+    assert not _gateway_job_terminal_proven(snapshot)
+    exact = _safe_job_summary(
+        lambda _: {"job_id": "expected-job", "status": "completed", "exit_code": 0},
+        "expected-job",
+    )
+    assert _gateway_job_terminal_proven(exact)
