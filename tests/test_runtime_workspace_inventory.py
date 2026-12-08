@@ -974,3 +974,51 @@ def test_reconcile_missing_head_object(index_reference, tmp_path):
     assert result.objects is not None and result.objects.all_objects_reachable is None
     assert result.reason == "workspace_head_object_missing"
     assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize("state_present", [True, False])
+@pytest.mark.parametrize("contract_present", [True, False])
+def test_unbound_preclaim_blocks_reconciliation_even_without_metadata(
+    roots, tmp_path, monkeypatch, state_present, contract_present,
+):
+    from examples.mcp_server import candidate_clone
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, _, delivery, _ = roots
+    if state_present:
+        write_task(state)
+    trusted = trusted_task(delivery, job_id=None)
+    if not contract_present:
+        (trusted / "delivery-contract.json").unlink()
+
+    def unexpected_reference(*args, **kwargs):
+        pytest.fail("unbound attempt must be preserved before Git reconciliation")
+
+    monkeypatch.setattr(candidate_clone, "_source_root", unexpected_reference)
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == "unbound_attempt"
+    assert result.workspace_head_reachable is None
+    assert not result.deletion_authorized
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.attempt_id == "b" * 32
+    assert row.job_id is None
+
+
+def test_clean_workspace_with_unbound_preclaim_is_not_reconciled(index_reference, roots, tmp_path):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, _, first = index_reference
+    _, _, delivery, _ = roots
+    clean = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert clean.reason == "remote_tree_index_refs_objects_observed_requires_lifecycle_proof"
+
+    task = trusted_task(delivery, job_id=None)
+    contract = task / "delivery-contract.json"
+    payload = json.loads(contract.read_text())
+    payload["base_ref"] = first
+    contract.write_text(json.dumps(payload))
+    blocked = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert blocked.reason == "unbound_attempt"
+    assert blocked.workspace_head_reachable is None
+    assert blocked.tree is None
+    assert not blocked.deletion_authorized
