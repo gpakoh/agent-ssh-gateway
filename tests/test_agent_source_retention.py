@@ -337,3 +337,53 @@ def test_uncertain_candidate_provenance_suppresses_review(roots, damage):
     assert not result.scan_complete
     assert not result.review_candidates
     assert not result.deletion_authorized
+
+
+def test_task_write_obeys_existing_source_maintenance_lock(roots):
+    from unittest.mock import Mock
+
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+    from examples.mcp_server.agent_tasks import write_agent_task
+
+    bundle(A)
+    writer = Mock(return_value={"exit_code": 0, "stdout": "", "stderr": ""})
+    kwargs = dict(project=PROJECT, task_id="write-pin-001", agent="opencode", task="fixture")
+    with source_directory_admission(PROJECT, exclusive=True):
+        result = write_agent_task(writer, **kwargs)
+        assert result["exit_code"] != 0
+        assert result["code"] == "WORKSPACE_CONTENDED"
+        writer.assert_not_called()
+
+    def check_admission(project, script):
+        assert project == PROJECT
+        observed = inventory_source_retention(PROJECT, now=NOW)
+        assert not observed.scan_complete
+        assert observed.incomplete_reason == "source_lifecycle_contended"
+        return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+    assert write_agent_task(check_admission, **kwargs)["exit_code"] == 0
+
+
+def test_attempt_preclaim_obeys_source_maintenance_lock(roots):
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+    from examples.mcp_server.agent_sources import ManagedSourceBundleError
+    from examples.mcp_server.task_candidate import (
+        bind_task_attempt_job,
+        resolve_task_attempt_identity,
+    )
+
+    bundle(A)
+    kwargs = dict(project=PROJECT, task_id="attempt-pin-001", fingerprint="fixture")
+    with source_directory_admission(PROJECT, exclusive=True):
+        with pytest.raises(ManagedSourceBundleError, match="source_lifecycle_contended"):
+            resolve_task_attempt_identity(**kwargs)
+        assert not list((roots / "delivery").rglob("attempt-binding.json"))
+
+    attempt, job = resolve_task_attempt_identity(**kwargs)
+    assert job is None
+    # Binding an already accepted job must remain possible: losing its
+    # durable receipt during maintenance would hide an actual execution.
+    with source_directory_admission(PROJECT, exclusive=True):
+        bound = bind_task_attempt_job(**kwargs, attempt_id=attempt, job_id="accepted-job")
+        assert bound["job_id"] == "accepted-job"
+    assert resolve_task_attempt_identity(**kwargs) == (attempt, "accepted-job")
