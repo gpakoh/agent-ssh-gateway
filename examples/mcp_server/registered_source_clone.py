@@ -252,15 +252,47 @@ def _promote_verified_clone(
         ) from exc
 
 
-def clone_registered_commit_via_bundle(
+def _publish_verified_bundle(
+    bundle: Path, destination: Path, *, original_destination: tuple[int, int] | None,
+) -> None:
+    """Publish only into a pre-created, still-identical empty directory."""
+    if original_destination is None:
+        raise RegisteredSourceCloneError(
+            "registered bundle destination must be pre-created",
+            phase="validate_destination",
+        )
+    try:
+        fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != original_destination or os.listdir(fd):
+                raise RegisteredSourceCloneError(
+                    "registered bundle destination changed during staging",
+                    phase="validate_destination",
+                )
+            # Same-filesystem, no-replace publication; the scratch link is
+            # removed on exit, leaving one independent bundle artifact.
+            os.link(bundle, "source.bundle", dst_dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise RegisteredSourceCloneError(
+            "registered bundle could not be published",
+            phase="promote_destination",
+            retryable=True,
+        ) from exc
+
+
+def _materialize_registered_commit(
     *,
     source_root: str | Path,
     expected_sha: str,
     destination: str | Path,
     base_env: Mapping[str, str] | None = None,
     timeout: int = 120,
+    bundle_only: bool = False,
 ) -> None:
-    """Clone ``expected_sha`` without passing ``source_root`` to ``git clone``.
+    """Materialize ``expected_sha`` without directly cloning ``source_root``.
 
     The source checkout is touched only by top-level Git commands whose trust is
     exact and process-local.  A temporary bare repository reads its object
@@ -459,6 +491,34 @@ def clone_registered_commit_via_bundle(
             phase="verify_bundle",
             timeout=timeout,
         )
+        if bundle_only:
+            # Verify prerequisite independence without the source alternates.
+            # The consumer verifies the pack payload when cloning and checks
+            # the exact commit before running any requested checks.
+            alternates.unlink()
+            _run(
+                ["git", "-C", str(bare), "bundle", "verify", str(bundle)],
+                cwd=scratch,
+                env=base,
+                phase="verify_self_contained_bundle",
+                timeout=timeout,
+            )
+            heads = _run(
+                ["git", "bundle", "list-heads", str(bundle)],
+                cwd=scratch,
+                env=base,
+                phase="verify_bundle_head",
+                timeout=min(timeout, 30),
+            )
+            if heads != f"{expected} refs/heads/source":
+                raise RegisteredSourceCloneError(
+                    "registered source bundle head does not match expected commit",
+                    phase="verify_bundle_head",
+                )
+            _publish_verified_bundle(
+                bundle, destination_path, original_destination=initial_destination_identity,
+            )
+            return
         # Clone into exclusively owned scratch; Git can leave partial .git
         # files when clone fails or times out. Never expose those in the
         # caller's already-pinned candidate root.
@@ -498,4 +558,41 @@ def clone_registered_commit_via_bundle(
         )
 
 
-__all__ = ["RegisteredSourceCloneError", "clone_registered_commit_via_bundle"]
+def clone_registered_commit_via_bundle(
+    *,
+    source_root: str | Path,
+    expected_sha: str,
+    destination: str | Path,
+    base_env: Mapping[str, str] | None = None,
+    timeout: int = 120,
+) -> None:
+    """Publish an exact independent no-checkout clone."""
+    _materialize_registered_commit(
+        source_root=source_root, expected_sha=expected_sha, destination=destination,
+        base_env=base_env, timeout=timeout,
+    )
+
+
+def materialize_registered_commit_bundle(
+    *,
+    source_root: str | Path,
+    expected_sha: str,
+    destination: str | Path,
+    base_env: Mapping[str, str] | None = None,
+    timeout: int = 120,
+) -> None:
+    """Publish a self-contained bundle into an existing empty destination.
+
+    The consumer must clone the bundle and verify the exact commit before
+    trusting its contents. No intermediate Git object database is created.
+    """
+    _materialize_registered_commit(
+        source_root=source_root, expected_sha=expected_sha, destination=destination,
+        base_env=base_env, timeout=timeout, bundle_only=True,
+    )
+
+
+__all__ = [
+    "RegisteredSourceCloneError", "clone_registered_commit_via_bundle",
+    "materialize_registered_commit_bundle",
+]
