@@ -233,9 +233,11 @@ def _submit_same_key_retry(
         try:
             submitted = run_script_async(project, cmd, submission_key)
             job_id = submitted.get("job_id") if isinstance(submitted, dict) else None
-            if job_id:
+            # The binding and subsequent exact-job reads must use the same
+            # identity. Never persist non-string or noncanonical receipts.
+            if isinstance(job_id, str) and job_id and job_id == job_id.strip():
                 return job_id, None
-            last_error = RuntimeError("async submit returned no job_id")
+            last_error = RuntimeError("async submit returned no valid job_id")
         except Exception as exc:  # transport / gateway outage; key is idempotent
             last_error = exc
     return None, last_error
