@@ -1458,8 +1458,9 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Pa
     Docker verification deliberately mounts only subpaths of
     ``MCP_TASK_CANDIDATE_ROOT``. Prepared delivery workspaces can live in the
     workspace registry instead, so materialize an exact, no-hardlinks Git clone
-    under the candidate volume and verify that disposable source. The caller is
-    responsible for removing the returned path.
+    under the candidate volume without a checked-out tree. The verifier alone
+    checks out files inside its isolated container. The caller is responsible
+    for removing the returned path.
     """
     workspace = workspace_root.resolve()
     if not workspace.is_dir() or not (workspace / ".git").exists():
@@ -1508,8 +1509,10 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> Pa
                     "mutation_occurred": False,
                 },
             ) from exc
+        # The bundle bridge already proved the exact commit is present.
+        # Pin HEAD without writing a second worktree or index on the volume.
         _run_materialize_git(
-            ["git", "-C", str(staging), "checkout", "--detach", "--quiet", expected_sha],
+            ["git", "-C", str(staging), "update-ref", "--no-deref", "HEAD", expected_sha],
             cwd=staging,
             home=staging,
         )

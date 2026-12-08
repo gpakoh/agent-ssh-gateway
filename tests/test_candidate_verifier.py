@@ -834,6 +834,25 @@ def test_workspace_materializer_routes_registered_source_through_bundle_bridge(
             capture_output=True,
         ).stdout.strip()
         assert actual == expected_sha
+        # The intermediate volume is a Git transport, not another checkout.
+        assert sorted(path.name for path in staging.iterdir()) == [".git"]
+        assert not (staging / ".git/index").exists()
+        assert not (staging / ".git/objects/info/alternates").exists()
+
+        # The actual verifier still clones and checks out the exact committed
+        # bytes, even though its read-only source has no materialized tree.
+        script = build_candidate_verifier_script(
+            staging_root=staging,
+            expected_sha=expected_sha,
+            required_checks=['test "$(cat file.txt)" = base && test "$(git rev-parse HEAD)" = ' + expected_sha],
+        )
+        script = script.replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(staging))}", 1)
+        result = subprocess.run(
+            ["sh"], input=script, text=True, capture_output=True, check=False, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert sorted(path.name for path in staging.iterdir()) == [".git"]
+        assert (source / "file.txt").read_text() == "base\n"
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
