@@ -116,6 +116,49 @@ def test_unsafe_fallback_bytecode_preserves_all_trees(cache_tree, tmp_path):
     assert (root / ".venv" / "payload").exists()
 
 
+def test_terminal_reclaim_includes_interrupted_coverage_runs(cache_tree):
+    source, root, lock = cache_tree
+    inode = lock.stat().st_ino
+    for name in ("coverage.aB123456", "coverage.Z9876543"):
+        coverage = root / name
+        coverage.mkdir(mode=0o700)
+        (coverage / ".coverage").write_bytes(b"fixture")
+        (coverage / ".coverage.worker.123").write_bytes(b"fixture")
+    unrelated = root / "coverage.notes"
+    unrelated.mkdir()
+    (unrelated / "notes").write_text("retain")
+    with storage.terminal_verifier_lease(source) as lease:
+        assert lease.reclaim(source) == {"state": "reclaimed", "removed_trees": 8}
+    assert not (root / "coverage.aB123456").exists()
+    assert not (root / "coverage.Z9876543").exists()
+    assert (unrelated / "notes").read_text() == "retain"
+    assert lock.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("damage", ["unknown", "symlink", "nested", "hardlink"])
+def test_uncertain_coverage_run_blocks_reclaim(cache_tree, tmp_path, damage):
+    source, root, _ = cache_tree
+    coverage = root / "coverage.aB123456"
+    coverage.mkdir(mode=0o700)
+    outside = tmp_path / "preserve"
+    outside.write_bytes(b"preserve")
+    if damage == "unknown":
+        (coverage / "notes").write_text("retain")
+    elif damage == "symlink":
+        (coverage / ".coverage").symlink_to(outside)
+    elif damage == "nested":
+        (coverage / ".coverage").mkdir()
+    else:
+        import os
+
+        os.link(outside, coverage / ".coverage")
+    with storage.terminal_verifier_lease(source) as lease:
+        assert lease.reclaim(source) == {"state": "deferred_unsafe", "removed_trees": 0}
+    assert outside.read_bytes() == b"preserve"
+    assert coverage.exists()
+    assert (root / ".venv" / "payload").exists()
+
+
 def test_first_use_lock_blocks_writer_before_source_removal(tmp_path, monkeypatch):
     base = tmp_path / "verifier"
     base.mkdir(mode=0o700)
