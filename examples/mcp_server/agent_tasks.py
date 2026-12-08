@@ -3708,13 +3708,19 @@ def write_agent_task(
     # This operation is deliberately a trusted generated script: it mutates
     # several server-owned files and needs pipes/redirections. The same full
     # ancestry invariant as readonly operations applies before and after mkdir.
-    guard_lines = _symlink_guard_lines([tasks_dir, td, *targets])
+    archived = task_archive_path(project, task_id)
+    guard_lines = _symlink_guard_lines([tasks_dir, td, archived, *targets])
     parts = [
         f"tasks_dir={shlex.quote(tasks_dir)}",
         f"td={shlex.quote(td)}",
+        f"archived={shlex.quote(archived)}",
         *guard_lines,
+        # An archived task ID denotes historical execution evidence, not a
+        # reusable name for a new task. Fail before creating any active state.
+        'if [ -e "$archived" ]; then exit 48; fi',
         'mkdir -p "$td" || exit 47',
         *guard_lines,
+        'if [ -e "$archived" ]; then exit 48; fi',
     ]
     parts.extend(
         [
