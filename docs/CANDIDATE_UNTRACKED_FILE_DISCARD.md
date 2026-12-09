@@ -66,7 +66,8 @@ Supply the registered candidate ID, source project, branch, full HEAD SHA,
 `expected_sha256`, and `expected_size`. The NUL-delimited status must match
 the full requested untracked set; duplicates, tracked changes (including
 hidden tracked edits), unsafe paths, extra untracked files, active evidence,
-inbound dependencies, and unknown or open PR references deny the operation.
+inbound dependencies, and unknown or open PR references deny the operation
+unless the explicit exact delivery-PR contract below is supplied.
 
 Under the existing lineage and registry locks, the batch additionally holds
 Git's own exclusive `index.lock` for its real managed index. An existing lock
@@ -136,8 +137,27 @@ creation, rollback and cleanup. Contention is retryable and leaves both the
 target bytes and pending journal untouched.
 
 **Scope boundary:** the ordinary single and batch discard open-PR
-prohibition remains in force. The separate operation below is not a general
-exception to either action.
+prohibition remains in force by default. Batch discard alone additionally
+supports an explicit `delivery_pr` object with exactly these fields:
+
+- `acknowledge: true` (caller attests external write planes are quiescent);
+- `pull_number`: positive integer;
+- `head_sha`, `base_sha`: exact lowercase full Git SHAs;
+- `base_branch`: exact distinct target branch.
+
+The server requires the remote PR head to be a local ancestor of the pinned
+candidate HEAD. The remote base can be newer and not yet imported; the
+operation does not merge or publish. It proves one open, unmerged same-repo
+PR with exact head/base and current branch tips, no competing references
+and authoritative zero fleet counts/leases at all three reference checks.
+The remote identity and requested PR contract are bound to required intent
+audit; the exact contract is also persisted in the operation plan and
+completion receipt. Unknown state, changed PR identity, missing ancestry,
+missing acknowledgement, or an active lease denies preservation. All existing
+batch locks, scope, archive, rollback, replay and postconditions still apply.
+Neither this option nor its receipt authorizes PR/ref mutation, candidate
+deletion, or a later push. Single-file and terminal cleanup guards remain
+unchanged. Refresh the client tool schema before calling the new option.
 
 ## Preserve an inactive legacy plan for an exact open delivery PR (#1082)
 
