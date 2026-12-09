@@ -4052,6 +4052,23 @@ async def _gitea_root_tree_matches_ref(
     return left_sig == right_sig
 
 
+# Keep the destructive preflight bounded in both record count and wall time.
+# Older repositories can legitimately exceed the former 1000-record limit.
+_BRANCH_DELETE_PR_PAGE_SIZE = 50
+_BRANCH_DELETE_PR_MAX_PAGES = 64
+_BRANCH_DELETE_PR_SCAN_SECONDS = 40
+
+
+def _branch_delete_pr_scan_denied(branch: str, page: int, reason: str) -> dict[str, Any]:
+    return tool_error(
+        tool="gitea_delete_branch",
+        code="POLICY_DENIED",
+        message=f"branch {branch!r} PR scan {reason}; exhaustive PR coverage is unproven, refusing deletion",
+        details={"branch": branch, "page": page, "mutation_occurred": False},
+        source="gitea",
+    )
+
+
 async def gitea_delete_branch(
     owner: str,
     repo: str,
@@ -4153,14 +4170,35 @@ async def gitea_delete_branch(
                 )
 
             closed_unmerged_pr_cleanup: list[dict[str, Any]] = []
+            seen_pr_numbers: set[int] = set()
             page = 1
+            scan_deadline = asyncio.get_running_loop().time() + _BRANCH_DELETE_PR_SCAN_SECONDS
             while True:
-                page_prs = await client.list_pull_requests(
-                    owner, repo, state="all", limit=50, page=page
-                )
+                try:
+                    async with asyncio.timeout_at(scan_deadline):
+                        page_prs = await client.list_pull_requests(
+                            owner, repo, state="all", limit=_BRANCH_DELETE_PR_PAGE_SIZE, page=page
+                        )
+                except TimeoutError:
+                    return _branch_delete_pr_scan_denied(branch, page, "deadline exceeded")
+                if not isinstance(page_prs, list) or len(page_prs) > _BRANCH_DELETE_PR_PAGE_SIZE:
+                    return _branch_delete_pr_scan_denied(branch, page, "returned an invalid page")
                 for pr in page_prs:
-                    head = pr.get("head") or {}
-                    if str(head.get("ref") or "") != branch:
+                    if not isinstance(pr, dict):
+                        return _branch_delete_pr_scan_denied(branch, page, "returned an invalid PR")
+                    number = pr.get("number")
+                    head = pr.get("head")
+                    if (
+                        type(number) is not int or number <= 0 or number in seen_pr_numbers
+                        or not isinstance(head, dict)
+                        or not isinstance(head.get("ref"), str)
+                        or not head["ref"] or head["ref"] != head["ref"].strip()
+                    ):
+                        return _branch_delete_pr_scan_denied(
+                            branch, page, "returned an ambiguous or repeated PR identity"
+                        )
+                    seen_pr_numbers.add(number)
+                    if head["ref"] != branch:
                         continue
                     same_repo = _same_gitea_repo_from_pr_head(head, owner=owner, repo=repo)
                     if same_repo is None:
@@ -4185,13 +4223,17 @@ async def gitea_delete_branch(
                                 message="repository default branch is unavailable; refusing deletion",
                                 source="gitea",
                             )
-                        root_tree_matches = await _gitea_root_tree_matches_ref(
-                            client,
-                            owner,
-                            repo,
-                            left_ref=expected_head_sha,
-                            right_ref=default_branch,
-                        )
+                        try:
+                            async with asyncio.timeout_at(scan_deadline):
+                                root_tree_matches = await _gitea_root_tree_matches_ref(
+                                    client,
+                                    owner,
+                                    repo,
+                                    left_ref=expected_head_sha,
+                                    right_ref=default_branch,
+                                )
+                        except TimeoutError:
+                            return _branch_delete_pr_scan_denied(branch, page, "deadline exceeded")
                         if root_tree_matches is True:
                             closed_unmerged_pr_cleanup.append(
                                 {
@@ -4263,17 +4305,14 @@ async def gitea_delete_branch(
                         message=f"branch {branch!r} is still the head of an unmerged pull request",
                         source="gitea",
                     )
-                if len(page_prs) < 50:
+                if asyncio.get_running_loop().time() >= scan_deadline:
+                    return _branch_delete_pr_scan_denied(branch, page, "deadline exceeded")
+                if len(page_prs) < _BRANCH_DELETE_PR_PAGE_SIZE:
                     break
-                if page >= 20:
-                    return tool_error(
-                        tool="gitea_delete_branch",
-                        code="POLICY_DENIED",
-                        message=(
-                            f"branch {branch!r} PR scan exceeded {20 * 50} records; "
-                            "exhaustive PR coverage is unproven, refusing deletion"
-                        ),
-                        source="gitea",
+                if page >= _BRANCH_DELETE_PR_MAX_PAGES:
+                    return _branch_delete_pr_scan_denied(
+                        branch, page,
+                        f"exceeded {_BRANCH_DELETE_PR_MAX_PAGES * _BRANCH_DELETE_PR_PAGE_SIZE} records",
                     )
                 page += 1
 
@@ -4304,6 +4343,12 @@ async def gitea_delete_branch(
                 "gitea_username": username,
                 "caller_fingerprint": fingerprint,
                 "correlation_id": correlation_id,
+            }
+            # The pagination observation is not an atomic Gitea snapshot.
+            audit_metadata["pr_scan"] = {
+                "pages": page,
+                "distinct_prs": len(seen_pr_numbers),
+                "snapshot_consistent": False,
             }
             if closed_unmerged_pr_cleanup:
                 audit_metadata["closed_unmerged_pr_cleanup"] = closed_unmerged_pr_cleanup

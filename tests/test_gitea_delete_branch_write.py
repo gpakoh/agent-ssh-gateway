@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import subprocess
 from pathlib import Path
@@ -545,7 +546,7 @@ async def test_adapter_page_2_closed_unmerged_divergent_tree_blocks_delete(monke
     the default branch."""
     first_page = [
         {"number": i, "head": {"ref": f"other/{i}"}, "state": "closed", "merged": True}
-        for i in range(50)
+        for i in range(1, 51)
     ]
     matching = {
         "number": 51,
@@ -766,10 +767,10 @@ async def test_adapter_pagination_terminates_and_allows_delete_when_only_merged(
     scan and, with only merged/no-match PRs, allow deletion."""
     first_page = [
         {"number": i, "head": {"ref": f"other/{i}"}, "state": "closed", "merged": True}
-        for i in range(50)
+        for i in range(1, 51)
     ]
     second_page = [
-        {"number": 50, "head": {"ref": "other/50"}, "state": "closed", "merged": True}
+        {"number": 51, "head": {"ref": "other/51"}, "state": "closed", "merged": True}
     ]
     client = FakeDeleteClient("token", pr_pages=[first_page, second_page])
     result, delete_calls = await _call_delete(monkeypatch, client)
@@ -782,35 +783,121 @@ def _full_pr_pages(pages: int) -> list[list[dict]]:
     return [
         [
             {"number": i, "head": {"ref": f"other/{i}"}, "state": "closed", "merged": True}
-            for i in range(50)
+            for i in range(page * 50 + 1, (page + 1) * 50 + 1)
         ]
-        for _ in range(pages)
+        for page in range(pages)
     ]
 
 
 @pytest.mark.asyncio
-async def test_adapter_page_20_short_page_permits_continuation(monkeypatch):
-    """19 full pages ending in a short page-20 prove exhaustive coverage:
-    the scan may continue to page 20 and deletion proceeds normally."""
-    pages = _full_pr_pages(19) + [[{"number": 0, "head": {"ref": "tail"}}]]
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_adapter_large_pr_history_requires_actual_tail(monkeypatch, blocked):
+    """More than 1000 distinct PRs are not themselves a cleanup blocker."""
+    tail = {
+        "number": 1001,
+        "head": {"ref": BRANCH, "repo": {"full_name": "owner/repo"}},
+        "state": "open" if blocked else "closed",
+        "merged": not blocked,
+    }
+    logger = RecordingAuditLogger()
+    client = FakeDeleteClient("token", pr_pages=_full_pr_pages(20) + [[tail]])
+    result, delete_calls = await _call_delete(monkeypatch, client, audit_logger=logger)
+
+    assert client.pull_request_pages == list(range(1, 22))
+    if blocked:
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert "still the head of an unmerged pull request" in result["error"]["message"]
+        assert delete_calls == []
+        assert logger.required_events == []
+    else:
+        assert result["ok"] is True
+        assert len(delete_calls) == 1
+        assert len(logger.required_events) == 1
+        assert logger.required_events[0].metadata["pr_scan"] == {
+            "pages": 21, "distinct_prs": 1001, "snapshot_consistent": False,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["overlap", "duplicate", "missing_number", "missing_ref", "oversize", "mapping"])
+async def test_adapter_uncertain_pr_page_never_authorizes_delete(monkeypatch, damage):
+    first = _full_pr_pages(1)[0]
+    row = {"number": 51, "head": {"ref": "other/51"}, "state": "closed", "merged": True}
+    pages = [first, [row]]
+    if damage == "overlap":
+        pages[1] = [first[-1], row]
+    elif damage == "duplicate":
+        pages[1] = [row, row]
+    elif damage == "missing_number":
+        row.pop("number")
+    elif damage == "missing_ref":
+        row["head"] = {}
+    elif damage == "oversize":
+        pages = [first + [row]]
+    else:
+        pages = [{"items": []}]
+    logger = RecordingAuditLogger()
+    client = FakeDeleteClient("token", pr_pages=pages)
+    result, delete_calls = await _call_delete(monkeypatch, client, audit_logger=logger)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "POLICY_DENIED"
+    assert result["error"]["details"]["mutation_occurred"] is False
+    assert delete_calls == []
+    assert logger.required_events == []
+
+
+@pytest.mark.asyncio
+async def test_adapter_page_64_short_page_permits_continuation(monkeypatch):
+    """A short final page within the bounded budget permits deletion."""
+    pages = _full_pr_pages(63) + [[{"number": 3151, "head": {"ref": "tail"}}]]
     client = FakeDeleteClient("token", pr_pages=pages)
     result, delete_calls = await _call_delete(monkeypatch, client)
     assert result["ok"] is True
-    assert client.pull_request_pages == list(range(1, 21))
+    assert client.pull_request_pages == list(range(1, 65))
     assert len(delete_calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_adapter_20_full_pages_fails_closed_never_page_21(monkeypatch):
-    """20 full pages (1000 records) cannot prove exhaustion: POLICY_DENIED
-    with zero delete, after requesting exactly pages 1..20 and never 21."""
-    client = FakeDeleteClient("token", pr_pages=_full_pr_pages(20))
-    result, delete_calls = await _call_delete(monkeypatch, client)
+async def test_adapter_64_full_pages_fails_closed_never_page_65(monkeypatch):
+    """A full final page cannot prove exhaustion within the budget."""
+    client = FakeDeleteClient("token", pr_pages=_full_pr_pages(64))
+    logger = RecordingAuditLogger()
+    result, delete_calls = await _call_delete(monkeypatch, client, audit_logger=logger)
     assert result["ok"] is False
     assert result["error"]["code"] == "POLICY_DENIED"
-    assert "1000" in result["error"]["message"]
-    assert client.pull_request_pages == list(range(1, 21))
+    assert "3200" in result["error"]["message"]
+    assert client.pull_request_pages == list(range(1, 65))
     assert delete_calls == []
+    assert logger.required_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["page", "tree"])
+async def test_adapter_pr_scan_deadline_cancels_read_only_preflight(monkeypatch, phase):
+    monkeypatch.setattr(remote, "_BRANCH_DELETE_PR_SCAN_SECONDS", 0.05)
+    client = _divergent_closed_unmerged_client()
+    logger = RecordingAuditLogger()
+    cancelled = False
+
+    async def stalled(*args, **kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(10)
+        finally:
+            cancelled = True
+
+    if phase == "page":
+        monkeypatch.setattr(client, "list_pull_requests", stalled)
+    else:
+        monkeypatch.setattr(remote, "_gitea_root_tree_matches_ref", stalled)
+    result, delete_calls = await _call_delete(monkeypatch, client, audit_logger=logger)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "POLICY_DENIED"
+    assert "deadline exceeded" in result["error"]["message"]
+    assert result["error"]["details"]["mutation_occurred"] is False
+    assert cancelled
+    assert delete_calls == []
+    assert logger.required_events == []
 
 
 @pytest.mark.asyncio
@@ -819,14 +906,14 @@ async def test_adapter_blocker_on_page_20_blocks_for_blocker_reason(monkeypatch)
     still block for the unmerged-PR reason (not the coverage-limit reason),
     after requesting exactly pages 1..20 with zero delete."""
     blocked = {
-        "number": 500,
+        "number": 1000,
         "head": {"ref": BRANCH, "repo": {"full_name": "owner/repo"}},
         "state": "closed",
         "merged": False,
     }
     page_20 = [
         {"number": i, "head": {"ref": f"other/{i}"}, "state": "closed", "merged": True}
-        for i in range(49)
+        for i in range(951, 1000)
     ] + [blocked]
     client = FakeDeleteClient(
         "token",
