@@ -1191,6 +1191,113 @@ def test_invalid_source_preserves_independent_attempt(
     assert not result.deletion_authorized
 
 
+@pytest.mark.parametrize("folder", ["tasks", "archive"])
+@pytest.mark.parametrize("stage, reason", [
+    ("binding", "invalid_attempt_binding"),
+    ("contract", "invalid_delivery_contract"),
+    ("receipt", "unverified_delivery_receipt"),
+])
+@pytest.mark.parametrize("damage", ["malformed", "list", "symlink", "deep"])
+def test_invalid_delivery_metadata_preserves_independent_evidence(
+    index_reference, roots, tmp_path, folder, stage, reason, damage,
+):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, workspace, delivery, _ = roots
+    _, _, first = index_reference
+    if folder == "tasks":
+        (state / "archive" / TASK).rename(state / "tasks" / TASK)
+    task = trusted_task(delivery)
+    contract = task / "delivery-contract.json"
+    contract.write_text(json.dumps({**json.loads(contract.read_text()), "base_ref": first}))
+    record = task / ("attempt-" + hashlib.sha256(("b" * 32).encode()).hexdigest()[:24])
+    record.mkdir()
+    receipt = record / "candidate-receipt.json"
+    receipt.write_text("{}")
+    path = {"binding": task / "attempt-binding.json", "contract": contract, "receipt": receipt}[stage]
+    if damage == "symlink":
+        path.unlink()
+        path.symlink_to(workspace / ".git/HEAD")
+    else:
+        path.write_text({"malformed": "{", "list": "[]", "deep": "[" * 2000 + "]" * 2000}[damage])
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == first
+    assert row.inode == workspace.stat().st_ino
+    assert row.state_location == folder
+    assert row.base_ref == row.source_ref == first
+    assert row.attempt_id == (None if stage == "binding" else "b" * 32)
+    assert row.job_id == (None if stage == "binding" else "job-id")
+    assert row.delivery_reason == reason
+    assert row.delivery_head is None and row.delivery_receipt_sha256 is None
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == ("current_task_state" if folder == "tasks" else reason)
+    assert result.workspace_head_reachable is None
+    assert result.tree is None
+    assert not result.deletion_authorized
+
+
+@pytest.mark.parametrize("stage, reason", [
+    ("project_dir", "invalid_trusted_task_state"),
+    ("task_dir", "invalid_trusted_task_state"),
+    ("attempt_dir", "unverified_delivery_receipt"),
+    ("missing_contract", "missing_delivery_contract"),
+    ("padded_fingerprint", "invalid_attempt_binding"),
+    ("padded_job", "invalid_attempt_binding"),
+])
+def test_unavailable_delivery_metadata_is_not_absence(index_reference, roots, tmp_path, stage, reason):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    _, workspace, delivery, _ = roots
+    _, _, first = index_reference
+    task = trusted_task(delivery)
+    contract = task / "delivery-contract.json"
+    contract.write_text(json.dumps({**json.loads(contract.read_text()), "base_ref": first}))
+    record = task / ("attempt-" + hashlib.sha256(("b" * 32).encode()).hexdigest()[:24])
+    if stage in {"project_dir", "task_dir", "attempt_dir"}:
+        path = {"project_dir": task.parent, "task_dir": task, "attempt_dir": record}[stage]
+        if path.exists():
+            path.rename(path.with_name(path.name + "-retained"))
+        path.symlink_to(workspace, target_is_directory=True)
+    elif stage == "missing_contract":
+        contract.unlink()
+    else:
+        binding = task / "attempt-binding.json"
+        value = json.loads(binding.read_text())
+        key = "fingerprint" if stage == "padded_fingerprint" else "job_id"
+        value[key] = " " + value[key]
+        binding.write_text(json.dumps(value))
+
+    row = inventory.observe_runtime_workspace(PROJECT, TASK)
+    assert row.head == first and row.inode == workspace.stat().st_ino
+    assert row.state_location == "archive"
+    assert row.delivery_reason == reason
+    assert row.attempt_id == ("b" * 32 if stage in {"attempt_dir", "missing_contract", "padded_job"} else None)
+    assert row.job_id == ("job-id" if stage in {"attempt_dir", "missing_contract"} else None)
+    assert row.delivery_head is None and row.delivery_receipt_sha256 is None
+    result = inventory.reconcile_runtime_workspace(PROJECT, TASK, config_dir=tmp_path)
+    assert result.reason == reason
+    assert result.workspace_head_reachable is None and result.tree is None
+    assert not result.deletion_authorized
+
+
+def test_delivery_metadata_budget_still_marks_inventory_incomplete(roots, monkeypatch):
+    from examples.mcp_server import runtime_workspace_inventory as inventory
+
+    state, workspace, delivery, _ = roots
+    metadata = write_task(state) / "task.json"
+    task = trusted_task(delivery)
+    binding = task / "attempt-binding.json"
+    monkeypatch.setattr(
+        inventory, "_MAX_METADATA",
+        (workspace / ".git/HEAD").stat().st_size + metadata.stat().st_size + binding.stat().st_size - 1,
+    )
+    result = inventory.inventory_runtime_workspaces(PROJECT)
+    assert not result.scan_complete
+    assert result.incomplete_reason == "metadata_budget_exhausted"
+    assert result.workspaces == ()
+
+
 @pytest.mark.parametrize("layout, reason", [
     ("invalid_fingerprint", "invalid_attempt_binding"),
     ("foreign_without_task", "delivery_identity_mismatch"),
