@@ -26,6 +26,18 @@ The source project's base SHA and canonical bundle filename in clone_origin
 are conservative pins; foreign canonical filenames are pinned as well because
 mount aliases may identify the same bytes. Unknown entries, incomplete or
 legacy provenance, and inaccessible metadata suppress review candidates.
+The candidate scan continues collecting independently validated pins and
+bounded blocker counts instead of stopping at the first uncertain entry.
+`candidate_scan_complete` indicates only that enumeration finished within
+the shared budgets; it does not mean all records were valid.
+`candidate_records_validated` counts validated creation records, and
+`candidate_blockers` lists sorted (reason, count) pairs. Known temporary
+directory naming patterns (candidate preparation, registered source bridge,
+and remote source staging) are distinguished from other unknown entries,
+but names do not prove ownership, age, quiescence, or safe removal. The
+staging contents are not read. A blocker still sets `scan_complete=false`
+and suppresses every review candidate. Budget exhaustion stops enumeration
+and preserves only the observations made so far.
 No origin path is opened, no Git command is run by this scan. This is not a
 proof of current Git remotes or all registry/rollback references.
 

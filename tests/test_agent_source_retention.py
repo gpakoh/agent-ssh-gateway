@@ -317,6 +317,71 @@ def test_foreign_candidate_origin_is_conservatively_pinned(roots):
     assert [row.ref for row in result.review_candidates] == [B]
 
 
+def test_candidate_staging_blockers_do_not_hide_independent_pins(roots):
+    from examples.mcp_server.candidate_clone import _project_id
+
+    bundle(A)
+    bundle(B)
+    bundle(C)
+    store = roots / "workspace" / ".mcp-candidate-clones"
+    name = _project_id(PROJECT, "fix/other-staging", C)
+    (store / f".{name}.tmp-1234abcd").mkdir()
+    (store / ".registered-source-1234abcd").mkdir()
+    (store / ".registered-source-abcd1234").mkdir()
+    (store / ".candidate-remote-1234abcd").mkdir()
+    (store / ".unknown").mkdir()
+    broken = candidate_record(roots, source="other-project", base=C)
+    broken.unlink()
+    candidate_record(roots, origin=str(managed_source_bundle_path(PROJECT, B)))
+
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert result.bundle_inventory_complete
+    assert result.candidate_scan_complete
+    assert result.candidate_records_validated == 1
+    assert dict(result.candidate_blockers) == {
+        "candidate_staging_entry": 1,
+        "registered_source_staging_entry": 2,
+        "remote_source_staging_entry": 1,
+        "unknown_candidate_entry": 1,
+        "unverifiable_candidate_metadata": 1,
+    }
+    assert result.protected_refs == (A, B)
+    assert result.review_candidates == ()
+    assert not result.deletion_authorized
+    assert all(path.exists() for path in store.iterdir())
+
+
+def test_candidate_staging_symlink_is_not_a_validated_record(roots):
+    bundle(A)
+    store = roots / "workspace" / ".mcp-candidate-clones"
+    outside = roots / "outside"
+    outside.mkdir()
+    (store / ".registered-source-1234abcd").symlink_to(outside, target_is_directory=True)
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete and result.candidate_scan_complete
+    assert dict(result.candidate_blockers) == {"unsafe_candidate_entry": 1}
+    assert result.candidate_records_validated == 0
+    assert result.review_candidates == ()
+    assert not result.deletion_authorized
+    assert outside.is_dir()
+
+
+def test_candidate_diagnostic_budget_never_qualifies_partial_scan(roots):
+    bundle(A)
+    store = roots / "workspace" / ".mcp-candidate-clones"
+    for suffix in ("1234abcd", "abcd1234"):
+        (store / f".registered-source-{suffix}").mkdir()
+    result = inventory_source_retention(PROJECT, now=NOW, max_entries=2)
+    assert result.bundle_inventory_complete
+    assert not result.candidate_scan_complete
+    assert not result.scan_complete
+    assert result.incomplete_reason == "entry_budget_exhausted"
+    assert dict(result.candidate_blockers) == {"registered_source_staging_entry": 1}
+    assert result.review_candidates == ()
+    assert not result.deletion_authorized
+
+
 @pytest.mark.parametrize("damage", ["missing", "legacy", "identity", "symlink", "in_progress"])
 def test_uncertain_candidate_provenance_suppresses_review(roots, damage):
     bundle(A)
