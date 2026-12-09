@@ -48,6 +48,36 @@ files only. Other entries are excluded. Incomplete or unsafe task metadata,
 missing state directories, and scan-budget exhaustion suppress the entire
 review candidate list. No bundle content is read by this stage.
 
+## Operator inventory entrypoint
+
+An authorized host operator can obtain a small JSON summary using the
+already deployed `mcp-oauth` container (the bearer-only `mcp-server` does
+not mount the necessary state volumes). First independently verify the
+deployed immutable image and exact release revision through the normal
+release/health procedure. From the trusted operator host, run the fixed
+read-only command, replacing EXPECTED_SHA with that verified full SHA:
+
+```sh
+docker exec mcp-oauth timeout 30s /app/.venv/bin/python -B -m examples.mcp_server.agent_source_retention --project agent-ssh-gateway --expected-build-sha EXPECTED_SHA
+```
+
+This is not a new MCP tool or a grant of Docker/SSH authority. Do not use
+another execution plane to bypass a denied operation. The entrypoint compares
+the expected revision with the image's BUILD_SHA, validates an exact local
+project against the current operator registry, and uses the existing
+configured roots and default scan budgets. BUILD_SHA is a consistency check,
+not independent image attestation. The operator timeout bounds the invocation;
+a timeout or missing JSON is an unavailable observation, not an empty store.
+Exit 0 means the bounded scan completed; exit 2 with JSON means refusal or
+incomplete evidence. The report contains aggregate counts and reason codes,
+not paths, source refs, raw metadata, task contents or deletion leases.
+The review candidate count is capped at 64; it is not a total eligible count.
+Allocation totals are complete only when bundle_inventory_complete is true;
+candidate_scan_complete only describes candidate enumeration. Any incomplete
+pin scan suppresses review candidates. observation_atomic and
+deletion_authorized are always false. Do not schedule repeated scans during
+active publication; an exclusive admission conflict is a valid refusal.
+
 ## Cooperative source admission
 
 The source project directory inode is the lock object. No persistent lock

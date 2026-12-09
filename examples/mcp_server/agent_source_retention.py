@@ -9,6 +9,7 @@ and trusted remote recoverability still require independent proof.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -18,7 +19,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.workspace.registry import WorkspacePolicyError, resolve_registry_root
+import yaml
+
+from app.workspace.registry import WorkspacePolicyError, WorkspaceRegistry, resolve_registry_root
 from examples.mcp_server.agent_paths import (
     task_archive_dir,
     task_tasks_dir,
@@ -379,3 +382,65 @@ def inventory_source_retention(
     rows = [row for row in rows if row.ref not in pins]
     rows.sort(key=lambda row: (row.mtime_ns, row.ref))
     return result(True, None, tuple(rows[:max_candidates]))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Fixed, read-only operator entrypoint; never a remote command dispatcher."""
+    parser = argparse.ArgumentParser(description="Observe managed source retention (no GC authority)")
+    parser.add_argument("--project", required=True, help="Exact registered local project id")
+    parser.add_argument("--expected-build-sha", required=True, help="Expected deployed image BUILD_SHA")
+    args = parser.parse_args(argv)
+    report: dict[str, object] = {
+        "schema_version": 1,
+        "scan_started": False,
+        "scan_complete": False,
+        "observation_atomic": False,
+        "deletion_authorized": False,
+    }
+
+    def refuse(reason: str) -> int:
+        report["incomplete_reason"] = reason
+        print(json.dumps(report, sort_keys=True))
+        return 2
+
+    build = os.environ.get("BUILD_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", build) or build != args.expected_build_sha:
+        return refuse("build_mismatch")
+    report["build_sha"] = build
+    project = args.project
+    if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", project):
+        return refuse("project_unavailable")
+    try:
+        # A fresh registry, not a caller-supplied path or an old singleton.
+        registry = WorkspaceRegistry.load(resolve_registry_root() / "projects.yaml")
+        info = registry.project_info(project)
+        if info.get("project_id") != project or not info.get("root") or info.get("type") == "coordination-only":
+            return refuse("project_unavailable")
+    except (WorkspacePolicyError, OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return refuse("project_unavailable")
+
+    report["project"] = project
+    report["scan_started"] = True
+    observed = inventory_source_retention(project)
+    # This operator summary intentionally excludes ref lists, paths, inode
+    # identities and task contents. Bounded counts are diagnostic, not leases.
+    report.update(
+        scan_complete=observed.scan_complete,
+        incomplete_reason=observed.incomplete_reason,
+        bundle_inventory_complete=observed.bundle_inventory_complete,
+        total_bundles=observed.total_bundles,
+        allocated_bytes=observed.allocated_bytes,
+        excluded_entries=observed.excluded_entries,
+        protected_ref_count=len(observed.protected_refs),
+        review_candidate_count=len(observed.review_candidates),
+        review_candidate_limit=64,
+        candidate_scan_complete=observed.candidate_scan_complete,
+        candidate_records_validated=observed.candidate_records_validated,
+        candidate_blockers=dict(observed.candidate_blockers),
+    )
+    print(json.dumps(report, sort_keys=True))
+    return 0 if observed.scan_complete else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
