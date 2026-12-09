@@ -148,8 +148,27 @@ exact destination ref, previous/head SHAs and complete server reflog SHA-256.
 Supply those observations and the exact normalized contract JSON to the
 offline command; never put credentials in the contract.
 
-The command recognizes only explicitly qualified writer source blobs. It
-requires the existing exclusive operation lock, exact unchanged private
+The command recognizes only explicitly qualified writer source blobs. For a
+Gateway self-publication incident, pass the canonical absolute path to the
+authoritative `agent-ssh-gateway.git` bare repository as `--repo`. For another
+project in the same Gitea owner namespace, `--repo` must identify that target
+repository and `--writer-repo` must identify the separate canonical absolute
+`agent-ssh-gateway.git` bare repository in the same owner directory. The operator
+must independently attest both repositories and their storage continuity;
+a matching path name alone is not provenance. Both references must be
+non-shallow bare repositories; aliases, symlinks, different owner directories,
+and changed directory identities are refused. Writer build commits and the
+qualified source blobs are read only from the Gateway repository. Target
+ref, reflog and expected-object absence are checked only in the target
+repository; never copy writer objects into the target to satisfy this proof.
+The result explicitly reports `writer_reference_separate`. Writer and observed
+builds must each match a complete reviewed source-blob tuple; arbitrary mixtures
+of individually known blobs and unknown combinations still refuse. The reviewed
+snapshots cover the original barrier, its cooperative pre-callback cancellation
+handling, and the subsequent adapter-only branch-deletion changes. The operator
+must still independently attest which build wrote the original receipt.
+
+The command requires the existing exclusive operation lock, exact unchanged private
 receipt in `started`, no audit intent ID, a complete continuous reflog from
 branch creation with no expected-head update, the exact unchanged ref and
 an absent expected Git object. Any mismatch, busy/missing lock, unknown

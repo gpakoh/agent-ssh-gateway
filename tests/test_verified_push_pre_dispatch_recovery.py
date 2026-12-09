@@ -27,20 +27,20 @@ def _git(repo: Path, *args: str, data: bytes = b"") -> str:
 
 @pytest.fixture
 def incident(tmp_path, monkeypatch):
-    repo = tmp_path / "server.git"
+    repo = tmp_path / "agent-ssh-gateway.git"
     _git(repo, "init", "--bare", "-q")
     blob = _git(repo, "hash-object", "-w", "--stdin", data=b"verified writer fixture\n")
     tree = _git(repo, "mktree", data=f"100644 blob {blob}\twriter.py\n".encode())
     previous = _git(repo, "commit-tree", tree, "-m", "original")
     _git(repo, "update-ref", "--create-reflog", "refs/heads/" + BRANCH, previous)
-    monkeypatch.setattr(recovery, "_WRITER_BLOBS", {"writer.py": blob})
+    monkeypatch.setattr(recovery, "_WRITER_PROTOCOLS", ({"writer.py": blob},))
     root = tmp_path / "journal"
     root.mkdir(mode=0o700)
     name = hashlib.sha256(json.dumps(KEY, separators=(",", ":")).encode()).hexdigest()
     receipt = root / (name + ".json")
     lock = root / (name + ".lock")
     lock.touch(mode=0o600)
-    contract = ["candidate-fixture", repo.parent.name, "server", BRANCH, previous, HEAD,
+    contract = ["candidate-fixture", repo.parent.name, "agent-ssh-gateway", BRANCH, previous, HEAD,
                 ["writer.py"], ["uv run pytest"]]
     contract_json = json.dumps(contract, sort_keys=True, separators=(",", ":"))
     contract_sha256 = hashlib.sha256(contract_json.encode()).hexdigest()
@@ -72,6 +72,7 @@ def test_recovery_evidence_is_read_only_and_has_no_replay_authority(incident):
     assert result["replay_allowed"] is False
     assert result["ref_updates"] == 1
     assert result["expected_object_absent"] is True
+    assert result["writer_reference_separate"] is False
     assert [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock, reflog)] == before
 
 
@@ -136,6 +137,141 @@ def test_recovery_refuses_incomplete_or_changed_evidence(incident, damage):
         receipt.symlink_to(outside)
     with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
         recovery.observe(**args)
+
+
+@pytest.fixture
+def cross_repository_incident(incident):
+    args, receipt, lock, _, record = incident
+    # Both repositories belong to the same authoritative Gitea storage root.
+    # The target does not contain the Gateway writer commit or its blobs.
+    writer = args["repo"]
+    target = writer.with_name("consumer.git")
+    _git(target, "init", "--bare", "-q")
+    blob = _git(target, "hash-object", "-w", "--stdin", data=b"consumer source\n")
+    tree = _git(target, "mktree", data=f"100644 blob {blob}\tconsumer.py\n".encode())
+    previous = _git(target, "commit-tree", tree, "-m", "consumer original")
+    _git(target, "update-ref", "--create-reflog", "refs/heads/" + BRANCH, previous)
+    contract = json.loads(args["contract_json"])
+    contract[2] = "consumer"
+    contract[4] = previous
+    args["contract_json"] = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+    record["contract_sha256"] = hashlib.sha256(args["contract_json"].encode()).hexdigest()
+    receipt.write_text(json.dumps(record))
+    reflog = target / "logs" / "refs" / "heads" / BRANCH
+    args.update(
+        repo=target, writer_repo=writer, previous=previous,
+        receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        receipt_ctime_ns=receipt.stat().st_ctime_ns,
+        reflog_sha256=hashlib.sha256(reflog.read_bytes()).hexdigest(),
+    )
+    return args, receipt, lock, reflog
+
+
+def test_cross_repository_recovery_uses_independent_writer_reference(cross_repository_incident):
+    args, receipt, lock, reflog = cross_repository_incident
+    before = [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock, reflog)]
+    result = recovery.observe(**args)
+    assert result["state"] == "pre_dispatch_recovery_evidence_verified"
+    assert result["writer_reference_separate"] is True
+    assert result["observed_remote_sha"] == args["previous"]
+    assert result["writer_build"] != args["previous"]
+    assert result["expected_object_absent"] is True
+    assert result["authorizes_mutation"] is False
+    assert result["replay_allowed"] is False
+    assert [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock, reflog)] == before
+
+
+@pytest.mark.parametrize("present_in_target", [False, True])
+def test_cross_repository_object_absence_is_target_scoped(cross_repository_incident, present_in_target):
+    args, receipt, _, _ = cross_repository_incident
+    # The writer commit exists in Gateway. Its presence there is irrelevant
+    # to whether the target repository received the expected object.
+    if present_in_target:
+        tree = _git(args["repo"], "rev-parse", args["previous"] + "^{tree}")
+        head = _git(args["repo"], "commit-tree", tree, "-p", args["previous"], "-m", "unreferenced")
+    else:
+        head = args["writer_build"]
+    contract = json.loads(args["contract_json"])
+    contract[5] = head
+    args["contract_json"] = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+    record = json.loads(receipt.read_text())
+    record["expected_head_sha"] = head
+    record["contract_sha256"] = hashlib.sha256(args["contract_json"].encode()).hexdigest()
+    receipt.write_text(json.dumps(record))
+    args.update(
+        head=head, receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        receipt_ctime_ns=receipt.stat().st_ctime_ns,
+    )
+    if present_in_target:
+        with pytest.raises(recovery.RecoveryRefused, match="expected_object_present_or_unverifiable"):
+            recovery.observe(**args)
+    else:
+        result = recovery.observe(**args)
+        assert result["expected_object_absent"] is True
+        assert result["authorizes_mutation"] is False
+        assert result["replay_allowed"] is False
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "target", "foreign_root", "symlink", "writer", "target_ref", "target_shallow",
+])
+def test_cross_repository_recovery_refuses_wrong_reference(cross_repository_incident, damage):
+    args, receipt, lock, reflog = cross_repository_incident
+    if damage == "missing":
+        args.pop("writer_repo")
+    elif damage == "target":
+        args["writer_repo"] = args["repo"]
+    elif damage == "foreign_root":
+        other = args["repo"].parent / "other-root"
+        other.mkdir()
+        wrong = other / "agent-ssh-gateway.git"
+        args["writer_repo"].rename(wrong)
+        args["writer_repo"] = wrong
+    elif damage == "symlink":
+        writer = args["writer_repo"]
+        real = writer.with_name("aliased.git")
+        writer.rename(real)
+        writer.symlink_to(real, target_is_directory=True)
+    elif damage == "writer":
+        args["writer_build"] = args["previous"]
+    elif damage == "target_ref":
+        _git(args["repo"], "update-ref", "-d", "refs/heads/" + BRANCH)
+    elif damage == "target_shallow":
+        (args["repo"] / "shallow").write_text(args["previous"] + "\n")
+    with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
+        recovery.observe(**args)
+
+
+@pytest.mark.parametrize("layout", ["old_to_new", "new_to_new", "mixed", "unknown"])
+def test_writer_qualification_requires_reviewed_complete_blob_tuple(tmp_path, monkeypatch, layout):
+    repo = tmp_path / "agent-ssh-gateway.git"
+    _git(repo, "init", "--bare", "-q")
+
+    def snapshot(journal, adapter):
+        contents = {"journal.py": journal, "dispatch.py": b"dispatch", "adapter.py": adapter}
+        blobs = {
+            path: _git(repo, "hash-object", "-w", "--stdin", data=body)
+            for path, body in contents.items()
+        }
+        tree = _git(repo, "mktree", data="".join(
+            f"100644 blob {oid}\t{path}\n" for path, oid in sorted(blobs.items())
+        ).encode())
+        return _git(repo, "commit-tree", tree, "-m", "writer snapshot"), blobs
+
+    old, old_blobs = snapshot(b"original journal", b"original adapter")
+    new, new_blobs = snapshot(b"new journal", b"new adapter")
+    mixed, _ = snapshot(b"original journal", b"new adapter")
+    unknown, _ = snapshot(b"unreviewed journal", b"new adapter")
+    monkeypatch.setattr(recovery, "_WRITER_PROTOCOLS", (old_blobs, new_blobs))
+    writer, observed = {
+        "old_to_new": (old, new), "new_to_new": (new, new),
+        "mixed": (old, mixed), "unknown": (unknown, new),
+    }[layout]
+    if layout in {"mixed", "unknown"}:
+        with pytest.raises(recovery.RecoveryRefused, match="writer_protocol_not_qualified"):
+            recovery._verify_writer(repo, writer, observed)
+    else:
+        recovery._verify_writer(repo, writer, observed)
 
 
 def test_recovery_refuses_live_writer_and_does_not_create_new_lock(incident):
