@@ -499,9 +499,12 @@ def _configure_cleanup_adapter(
         reference_guard,
         delivery_guard=None,
         abandon_unmodified=False,
+        equivalent_merge=None,
     ):
         if abandon_unmodified:
             guard_calls.append("abandon")
+        if equivalent_merge is not None:
+            guard_calls.append("equivalent_merge")
         del project_id, expected_head_sha, expected_branch, expected_source_project
         del preserved_ref, config_dir, journal_root
         if delivery_guard is not None:
@@ -570,6 +573,111 @@ async def test_candidate_cleanup_abandons_only_with_explicit_opt_in(
     assert guard_calls == ["abandon", "first", "second", "third"]
     assert len(audit.required) == 1
     assert audit.required[0].metadata["preservation_mode"] == "abandon_unmodified"
+
+
+async def test_candidate_cleanup_equivalent_merge_keeps_reference_and_audit_guards(
+    tmp_path, immediate_run_tool_async, monkeypatch
+):
+    client = _PullClient()
+    audit = _AuditLogger()
+    guard_calls: list[str] = []
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=audit, guard_calls=guard_calls,
+    )
+    owner_loop = asyncio.get_running_loop()
+    fleet_calls = []
+
+    class IdleFleet:
+        async def fleet_status(self, **kwargs):
+            assert asyncio.get_running_loop() is owner_loop
+            fleet_calls.append(True)
+            return {"counts": {"live": 0}, "leases": []}
+
+    async def get_fleet():
+        return IdleFleet()
+
+    monkeypatch.setattr(supervisor, "get_fleet_runtime", get_fleet)
+    proof = {
+        "base_sha": "b" * 40, "tree_sha": "c" * 40, "other_parent_sha": "d" * 40,
+        "reason": "Owner approved discarding the redundant local merge.",
+    }
+    result = await supervisor.candidate_cleanup(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo", equivalent_merge=proof,
+    )
+    assert result["ok"] is True
+    assert client.closed_calls == []
+    assert client.calls == [1, 1, 1]
+    assert guard_calls == ["equivalent_merge", "first", "second", "third"]
+    assert len(audit.required) == 1
+    assert audit.required[0].metadata["preservation_mode"] == "equivalent_merge"
+    assert audit.required[0].metadata["equivalent_merge"] == proof
+    assert audit.required[0].metadata["fleet_idle_verified"] is True
+    assert fleet_calls == [True, True, True]
+
+
+@pytest.mark.parametrize("snapshot", [
+    None,
+    {"counts": {"live": 1}, "leases": [{"task_id": "unresolved"}]},
+    {"counts": {}, "leases": []},
+])
+async def test_candidate_cleanup_equivalent_merge_requires_idle_fleet(
+    tmp_path, immediate_run_tool_async, monkeypatch, snapshot,
+):
+    client = _PullClient()
+    audit = _AuditLogger()
+    guard_calls: list[str] = []
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=audit, guard_calls=guard_calls,
+    )
+
+    class Fleet:
+        async def fleet_status(self, **kwargs):
+            return snapshot
+
+    async def get_fleet():
+        return None if snapshot is None else Fleet()
+
+    monkeypatch.setattr(supervisor, "get_fleet_runtime", get_fleet)
+    result = await supervisor.candidate_cleanup(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+        equivalent_merge={
+            "base_sha": "b" * 40, "tree_sha": "c" * 40, "other_parent_sha": "d" * 40,
+            "reason": "Owner approved discarding the redundant local merge.",
+        },
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] in {"CHECK_FAILED", "WORKSPACE_CONTENDED"}
+    assert audit.required == []
+    assert guard_calls == ["equivalent_merge", "first"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"abandon_unmodified": True},
+    {"preserved_ref": "archive/candidate-redundant"},
+    {"equivalent_merge": {"reason": "not enough evidence"}},
+])
+async def test_candidate_cleanup_rejects_invalid_equivalent_merge_mode(
+    tmp_path, immediate_run_tool_async, monkeypatch, extra,
+):
+    client = _PullClient()
+    audit = _AuditLogger()
+    guard_calls: list[str] = []
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=audit, guard_calls=guard_calls,
+    )
+    proof = {
+        "base_sha": "b" * 40, "tree_sha": "c" * 40, "other_parent_sha": "d" * 40,
+        "reason": "Owner approved discarding the redundant local merge.",
+    }
+    result = await supervisor.candidate_cleanup(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+        **{"equivalent_merge": proof, **extra},
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert audit.required == []
+    assert client.calls == []
+    assert guard_calls == []
 
 
 async def test_candidate_cleanup_rejects_archive_and_abandon_combination(

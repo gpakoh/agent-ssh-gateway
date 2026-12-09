@@ -74,3 +74,60 @@ Neither path needs a writable source `FETCH_HEAD`: trusted remote objects are
 materialized in private staging. `git_write_capabilities` covers its advertised
 index/objects/refs/HEAD components, not permission to overwrite arbitrary
 source metadata. Do not chmod/chown the registered source to repair this flow.
+
+## Explicitly discard a redundant historical merge (#1150)
+
+A local merge SHA may differ from the delivered PR even though its tree is
+exactly its immutable creation base and both of its parents have already
+been delivered. Do not manufacture a remote ref or rewrite history just to
+make the old exact-commit delivery guard pass.
+
+For this **specific** case, the admin/repo-scoped `candidate_cleanup` accepts
+an optional `equivalent_merge` object together with the existing exact
+project, source project, branch and HEAD:
+
+```json
+{
+  "base_sha": "<full creation base commit SHA>",
+  "tree_sha": "<full identical base and local HEAD tree SHA>",
+  "other_parent_sha": "<full second parent commit SHA>",
+  "reason": "<explicit owner-approved reason to discard the local merge history>"
+}
+```
+
+All three object IDs must be exact lowercase 40-hex IDs; the printable reason
+must be 20–500 characters. Do not include secrets in this audited reason.
+This mode is explicit and mutually exclusive with `preserved_ref` and
+`abandon_unmodified`. It discards the redundant local **merge commit**, not
+asserts that the commit itself was delivered. It does not publish an archive,
+reset a branch, or create another clone.
+
+Before unregistering and again before removal, the server verifies the
+trusted remote default main/master tip, both parents' ancestry and the
+creation-base tree against the locally available canonical Git objects.
+The tip must remain unchanged across each proof. If those exact objects
+are unavailable locally, use the existing governed source fetch/review
+path; this cleanup does not fetch or create a verifier copy. The candidate
+must have its deterministic creation identity, the exact clean HEAD with
+exactly two ordered parents (creation base, delivered second parent), and
+the identical base tree. It rejects shallow/grafted/replaced history, unrelated
+refs, unreachable objects, ignored/untracked files and changed tracked
+content. Only the exact feature ref, redundant local archive aliases at
+the same HEAD, and origin tracking refs to either proven parent qualify.
+
+The ordinary absent remote delivery branch, no open PR reference, active
+task/plan, dependency, filesystem, verifier/lineage/registry leases and
+required audit guards remain mandatory. Because fleet leases do not yet bind
+an authoritative candidate identity, the explicit mode additionally requires
+a verified idle fleet snapshot on the MCP owning event loop at each reference
+check; missing or ambiguous fleet state is not idle. The exact proof and reason are
+recorded in the cleanup tombstone and receipt. After an interrupted deletion,
+only the same contract can resume; a surviving subset with missing Git
+metadata must match the delivered tree byte-for-byte. Unknown remote state,
+unique work or changed evidence must be preserved, not forced through this
+mode. Neither an equal tree alone nor an owner's reason alone authorizes
+deletion.
+
+The default exact merged-PR, preserved archive and never-modified cleanup
+contracts remain unchanged. Live MCP schema and release acceptance must be
+verified before applying the new option to a real candidate.

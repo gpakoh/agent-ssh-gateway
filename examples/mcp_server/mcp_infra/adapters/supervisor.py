@@ -26,7 +26,7 @@ from examples.mcp_server.agent_sources import (
     _resolve_trusted_remote,
     cleanup_remote_resolution_scope,
 )
-from examples.mcp_server.candidate_clone import CandidateCloneError
+from examples.mcp_server.candidate_clone import CandidateCloneError, validate_equivalent_merge
 from examples.mcp_server.candidate_clone import (
     abort_legacy_prepared_cleanup as _abort_legacy_prepared_cleanup,
 )
@@ -1391,8 +1391,9 @@ async def candidate_cleanup(
     expected_source_project: str,
     preserved_ref: str | None = None,
     abandon_unmodified: bool = False,
+    equivalent_merge: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Guarded cleanup of one archived, merged, or proven-unmodified candidate clone."""
+    """Guarded cleanup of delivered or explicitly proven redundant candidates."""
 
     async def _run() -> dict[str, Any]:
         try:
@@ -1419,6 +1420,15 @@ async def candidate_cleanup(
                 tool="candidate_cleanup", code="INVALID_INPUT",
                 message="abandon_unmodified must be boolean and cannot be combined with preserved_ref",
             )
+        try:
+            proof = validate_equivalent_merge(equivalent_merge)
+        except CandidateCloneError as exc:
+            return tool_error(tool="candidate_cleanup", code=exc.code, message=exc.message)
+        if proof is not None and (abandon_unmodified or preserved_ref is not None):
+            return tool_error(
+                tool="candidate_cleanup", code="INVALID_INPUT",
+                message="equivalent_merge cannot be combined with other cleanup modes",
+            )
         audit_written = False
         correlation_id = uuid.uuid4().hex
         audit_metadata: dict[str, Any] = {
@@ -1427,12 +1437,19 @@ async def candidate_cleanup(
             "expected_branch": expected_branch,
             "expected_source_project": source_project,
             "preserved_ref": preserved_ref,
-            "preservation_mode": "abandon_unmodified" if abandon_unmodified else ("archive_ref" if preserved_ref is not None else "merged_pull_request"),
+            "preservation_mode": (
+                "equivalent_merge" if proof is not None
+                else "abandon_unmodified" if abandon_unmodified
+                else "archive_ref" if preserved_ref is not None
+                else "merged_pull_request"
+            ),
             "correlation_id": correlation_id,
         }
 
+        if proof is not None:
+            audit_metadata["equivalent_merge"] = proof
         delivery_guard = None
-        if preserved_ref is None and not abandon_unmodified:
+        if preserved_ref is None and not abandon_unmodified and proof is None:
 
             def _delivery_guard() -> None:
                 try:
@@ -1462,6 +1479,32 @@ async def candidate_cleanup(
 
             delivery_guard = _delivery_guard
 
+        owner_loop = asyncio.get_running_loop()
+
+        async def _prove_idle_fleet() -> None:
+            # Fleet leases do not yet carry a proven candidate identity.
+            # Reuse the conservative idle proof of legacy archival rather
+            # than guessing that an unrelated-looking task is safe.
+            fleet = await get_fleet_runtime()
+            if fleet is None:
+                raise CandidateCloneError(
+                    "CHECK_FAILED", "fleet state unavailable; equivalent merge cleanup refused",
+                    retryable=True,
+                )
+            snapshot = await fleet.fleet_status(
+                job_status_fn=lambda job: server_attr("get_gateway_client")().job_status(job)
+            )
+            counts, leases = snapshot.get("counts"), snapshot.get("leases")
+            if (
+                not isinstance(counts, dict) or not counts
+                or any(type(v) is not int or v != 0 for v in counts.values())
+                or not isinstance(leases, list) or leases
+            ):
+                raise CandidateCloneError(
+                    "WORKSPACE_CONTENDED", "active or unverified fleet lease prevents equivalent merge cleanup",
+                    details={"reference_check": "fleet_idle_state"},
+                )
+
         def _reference_guard() -> None:
             nonlocal audit_written
             try:
@@ -1484,6 +1527,20 @@ async def candidate_cleanup(
                     expected_head_sha=expected_head_sha,
                 )
             )
+
+            if proof is not None:
+                future = asyncio.run_coroutine_threadsafe(_prove_idle_fleet(), owner_loop)
+                try:
+                    future.result(timeout=60)
+                except CandidateCloneError:
+                    future.cancel()
+                    raise
+                except Exception as exc:
+                    future.cancel()
+                    raise CandidateCloneError(
+                        "CHECK_FAILED", "equivalent merge fleet proof unavailable", retryable=True,
+                    ) from exc
+                audit_metadata["fleet_idle_verified"] = True
 
             if not audit_written:
                 try:
@@ -1518,7 +1575,8 @@ async def candidate_cleanup(
                     journal_root=journal_root,
                     reference_guard=_reference_guard,
                     delivery_guard=delivery_guard,
-                    **({"abandon_unmodified": True} if abandon_unmodified else {}),
+                    abandon_unmodified=abandon_unmodified,
+                    equivalent_merge=proof,
                 )
         except CandidateCloneError as exc:
             return tool_error(
