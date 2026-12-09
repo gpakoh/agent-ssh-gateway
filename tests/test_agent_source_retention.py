@@ -317,6 +317,101 @@ def test_foreign_candidate_origin_is_conservatively_pinned(roots):
     assert [row.ref for row in result.review_candidates] == [B]
 
 
+@pytest.mark.parametrize("stage", ["task", "delivery", "candidate"])
+def test_duplicate_metadata_keys_do_not_authorize_review(roots, stage):
+    from examples.mcp_server.task_candidate import record_task_delivery_contract
+
+    bundle(A)
+    bundle(B)
+    if stage == "task":
+        path = task(task_tasks_dir(PROJECT), "duplicate-pin-001", {"base_ref": A}) / "task.json"
+        key = "base_ref"
+    elif stage == "delivery":
+        record_task_delivery_contract(
+            project=PROJECT, task_id="duplicate-pin-001", base_ref=A,
+            allowed_files=[], forbidden_files=[], required_checks=[],
+        )
+        path = next((roots / "delivery").rglob("delivery-contract.json"))
+        key = "base_ref"
+    else:
+        path = candidate_record(roots, base=A)
+        key = "base_sha"
+    raw = path.read_text()
+    path.write_text('{' + json.dumps(key) + ':' + json.dumps(B) + ',' + raw[1:])
+    before = path.read_bytes()
+    result = inventory_source_retention(PROJECT, now=NOW)
+    assert not result.scan_complete
+    assert result.bundle_inventory_complete
+    assert result.review_candidates == ()
+    assert not result.deletion_authorized
+    assert path.read_bytes() == before
+
+
+def test_unstable_metadata_read_consumes_shared_budget(tmp_path, monkeypatch):
+    from examples.mcp_server import agent_source_retention as retention
+
+    first = tmp_path / "first.json"
+    first.write_text("{}")
+    (tmp_path / "second.json").write_text("{}")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original = os.fstat
+    inode = first.stat().st_ino
+    reads = 0
+
+    def changed_after_read(file_fd):
+        nonlocal reads
+        st = original(file_fd)
+        if st.st_ino == inode and st.st_dev == first.stat().st_dev:
+            reads += 1
+            if reads == 2:
+                os.utime(first, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+                return original(file_fd)
+        return st
+
+    monkeypatch.setattr(retention.os, "fstat", changed_after_read)
+    budget = retention._Budget(10, metadata_left=2)
+    try:
+        with pytest.raises(retention._Incomplete, match="unstable_task_metadata"):
+            retention._read_metadata(fd, first.name, budget)
+        assert budget.metadata_left == 0
+        with pytest.raises(retention._Incomplete, match="metadata_budget_exhausted"):
+            retention._read_metadata(fd, "second.json", budget)
+    finally:
+        os.close(fd)
+
+
+def test_replaced_metadata_name_is_not_stable_evidence(tmp_path, monkeypatch):
+    from examples.mcp_server import agent_source_retention as retention
+
+    path = tmp_path / "record.json"
+    path.write_text("{}")
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text('{"foreign":true}')
+    original = os.fstat
+    inode = path.stat().st_ino
+    reads = 0
+
+    def replaced_after_observation(file_fd):
+        nonlocal reads
+        st = original(file_fd)
+        if st.st_ino == inode:
+            reads += 1
+            if reads == 2:
+                replacement.replace(path)
+        return st
+
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    monkeypatch.setattr(retention.os, "fstat", replaced_after_observation)
+    budget = retention._Budget(10, metadata_left=100)
+    try:
+        with pytest.raises(retention._Incomplete, match="unstable_task_metadata"):
+            retention._read_metadata(fd, path.name, budget)
+        assert budget.metadata_left == 98
+    finally:
+        os.close(fd)
+    assert path.read_text() == '{"foreign":true}'
+
+
 def test_candidate_staging_blockers_do_not_hide_independent_pins(roots):
     from examples.mcp_server.candidate_clone import _project_id
 
