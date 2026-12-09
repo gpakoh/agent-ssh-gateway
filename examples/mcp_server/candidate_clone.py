@@ -3713,6 +3713,10 @@ def _cleanup_candidate_locked(
     if not candidate_exists:
         registry_present = _registry_has_candidate(config_dir, project_id)
         if phase == "complete" and not registry_present:
+            # A completed source transaction does not authorize a new cache
+            # mutation. Refresh the reference and required audit guard before
+            # retrying terminal verifier reclaim under the same locks.
+            _enforce_reference_guard(reference_guard)
             return CandidateCleanupReceipt(
                 project_id=project_id,
                 source_project=expected_source_project,
