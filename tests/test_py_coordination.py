@@ -2004,6 +2004,56 @@ async def test_coord_open_short_history_retains_verified_state_and_close_lease()
     assert partial_allowed["close_state_sha256"] == full["close_state_sha256"]
 
 
+@pytest.mark.asyncio
+async def test_coordination_thread_and_board_preserve_actual_gitea_label_identity():
+    client = FakeClient()
+    await core.create_thread(
+        client, "gpakoh", "agent-ssh-gateway",
+        source_project="agent-ssh-gateway", title="P0 title is not a label",
+        body="Evidence", request_key="actual-label-thread-123",
+    )
+    client.issues[0]["labels"] = [
+        {"id": 7, "name": "priority/P1", "color": "#e99695", "url": "ignored"},
+        {"id": 8, "name": "storage", "color": "aabbcc", "description": "ignored"},
+    ]
+    expected = [
+        {"id": 7, "name": "priority/P1", "color": "#e99695"},
+        {"id": 8, "name": "storage", "color": "aabbcc"},
+    ]
+    thread = await core.open_thread(client, "gpakoh", "agent-ssh-gateway", 1)
+    assert thread["labels"] == expected
+    assert thread["labels_complete"] is True
+    assert "priority" not in thread
+    preview, truncated = await core.list_threads_preview(client, "gpakoh", "agent-ssh-gateway")
+    assert not truncated
+    card = core.board_from_threads([{**preview[0], "coord_state": "open"}])[0]["cards"][0]
+    assert card["labels"] == expected
+    assert card["labels_complete"] is True
+    assert "priority" not in card
+
+
+@pytest.mark.parametrize("raw", [
+    None, {}, "P0", [None], [{"id": True, "name": "P0", "color": "ff0000"}],
+    [{"id": 1, "name": "P0", "color": "red"}],
+    [{"id": 1, "name": "P0\x00", "color": "ff0000"}],
+    [{"id": 1, "name": "P0", "color": "ff0000"}] * 2,
+    [{"id": i + 1, "name": "P0", "color": "ff0000"} for i in range(101)],
+])
+def test_coordination_label_observation_refuses_unknown_or_unbounded_collections(raw):
+    assert coordination_engine._observed_issue_labels({"labels": raw}) == {
+        "labels": [], "labels_complete": False,
+    }
+
+
+def test_coordination_label_observation_distinguishes_empty_from_missing():
+    assert coordination_engine._observed_issue_labels({"labels": []}) == {
+        "labels": [], "labels_complete": True,
+    }
+    assert coordination_engine._observed_issue_labels({"title": "P0 storage"}) == {
+        "labels": [], "labels_complete": False,
+    }
+
+
 def test_board_does_not_silently_map_unknown_coord_state():
     with pytest.raises(ValueError, match="invalid coordination state"):
         core.board_from_threads([{"coord_state": "in_progress_without_receipt"}])
