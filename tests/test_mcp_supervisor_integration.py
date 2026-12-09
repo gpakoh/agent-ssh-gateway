@@ -822,6 +822,34 @@ async def test_candidate_cleanup_uses_fresh_guard_twice_and_required_audit_once(
     )
 
 
+@pytest.mark.parametrize("state,persisted", [("deferred_journal", False), ("reclaimed", False), ("reclaimed", True)])
+async def test_candidate_cleanup_reports_cache_receipt_persistence(
+    tmp_path, immediate_run_tool_async, monkeypatch, state, persisted,
+):
+    client = _PullClient()
+    audit = _AuditLogger()
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=audit, guard_calls=[],
+    )
+    cache = {"state": state, "removed_trees": int(state == "reclaimed")}
+    monkeypatch.setattr(
+        _CleanupReceipt, "as_dict",
+        lambda self: {
+            "project_id": "candidate-demo", "removed": True,
+            "verifier_cache_cleanup": cache,
+            "verifier_cache_receipt_persisted": persisted,
+        },
+    )
+    result = await supervisor.candidate_cleanup(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo", "archive/candidate-demo",
+    )
+    assert result["ok"] is True
+    assert result["result"]["verifier_cache_receipt_persisted"] is persisted
+    assert audit.success[0].metadata["verifier_cache_cleanup"] == cache
+    assert audit.success[0].metadata["verifier_cache_receipt_persisted"] is persisted
+    assert bool(result["meta"]["warnings"]) is (not persisted)
+
+
 async def test_candidate_cleanup_allows_independent_pr_branch_sharing_base_sha(
     tmp_path, immediate_run_tool_async, monkeypatch
 ):

@@ -137,6 +137,7 @@ class CandidateCleanupReceipt:
     already_cleaned: bool
     tombstone_id: str
     verifier_cache_cleanup: dict[str, int | str] | None = None
+    verifier_cache_receipt_persisted: bool | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -152,6 +153,8 @@ class CandidateCleanupReceipt:
         }
         if self.verifier_cache_cleanup is not None:
             result["verifier_cache_cleanup"] = self.verifier_cache_cleanup
+        if self.verifier_cache_receipt_persisted is not None:
+            result["verifier_cache_receipt_persisted"] = self.verifier_cache_receipt_persisted
         return result
 
 
@@ -3570,6 +3573,18 @@ def candidate_cleanup(
                     delivery_guard=delivery_guard,
                     abandon_unmodified=abandon_unmodified,
                 )
+                # The completed source tombstone is also the durable pending
+                # reclaim record. Publish that state before touching caches.
+                # Legacy completed tombstones without this field are pending,
+                # never proof that cache removal happened.
+                pending_saved = _record_verifier_cleanup(
+                    tombstone_path, expected_identity, {"state": "pending", "removed_trees": 0},
+                )
+                if not pending_saved:
+                    return replace(
+                        receipt, verifier_cache_cleanup={"state": "deferred_journal", "removed_trees": 0},
+                        verifier_cache_receipt_persisted=False,
+                    )
                 # A missing root at admission may have appeared while the
                 # source transaction ran. Reobserve under lineage/registry locks.
                 if verifier_lease.state == "absent":
@@ -3579,7 +3594,36 @@ def candidate_cleanup(
                         cache_receipt = late_lease.reclaim(candidate_root)
                 else:
                     cache_receipt = verifier_lease.reclaim(candidate_root)
-                return replace(receipt, verifier_cache_cleanup=cache_receipt)
+                persisted = _record_verifier_cleanup(tombstone_path, expected_identity, cache_receipt)
+                return replace(
+                    receipt, verifier_cache_cleanup=cache_receipt,
+                    verifier_cache_receipt_persisted=persisted,
+                )
+
+
+def _record_verifier_cleanup(
+    path: Path, expected_identity: dict[str, Any], outcome: dict[str, int | str],
+) -> bool:
+    """Persist cache progress under the existing lineage/registry/lease locks.
+
+    Never weaken or replace source delivery evidence. A failed outcome write
+    leaves pending (or an unobservable journal), requiring guarded reconciliation.
+    No cache outcome, including reclaimed, is authority for a future deletion.
+    """
+    try:
+        record = _read_cleanup_tombstone(path)
+        if (
+            record is None or record.get("phase") != "complete"
+            or any(record.get(key) != value for key, value in expected_identity.items())
+        ):
+            return False
+        if record.get("verifier_cache_cleanup") != outcome:
+            _write_cleanup_tombstone(path, {**record, "verifier_cache_cleanup": outcome})
+        return True
+    except (CandidateCloneError, OSError):
+        # The source transaction is complete. Never invite replay as though
+        # source removal failed merely because cache bookkeeping failed.
+        return False
 
 
 def _cleanup_candidate_locked(
@@ -3698,6 +3742,7 @@ def _cleanup_candidate_locked(
         reset_registry()
         completed = dict(expected_identity)
         completed["phase"] = "complete"
+        completed["verifier_cache_cleanup"] = {"state": "pending", "removed_trees": 0}
         _write_cleanup_tombstone(tombstone_path, completed)
         return CandidateCleanupReceipt(
             project_id=project_id,
@@ -3840,6 +3885,7 @@ def _cleanup_candidate_locked(
         directory_removed = False
 
     tombstone["phase"] = "complete"
+    tombstone["verifier_cache_cleanup"] = {"state": "pending", "removed_trees": 0}
     _write_cleanup_tombstone(tombstone_path, tombstone)
     return CandidateCleanupReceipt(
         project_id=project_id,

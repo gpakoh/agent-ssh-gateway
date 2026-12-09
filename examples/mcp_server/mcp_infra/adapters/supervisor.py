@@ -1532,6 +1532,9 @@ async def candidate_cleanup(
         cache_receipt = result.get("verifier_cache_cleanup")
         if cache_receipt is not None:
             audit_metadata["verifier_cache_cleanup"] = cache_receipt
+        cache_persisted = result.get("verifier_cache_receipt_persisted")
+        if cache_persisted is not None:
+            audit_metadata["verifier_cache_receipt_persisted"] = cache_persisted
 
         if audit_written:
             try:
@@ -1552,9 +1555,9 @@ async def candidate_cleanup(
         result["cache_reset"] = cache_reset
         cache_state = cache_receipt.get("state") if isinstance(cache_receipt, dict) else None
         warnings = (
-            ["Candidate delivery is complete; verifier cache reclamation is deferred. "
-             "Reconcile the exact terminal candidate cleanup before retrying."]
-            if cache_state in {"busy", "deferred_unsafe"} else None
+            ["Candidate delivery is complete; verifier cache reclamation or its durable receipt "
+             "remains unverified. Reconcile the exact terminal candidate cleanup before retrying."]
+            if cache_state in {"busy", "deferred_unsafe", "deferred_journal"} or cache_persisted is False else None
         )
         return tool_success(
             tool="candidate_cleanup",
