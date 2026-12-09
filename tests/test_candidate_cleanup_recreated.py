@@ -279,12 +279,14 @@ def _verifier_fixture(root, tmp_path, monkeypatch):
 def test_terminal_candidate_cleanup_reclaims_exact_verifier_after_delivery(
     registry_fixture, monkeypatch, tmp_path,
 ):
-    root, retired, _path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
+    root, retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
     verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
     inode = lock.stat().st_ino
     result = candidate_cleanup(*args, **kwargs)
     assert result.directory_removed and result.registry_removed
     assert result.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+    assert result.verifier_cache_receipt_persisted is True
+    assert json.loads(path.read_text())["verifier_cache_cleanup"] == result.verifier_cache_cleanup
     assert not (verifier / ".venv").exists()
     assert lock.stat().st_ino == inode
     assert retired.is_dir()
@@ -317,7 +319,7 @@ def test_terminal_cache_failure_does_not_invalidate_source_delivery_receipt(
 ):
     from examples.mcp_server import verifier_storage
 
-    root, _retired, _path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
+    root, _retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
     verifier, _lock = _verifier_fixture(root, tmp_path, monkeypatch)
     real_check = verifier_storage._require_no_mounts
     checks = 0
@@ -333,10 +335,14 @@ def test_terminal_cache_failure_does_not_invalidate_source_delivery_receipt(
         result = candidate_cleanup(*args, **kwargs)
     assert result.directory_removed and result.registry_removed
     assert result.verifier_cache_cleanup == {"state": "deferred_unsafe", "removed_trees": 0}
+    assert result.verifier_cache_receipt_persisted is True
+    assert json.loads(path.read_text())["verifier_cache_cleanup"] == result.verifier_cache_cleanup
     assert (verifier / ".venv").is_dir()
     retry = candidate_cleanup(*args, **kwargs)
     assert retry.already_cleaned
     assert retry.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+    assert retry.verifier_cache_receipt_persisted is True
+    assert json.loads(path.read_text())["verifier_cache_cleanup"] == retry.verifier_cache_cleanup
     assert not (verifier / ".venv").exists()
 
 
@@ -370,3 +376,78 @@ def test_terminal_first_use_lock_exists_before_guarded_source_transaction(
     assert not root.exists()
     assert identities == [lock.stat().st_ino]
     assert result.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 0}
+
+
+def test_terminal_cache_pending_survives_interrupted_reclaim(registry_fixture, monkeypatch, tmp_path):
+    from examples.mcp_server import verifier_storage
+
+    root, _retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
+    verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
+    inode = lock.stat().st_ino
+
+    def interrupt(self, candidate_root):
+        assert not candidate_root.exists()
+        record = json.loads(path.read_text())
+        assert record["phase"] == "complete"
+        assert record["verifier_cache_cleanup"] == {"state": "pending", "removed_trees": 0}
+        raise SystemExit(1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verifier_storage.VerifierCacheLease, "reclaim", interrupt)
+        with pytest.raises(SystemExit):
+            candidate_cleanup(*args, **kwargs)
+    assert (verifier / ".venv").is_dir()
+    assert not root.exists()
+    retry = candidate_cleanup(*args, **kwargs)
+    assert retry.already_cleaned and retry.verifier_cache_receipt_persisted
+    assert retry.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+    assert json.loads(path.read_text())["verifier_cache_cleanup"] == retry.verifier_cache_cleanup
+    assert lock.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("fail_stage", ["pending", "outcome"])
+def test_terminal_cache_journal_failure_preserves_source_receipt(
+    registry_fixture, monkeypatch, tmp_path, fail_stage,
+):
+    root, _retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
+    verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
+    inode = lock.stat().st_ino
+    original = module._write_cleanup_tombstone
+
+    # A legacy complete record has no cache observation. Its first retry
+    # must save pending before reclaim; simulate failure of that write.
+    first = candidate_cleanup(*args, **kwargs)
+    assert first.directory_removed
+    record = json.loads(path.read_text())
+    record.pop("verifier_cache_cleanup")
+    original(path, record)
+    (verifier / ".venv").mkdir()
+    (verifier / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+
+    def refuse(target, data):
+        status = data.get("verifier_cache_cleanup", {}).get("state")
+        if target == path and status == ("pending" if fail_stage == "pending" else "reclaimed"):
+            raise CandidateCloneError("TOOL_EXECUTION_FAILED", "journal unavailable")
+        return original(target, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_write_cleanup_tombstone", refuse)
+        result = candidate_cleanup(*args, **kwargs)
+    assert result.already_cleaned
+    assert result.verifier_cache_receipt_persisted is False
+    current = json.loads(path.read_text())
+    assert current["phase"] == "complete"
+    assert current["head"] == args[1]
+    if fail_stage == "pending":
+        assert result.verifier_cache_cleanup == {"state": "deferred_journal", "removed_trees": 0}
+        assert (verifier / ".venv").is_dir()
+        assert "verifier_cache_cleanup" not in current
+    else:
+        assert result.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+        assert not (verifier / ".venv").exists()
+        assert current["verifier_cache_cleanup"]["state"] == "pending"
+    retry = candidate_cleanup(*args, **kwargs)
+    assert retry.already_cleaned and retry.verifier_cache_receipt_persisted
+    assert retry.verifier_cache_cleanup["state"] == "reclaimed"
+    assert not (verifier / ".venv").exists()
+    assert lock.stat().st_ino == inode
