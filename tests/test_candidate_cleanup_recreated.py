@@ -451,3 +451,40 @@ def test_terminal_cache_journal_failure_preserves_source_receipt(
     assert retry.verifier_cache_cleanup["state"] == "reclaimed"
     assert not (verifier / ".venv").exists()
     assert lock.stat().st_ino == inode
+
+
+def test_terminal_cache_retry_requires_fresh_reference_guard(
+    registry_fixture, monkeypatch, tmp_path,
+):
+    from examples.mcp_server import verifier_storage
+
+    root, _retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
+    verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
+    inode = lock.stat().st_ino
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            verifier_storage.VerifierCacheLease, "reclaim",
+            lambda self, candidate_root: {"state": "deferred_unsafe", "removed_trees": 0},
+        )
+        result = candidate_cleanup(*args, **kwargs)
+    assert result.directory_removed
+    before = path.read_bytes()
+    denied = []
+
+    def refuse():
+        denied.append(True)
+        raise CandidateCloneError("WORKSPACE_CONTENDED", "new protected reference or audit unavailable")
+
+    with pytest.raises(CandidateCloneError, match="new protected reference"):
+        candidate_cleanup(*args, **{**kwargs, "reference_guard": refuse})
+    assert denied == [True]
+    assert path.read_bytes() == before
+    assert (verifier / ".venv" / "generated").is_file()
+    assert lock.stat().st_ino == inode
+    allowed = []
+    retry = candidate_cleanup(*args, **{**kwargs, "reference_guard": lambda: allowed.append(True)})
+    assert allowed == [True]
+    assert retry.already_cleaned and retry.verifier_cache_receipt_persisted
+    assert retry.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+    assert not (verifier / ".venv").exists()
+    assert lock.stat().st_ino == inode
