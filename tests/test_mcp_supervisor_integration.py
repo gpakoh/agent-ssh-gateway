@@ -1555,3 +1555,87 @@ async def test_candidate_batch_adapter_requires_exact_refs_and_durable_audit(
         assert result["ok"] is False
         assert not audit.success
         assert len(audit.required) == (1 if fault == "late-pr" else 0)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "ack", "wrong-head", "wrong-base", "foreign", "duplicate", "missing",
+    "branch-tip", "fleet", "late-pr", "late-fleet", "audit",
+])
+async def test_candidate_batch_preserves_only_exact_active_delivery_pr(
+    tmp_path, immediate_run_tool_async, monkeypatch, fault,
+):
+    pr = _same_repo_pr(528, ref="candidate/demo", sha="b" * 40)
+    pr.update(state="open", merged=False, base={
+        "ref": "master", "sha": "c" * 40,
+        "repo": {"full_name": "gpakoh/agent-ssh-gateway"},
+    })
+    if fault == "wrong-head":
+        pr["head"]["sha"] = "d" * 40
+    if fault == "wrong-base":
+        pr["base"]["sha"] = "d" * 40
+    if fault == "foreign":
+        pr["head"]["repo"] = {"full_name": "other/fork"}
+    rows = [] if fault == "missing" else [pr]
+    if fault == "duplicate":
+        rows.append(_same_repo_pr(529, ref="candidate/demo", sha="b" * 40))
+
+    class Client(_PullClient):
+        async def get_pull_request(self, owner, repo, pull_number):
+            assert (owner, repo, pull_number) == ("gpakoh", "agent-ssh-gateway", 528)
+            return pr
+
+        async def get_branch(self, owner, repo, branch):
+            assert (owner, repo) == ("gpakoh", "agent-ssh-gateway")
+            sha = "b" * 40 if branch == "candidate/demo" else "c" * 40
+            return {"name": branch, "commit": {"id": "d" * 40 if fault == "branch-tip" else sha}}
+
+    client = Client(pages={1: rows})
+    audit = _AuditLogger(fail_required=fault == "audit")
+    _configure_cleanup_adapter(tmp_path, monkeypatch, client=client, audit=audit, guard_calls=[])
+    owner_loop = asyncio.get_running_loop()
+    fleet_checks = []
+
+    class Fleet:
+        async def fleet_status(self, **kwargs):
+            assert asyncio.get_running_loop() is owner_loop
+            fleet_checks.append(True)
+            active = fault == "fleet" or (fault == "late-fleet" and len(fleet_checks) == 3)
+            return {"counts": {"live": int(active)}, "leases": []}
+
+    async def get_fleet():
+        return Fleet()
+
+    monkeypatch.setattr(supervisor, "get_fleet_runtime", get_fleet)
+    contract = {
+        "acknowledge": fault != "ack", "pull_number": 528,
+        "head_sha": "b" * 40, "base_sha": "c" * 40, "base_branch": "master",
+    }
+    files = [
+        {"relative_path": "first.tgz", "expected_sha256": "b" * 64, "expected_size": 7},
+        {"relative_path": "second.tgz", "expected_sha256": "c" * 64, "expected_size": 4658602},
+    ]
+
+    def discard(*args, reference_guard, delivery_pr, **kwargs):
+        assert delivery_pr == contract
+        for step in range(3):
+            if fault == "late-pr" and step == 2:
+                pr["head"]["sha"] = "d" * 40
+            reference_guard()
+        return {"discarded": True, "operation_id": "f" * 64}
+
+    monkeypatch.setattr(supervisor, "_discard_untracked_candidate_files", discard)
+    result = await supervisor.candidate_discard_untracked_files(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+        "d" * 64, "e" * 64, files, delivery_pr=contract,
+    )
+    if fault == "none":
+        assert result["ok"] is True
+        assert client.calls == [1, 1, 1]
+        assert fleet_checks == [True, True, True]
+        assert len(audit.required) == len(audit.success) == 1
+        assert audit.required[0].metadata["delivery_pr"] == contract
+    else:
+        assert result["ok"] is False
+        assert not audit.success
+        if fault not in {"late-pr", "late-fleet", "audit"}:
+            assert not audit.required

@@ -44,6 +44,7 @@ from examples.mcp_server.candidate_file_discard import (
 from examples.mcp_server.candidate_file_discard import (
     preserve_active_delivery_plan as _preserve_active_delivery_plan,
 )
+from examples.mcp_server.candidate_file_discard import validate_batch_delivery_pr
 from examples.mcp_server.candidate_orphan_finalize import (
     candidate_orphan_finalize as _candidate_orphan_finalize,
 )
@@ -1973,10 +1974,24 @@ async def candidate_discard_untracked_files(
     expected_index_sha256: str,
     expected_status_sha256: str,
     files: list[dict[str, Any]],
+    delivery_pr: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Archive and remove the exact set of 2..16 untracked files from an idle managed clone."""
+    """Archive and remove exactly 2..16 untracked files from an idle managed clone.
+
+    With delivery_pr, preserve one exact open same-repo PR. Required keys:
+    acknowledge=true (external writers quiescent), pull_number, head_sha,
+    base_sha and base_branch. All original file/index/lease/audit fences apply.
+    Without delivery_pr, the ordinary open-PR prohibition is unchanged.
+    """
 
     async def _run() -> dict[str, Any]:
+        try:
+            active_pr = validate_batch_delivery_pr(delivery_pr, expected_branch)
+        except CandidateCloneError as exc:
+            return tool_error(
+                tool="candidate_discard_untracked_files", code=exc.code,
+                message=exc.message, retryable=exc.retryable, details=exc.details,
+            )
         try:
             source_project, source_root = _resolve_project(expected_source_project)
             config_dir = _resolve_registry_config_dir()
@@ -2004,10 +2019,12 @@ async def candidate_discard_untracked_files(
             "file_count": len(files),
             "correlation_id": uuid.uuid4().hex,
         }
+        if active_pr is not None:
+            audit_metadata["delivery_pr"] = active_pr
         audit_written = False
         owner_loop = asyncio.get_running_loop()
 
-        async def _prove_no_references() -> None:
+        async def _prove_references() -> None:
             try:
                 _username, clone_url, token = _resolve_trusted_remote(source_root)
                 _host, owner, repo = _parse_gitea_remote(clone_url)
@@ -2018,17 +2035,45 @@ async def candidate_discard_untracked_files(
                     retryable=True,
                 ) from exc
 
-            await _assert_no_open_candidate_pr_reference(
-                token=token,
-                owner=owner,
-                repo=repo,
-                expected_branch=expected_branch,
-                expected_head_sha=expected_head_sha,
+            if active_pr is None:
+                await _assert_no_open_candidate_pr_reference(
+                    token=token,
+                    owner=owner,
+                    repo=repo,
+                    expected_branch=expected_branch,
+                    expected_head_sha=expected_head_sha,
+                )
+                return
+
+            remote_identity = {"remote_host": _host, "remote_owner": owner, "remote_repo": repo}
+            if audit_written and any(audit_metadata.get(k) != v for k, v in remote_identity.items()):
+                raise CandidateCloneError("CHECK_FAILED", "trusted source Git identity changed during batch discard")
+            audit_metadata.update(remote_identity)
+            await _prove_active_delivery_pr(
+                token=token, owner=owner, repo=repo, branch=expected_branch,
+                local_head=expected_head_sha, pull_number=active_pr["pull_number"],
+                pull_head=active_pr["head_sha"], base_branch=active_pr["base_branch"],
+                base_sha=active_pr["base_sha"],
             )
+            fleet = await get_fleet_runtime()
+            if fleet is None:
+                raise CandidateCloneError("CHECK_FAILED", "fleet state unavailable; batch preservation refused")
+            snapshot = await fleet.fleet_status(
+                job_status_fn=lambda job: server_attr("get_gateway_client")().job_status(job)
+            )
+            counts, leases = snapshot.get("counts"), snapshot.get("leases")
+            if (
+                not isinstance(counts, dict) or not counts
+                or any(type(v) is not int or v != 0 for v in counts.values())
+                or not isinstance(leases, list) or leases
+            ):
+                raise CandidateCloneError(
+                    "WORKSPACE_CONTENDED", "active or unverified fleet task/lease prevents batch preservation",
+                )
 
         def _reference_guard() -> None:
             nonlocal audit_written
-            proof = asyncio.run_coroutine_threadsafe(_prove_no_references(), owner_loop)
+            proof = asyncio.run_coroutine_threadsafe(_prove_references(), owner_loop)
             try:
                 proof.result(timeout=60)
             except CandidateCloneError:
@@ -2084,6 +2129,7 @@ async def candidate_discard_untracked_files(
                     config_dir=config_dir,
                     journal_root=journal_root,
                     reference_guard=_reference_guard,
+                    **({"delivery_pr": active_pr} if active_pr is not None else {}),
                 )
         except CandidateCloneError as exc:
             return tool_error(

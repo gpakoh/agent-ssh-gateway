@@ -1274,3 +1274,56 @@ print(json.dumps(preserve_active_delivery_plan(**params, reference_guard=forbidd
     assert observed["outcome"] == "completed_receipt_observed"
     assert observed["authorizes_mutation"] is False
     assert not plan.exists()
+
+
+@pytest.mark.parametrize("fault", ["none", "ack", "unknown-head", "same-base", "late-pr"])
+def test_batch_delivery_pr_binds_ancestry_and_durable_archive(registry_fixture, monkeypatch, fault):
+    import json
+
+    from examples.mcp_server import candidate_file_discard as module
+
+    root, first, second, params = _setup_batch(registry_fixture, monkeypatch)
+    originals = {first: first.read_bytes(), second: second.read_bytes()}
+    index = (root / ".git" / "index").read_bytes()
+    contract = {
+        "acknowledge": fault != "ack",
+        "pull_number": 528,
+        "head_sha": "f" * 40 if fault == "unknown-head" else params["expected_head_sha"],
+        # The newer remote base is not yet materialized in this candidate.
+        "base_sha": "c" * 40,
+        "base_branch": params["expected_branch"] if fault == "same-base" else "master",
+    }
+    params["delivery_pr"] = contract
+    calls = []
+
+    def guard():
+        calls.append(True)
+        if fault == "late-pr" and len(calls) == 3:
+            raise CandidateCloneError("WORKSPACE_CONTENDED", "remote PR changed")
+
+    params["reference_guard"] = guard
+    if fault == "none":
+        receipt = module.discard_untracked_candidate_files(**params)
+        assert receipt["delivery_pr"] == contract
+        assert calls == [True, True, True]
+        archive = params["journal_root"] / "candidate-file-archive"
+        plan = json.loads((archive / (receipt["operation_id"] + ".blob")).read_bytes())
+        assert plan["delivery_pr"] == contract
+        for item in receipt["files"]:
+            assert (archive / (item["archive_id"] + ".blob")).read_bytes() == originals[root / item["path"]]
+        assert not first.exists() and not second.exists()
+    else:
+        with pytest.raises(CandidateCloneError) as error:
+            module.discard_untracked_candidate_files(**params)
+        for file, data in originals.items():
+            assert file.read_bytes() == data
+        if fault == "late-pr":
+            assert error.value.details["outcome"] == "partial_or_unknown"
+            assert error.value.details["removed"] == []
+        else:
+            assert not calls
+            assert not (params["journal_root"] / "candidate-file-archive").exists()
+    assert (root / ".git" / "index").read_bytes() == index
+    assert module._git_bytes(root, ["rev-parse", "HEAD"]).decode().strip() == params["expected_head_sha"]
+    assert not (root / ".git" / "index.lock").exists()
+    assert not list(root.rglob(".mcp-discard-*"))

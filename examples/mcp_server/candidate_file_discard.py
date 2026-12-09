@@ -873,6 +873,33 @@ def _batch_specs(files: list[dict[str, Any]]) -> list[tuple[str, str, int, tuple
     return sorted(specs)
 
 
+def validate_batch_delivery_pr(
+    delivery_pr: dict[str, Any] | None, branch: str,
+) -> dict[str, Any] | None:
+    """Validate an explicit, exact open-PR preservation request (not a branch exemption)."""
+    if delivery_pr is None:
+        return None
+    if not isinstance(delivery_pr, dict) or set(delivery_pr) != {
+        "acknowledge", "pull_number", "head_sha", "base_sha", "base_branch",
+    }:
+        _deny("exact delivery PR contract required", code="INVALID_INPUT")
+    base = delivery_pr["base_branch"]
+    if (
+        delivery_pr["acknowledge"] is not True
+        or type(delivery_pr["pull_number"]) is not int
+        or delivery_pr["pull_number"] < 1
+        or any(not isinstance(delivery_pr[k], str) or not _FULL_HEAD.fullmatch(delivery_pr[k])
+               for k in ("head_sha", "base_sha"))
+        or not isinstance(base, str)
+    ):
+        _deny("exact acknowledged delivery PR contract required", code="INVALID_INPUT")
+    if base not in clone._PROTECTED_BRANCHES:
+        base = clone._validate_branch(base)
+    if base == branch:
+        _deny("delivery PR must target a distinct branch", code="INVALID_INPUT")
+    return {**delivery_pr, "base_branch": base}
+
+
 def discard_untracked_candidate_files(
     project_id: str,
     expected_source_project: str,
@@ -885,6 +912,7 @@ def discard_untracked_candidate_files(
     config_dir: Path,
     journal_root: Path,
     reference_guard: Callable[[], None],
+    delivery_pr: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Archive the entire exact untracked set before quarantining any entry.
 
@@ -893,6 +921,7 @@ def discard_untracked_candidate_files(
     An ambiguous/partial result must be reconciled, never replayed.
     """
     specs = _batch_specs(files)
+    delivery_pr = validate_batch_delivery_pr(delivery_pr, expected_branch)
     if not isinstance(project_id, str) or not clone._PROJECT_ID_RE.fullmatch(project_id):
         _deny("invalid managed candidate project_id", code="INVALID_INPUT")
     branch = clone._validate_branch(expected_branch)
@@ -911,12 +940,14 @@ def discard_untracked_candidate_files(
     workspace = clone._workspace_root(config_dir)
     root = clone._candidate_clones_root(workspace) / project_id
     paths = [item[0] for item in specs]
-    identity = {
+    identity: dict[str, Any] = {
         "project_id": project_id, "source_project": expected_source_project,
         "branch": branch, "head": expected_head_sha,
         "index_sha256": expected_index_sha256, "status_sha256": expected_status_sha256,
         "files": [{"path": p, "sha256": h, "size": n} for p, h, n, _ in specs],
     }
+    if delivery_pr is not None:
+        identity["delivery_pr"] = delivery_pr
     operation_id = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with clone._lineage_lock(workspace, expected_source_project, branch):
         with project_registry_mutation_lock(journal_root), contextlib.ExitStack() as stack:
@@ -938,6 +969,11 @@ def discard_untracked_candidate_files(
                 clone._require_no_inbound_candidate_dependencies(root.parent, root)
                 _batch_state(root, branch, expected_head_sha, expected_index_sha256, paths,
                              status_sha=expected_status_sha256)
+                # The PR head must be a local ancestor; its current remote base
+                # is proved by the adapter, not required locally before import.
+                # This operation cannot change any tracked bytes or refs.
+                if delivery_pr is not None:
+                    _git_bytes(root, ["merge-base", "--is-ancestor", delivery_pr["head_sha"], expected_head_sha])
 
             verify_identity()
             try:
@@ -1044,6 +1080,8 @@ def discard_untracked_candidate_files(
                     "operation_id": operation_id, "discarded": True,
                     "files": plan["entries"], "removed": removed,
                 }
+                if delivery_pr is not None:
+                    receipt["delivery_pr"] = delivery_pr
                 receipt_id = hashlib.sha256((operation_id + ":completed").encode()).hexdigest()
                 _archive(journal_root, receipt_id, json.dumps(receipt, sort_keys=True).encode())
                 return receipt
