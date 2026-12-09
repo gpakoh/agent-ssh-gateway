@@ -104,25 +104,49 @@ class _Budget:
             raise _Incomplete("entry_budget_exhausted")
 
 
+def _unique_metadata_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _Incomplete("ambiguous_task_metadata")
+        result[key] = value
+    return result
+
+
+def _metadata_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (
+        st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size,
+        st.st_mtime_ns, st.st_ctime_ns,
+    )
+
+
 def _read_metadata(fd: int, filename: str, budget: _Budget) -> dict:
     meta_fd = os.open(
         filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd
     )
-    with os.fdopen(meta_fd, "rb") as handle:
+    with os.fdopen(meta_fd, "rb", buffering=0) as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise _Incomplete("unsafe_task_metadata")
-        limit = min(_MAX_TASK_BYTES, budget.metadata_left)
-        if before.st_size > limit:
+        size = before.st_size
+        if size > min(_MAX_TASK_BYTES, budget.metadata_left):
             raise _Incomplete("metadata_budget_exhausted")
-        raw = handle.read(limit + 1)
+        # Reserve the exact maximum read before doing I/O. Failed/short/
+        # unstable reads still spend the reservation, and unbuffered I/O
+        # cannot read ahead beyond it. Growth is rejected by the stat checks.
+        budget.metadata_left -= size
+        raw = handle.read(size)
         after = os.fstat(handle.fileno())
-        if len(raw) > limit or len(raw) != before.st_size or (
-            before.st_size, before.st_mtime_ns, before.st_ctime_ns
-        ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        try:
+            named = os.stat(filename, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            raise _Incomplete("unstable_task_metadata") from None
+        if len(raw) != size or (
+            _metadata_identity(before) != _metadata_identity(after)
+            or _metadata_identity(before) != _metadata_identity(named)
+        ):
             raise _Incomplete("unstable_task_metadata")
-        budget.metadata_left -= len(raw)
-    data = json.loads(raw)
+    data = json.loads(raw, object_pairs_hook=_unique_metadata_object)
     if not isinstance(data, dict):
         raise _Incomplete("invalid_task_metadata")
     return data
