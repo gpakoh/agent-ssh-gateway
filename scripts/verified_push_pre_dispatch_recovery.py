@@ -19,11 +19,28 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-_WRITER_BLOBS = {
-    "app/gitea_verified_push_journal.py": "885b97c1a77e993a4b39e65f0ae1704ef1de271d",
-    "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
-    "examples/mcp_server/mcp_infra/adapters/remote.py": "c23a1a1ca669285ac9e4ea3f00904874ef1aeb0b",
-}
+# Reviewed complete protocol snapshots, never independent per-file allowlists.
+# fa7fe151: original durable dispatch barrier.
+# 1e8c4ed2 through ba5ea7e4: cooperative pre-callback cancellation records a
+# terminal observation; the dispatch barrier and receipt format are unchanged.
+# 436a32e7: adapter changes confined to branch-deletion preflight/audit.
+_WRITER_PROTOCOLS = (
+    {
+        "app/gitea_verified_push_journal.py": "885b97c1a77e993a4b39e65f0ae1704ef1de271d",
+        "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
+        "examples/mcp_server/mcp_infra/adapters/remote.py": "c23a1a1ca669285ac9e4ea3f00904874ef1aeb0b",
+    },
+    {
+        "app/gitea_verified_push_journal.py": "ffe624cd0e5911c53a7ebdb607e55525f043d483",
+        "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
+        "examples/mcp_server/mcp_infra/adapters/remote.py": "c23a1a1ca669285ac9e4ea3f00904874ef1aeb0b",
+    },
+    {
+        "app/gitea_verified_push_journal.py": "ffe624cd0e5911c53a7ebdb607e55525f043d483",
+        "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
+        "examples/mcp_server/mcp_infra/adapters/remote.py": "5e1c27a5683118bd00f6ef20e83117801e077de7",
+    },
+)
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}\Z")
@@ -92,9 +109,11 @@ def _verify_writer(repo: Path, writer_build: str, observed_build: str) -> None:
     _verify_bare_reference(repo)
     for build in (writer_build, observed_build):
         _require(_git(repo, ["cat-file", "-t", build]) == b"commit", "writer_not_commit")
-        for path, oid in _WRITER_BLOBS.items():
-            _require(_git(repo, ["rev-parse", "--verify", f"{build}:{path}"]) == oid.encode(),
-                     "writer_protocol_not_qualified")
+        observed = {
+            path: _git(repo, ["rev-parse", "--verify", f"{build}:{path}"]).decode("ascii")
+            for path in _WRITER_PROTOCOLS[0]
+        }
+        _require(observed in _WRITER_PROTOCOLS, "writer_protocol_not_qualified")
 
 
 def _verify_reflog(raw: bytes, previous: str, head: str) -> int:

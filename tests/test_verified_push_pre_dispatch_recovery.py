@@ -33,7 +33,7 @@ def incident(tmp_path, monkeypatch):
     tree = _git(repo, "mktree", data=f"100644 blob {blob}\twriter.py\n".encode())
     previous = _git(repo, "commit-tree", tree, "-m", "original")
     _git(repo, "update-ref", "--create-reflog", "refs/heads/" + BRANCH, previous)
-    monkeypatch.setattr(recovery, "_WRITER_BLOBS", {"writer.py": blob})
+    monkeypatch.setattr(recovery, "_WRITER_PROTOCOLS", ({"writer.py": blob},))
     root = tmp_path / "journal"
     root.mkdir(mode=0o700)
     name = hashlib.sha256(json.dumps(KEY, separators=(",", ":")).encode()).hexdigest()
@@ -240,6 +240,38 @@ def test_cross_repository_recovery_refuses_wrong_reference(cross_repository_inci
         (args["repo"] / "shallow").write_text(args["previous"] + "\n")
     with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
         recovery.observe(**args)
+
+
+@pytest.mark.parametrize("layout", ["old_to_new", "new_to_new", "mixed", "unknown"])
+def test_writer_qualification_requires_reviewed_complete_blob_tuple(tmp_path, monkeypatch, layout):
+    repo = tmp_path / "agent-ssh-gateway.git"
+    _git(repo, "init", "--bare", "-q")
+
+    def snapshot(journal, adapter):
+        contents = {"journal.py": journal, "dispatch.py": b"dispatch", "adapter.py": adapter}
+        blobs = {
+            path: _git(repo, "hash-object", "-w", "--stdin", data=body)
+            for path, body in contents.items()
+        }
+        tree = _git(repo, "mktree", data="".join(
+            f"100644 blob {oid}\t{path}\n" for path, oid in sorted(blobs.items())
+        ).encode())
+        return _git(repo, "commit-tree", tree, "-m", "writer snapshot"), blobs
+
+    old, old_blobs = snapshot(b"original journal", b"original adapter")
+    new, new_blobs = snapshot(b"new journal", b"new adapter")
+    mixed, _ = snapshot(b"original journal", b"new adapter")
+    unknown, _ = snapshot(b"unreviewed journal", b"new adapter")
+    monkeypatch.setattr(recovery, "_WRITER_PROTOCOLS", (old_blobs, new_blobs))
+    writer, observed = {
+        "old_to_new": (old, new), "new_to_new": (new, new),
+        "mixed": (old, mixed), "unknown": (unknown, new),
+    }[layout]
+    if layout in {"mixed", "unknown"}:
+        with pytest.raises(recovery.RecoveryRefused, match="writer_protocol_not_qualified"):
+            recovery._verify_writer(repo, writer, observed)
+    else:
+        recovery._verify_writer(repo, writer, observed)
 
 
 def test_recovery_refuses_live_writer_and_does_not_create_new_lock(incident):

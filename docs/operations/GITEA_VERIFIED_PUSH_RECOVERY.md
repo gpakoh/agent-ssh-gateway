@@ -161,8 +161,12 @@ and changed directory identities are refused. Writer build commits and the
 qualified source blobs are read only from the Gateway repository. Target
 ref, reflog and expected-object absence are checked only in the target
 repository; never copy writer objects into the target to satisfy this proof.
-The result explicitly reports `writer_reference_separate`. Writer builds
-outside the reviewed blob allowlist still refuse, regardless of repository.
+The result explicitly reports `writer_reference_separate`. Writer and observed
+builds must each match a complete reviewed source-blob tuple; arbitrary mixtures
+of individually known blobs and unknown combinations still refuse. The reviewed
+snapshots cover the original barrier, its cooperative pre-callback cancellation
+handling, and the subsequent adapter-only branch-deletion changes. The operator
+must still independently attest which build wrote the original receipt.
 
 The command requires the existing exclusive operation lock, exact unchanged private
 receipt in `started`, no audit intent ID, a complete continuous reflog from
