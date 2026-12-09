@@ -279,6 +279,8 @@ def _delivery(
                 # An existing trusted task directory is not evidence that
                 # no attempt was reserved: distinguish it from an absent root.
                 return None, None, None, None, "missing_attempt_binding"
+            except (OSError, ValueError, TypeError, RecursionError):
+                return None, None, None, None, "invalid_attempt_binding"
             if (
                 type(binding.get("version")) is not int
                 or binding["version"] != 1
@@ -291,17 +293,20 @@ def _delivery(
             job = binding.get("job_id")
             if (
                 not isinstance(attempt, str) or not _ATTEMPT.fullmatch(attempt)
-                or not isinstance(fingerprint, str) or not fingerprint.strip()
+                or not isinstance(fingerprint, str) or not fingerprint
+                or fingerprint != fingerprint.strip()
             ):
                 return None, None, None, None, "invalid_attempt_binding"
             if job is None:
                 return attempt, None, None, None, "unbound_attempt"
-            if not isinstance(job, str) or not job.strip():
+            if not isinstance(job, str) or not job or job != job.strip():
                 return attempt, None, None, None, "invalid_attempt_binding"
             try:
                 contract = _json(tfd, CONTRACT_FILENAME, budget)
             except FileNotFoundError:
-                return attempt, job, None, None, "missing_trusted_task_state"
+                return attempt, job, None, None, "missing_delivery_contract"
+            except (OSError, ValueError, TypeError, RecursionError):
+                return attempt, job, None, None, "invalid_delivery_contract"
             if (
                 type(contract.get("version")) is not int
                 or contract["version"] != 1
@@ -316,25 +321,34 @@ def _delivery(
                     receipt = _json(afd, RECEIPT_FILENAME, budget)
             except FileNotFoundError:
                 return attempt, job, None, None, "missing_delivery_receipt"
-            head = receipt.get("candidate_head_sha")
-            if (
-                type(receipt.get("version")) is not int
-                or receipt["version"] != 1
-                or receipt.get("project") != project
-                or receipt.get("task_id") != task_id
-                or receipt.get("attempt_id") != attempt
-                or receipt.get("fingerprint") != fingerprint
-                or receipt.get("job_id") != job
-                or receipt.get("base_head") != base
-                or receipt.get("delivery_contract_sha256") != _delivery_contract_sha256(contract)
-                or not isinstance(head, str) or not _SHA.fullmatch(head)
-                or not verifier_receipt_is_trusted(receipt)
-            ):
+            except (OSError, ValueError, TypeError, RecursionError):
                 return attempt, job, None, None, "unverified_delivery_receipt"
-            digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            try:
+                head = receipt.get("candidate_head_sha")
+                if (
+                    type(receipt.get("version")) is not int
+                    or receipt["version"] != 1
+                    or receipt.get("project") != project
+                    or receipt.get("task_id") != task_id
+                    or receipt.get("attempt_id") != attempt
+                    or receipt.get("fingerprint") != fingerprint
+                    or receipt.get("job_id") != job
+                    or receipt.get("base_head") != base
+                    or receipt.get("delivery_contract_sha256") != _delivery_contract_sha256(contract)
+                    or not isinstance(head, str) or not _SHA.fullmatch(head)
+                    or not verifier_receipt_is_trusted(receipt)
+                ):
+                    return attempt, job, None, None, "unverified_delivery_receipt"
+                digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            except (ValueError, TypeError, RecursionError):
+                # Digest/provenance validation is part of receipt qualification.
+                return attempt, job, None, None, "unverified_delivery_receipt"
             return attempt, job, head, digest, "delivery_observed_requires_remote_and_lease_proof"
     except FileNotFoundError:
         return None, None, None, None, "missing_trusted_task_state"
+    except (OSError, ValueError, TypeError, RecursionError):
+        # An inaccessible or unsafe trusted directory is not absence.
+        return None, None, None, None, "invalid_trusted_task_state"
 
 
 def _observe(
@@ -1413,7 +1427,8 @@ def reconcile_runtime_workspace(
         return replace(evidence, reason="current_task_state")
     if before.delivery_reason in {
         "invalid_attempt_binding", "delivery_identity_mismatch", "missing_attempt_binding",
-        "unverified_delivery_receipt",
+        "unverified_delivery_receipt", "invalid_trusted_task_state",
+        "missing_delivery_contract", "invalid_delivery_contract",
     }:
         return replace(evidence, reason=before.delivery_reason)
     if before.attempt_id is not None and before.job_id is None:
