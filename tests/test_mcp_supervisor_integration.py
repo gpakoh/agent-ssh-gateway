@@ -1192,6 +1192,7 @@ async def test_candidate_adopt_allows_live_open_pr_because_adoption_is_nondestru
         config_dir,
         journal_root,
         reference_guard,
+        bundle_delivery_guard,
     ):
         captured.update(
             project_id=project_id,
@@ -1220,6 +1221,50 @@ async def test_candidate_adopt_allows_live_open_pr_because_adoption_is_nondestru
     assert captured["branch"] == "candidate/demo"
     assert captured["source"] == "demo"
     assert client.calls == []
+
+
+@pytest.mark.parametrize("damage", ["none", "wrong_branch", "wrong_base", "divergent", "moved"])
+async def test_delivered_bundle_guard_requires_current_default_ancestry(
+    tmp_path, monkeypatch, damage,
+):
+    head = "a" * 40
+    merge = "c" * 40
+    pr = _merged_same_repo_pr(28, ref="refs/pull/28/head", sha=head)
+    pr["head"]["label"] = "candidate/demo" if damage != "wrong_branch" else "other"
+    pr["base"] = {"ref": "main" if damage != "wrong_base" else "other"}
+
+    class Client(_PullClient):
+        reads = 0
+
+        async def get_pull_request(self, owner, repo, number):
+            assert number == 28
+            return pr
+
+        async def get_repo(self, owner, repo):
+            return {"default_branch": "main"}
+
+        async def get_branch(self, owner, repo, name):
+            assert name == "main"
+            self.reads += 1
+            return {"commit": {"id": "d" * 40 if damage == "moved" and self.reads > 1 else merge}}
+
+        async def compare_commits(self, owner, repo, *, base, head):
+            return {"total_commits": 1 if base == "a" * 40 or damage == "divergent" else 0}
+
+    client = Client(closed_pages={1: [pr]})
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=_AuditLogger(), guard_calls=[],
+    )
+    args = dict(
+        token="fixture", owner="gpakoh", repo="agent-ssh-gateway",
+        expected_branch="candidate/demo", expected_head_sha=head,
+    )
+    if damage == "none":
+        await supervisor._require_delivered_bundle_pr(**args)
+        assert client.reads == 2
+    else:
+        with pytest.raises(supervisor.CandidateCloneError):
+            await supervisor._require_delivered_bundle_pr(**args)
 
 
 async def test_candidate_orphan_finalize_uses_fresh_reference_guard_and_required_audit(

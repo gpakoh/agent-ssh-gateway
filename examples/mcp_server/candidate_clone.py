@@ -1430,6 +1430,8 @@ def _verify_candidate_clean(
         _verify_unmodified_partial_tree(candidate_root, head_sha, source_project)
     else:
         _require_tracked_files_match_head(candidate_root)
+    if metadata.get("recovery_mode") == "delivered_managed_bundle":
+        _require_delivered_bundle_local_history(candidate_root, branch=branch, head=head_sha)
     evidence = _candidate_active_evidence_details(candidate_root)
     if evidence is not None:
         raise _fail(
@@ -3156,12 +3158,70 @@ class IdentityProof:
     branch: str
     head_sha: str
     candidate_dir_name: str
+    managed_bundle: bool = False
 
 
 def _validate_full_sha(value: str, *, field: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value.strip()):
         raise _fail("INVALID_INPUT", f"{field} must be a full commit SHA")
     return value.strip().lower()
+
+
+def _require_delivered_bundle_local_history(
+    root: Path, *, branch: str, head: str,
+) -> None:
+    """Refuse to discard unknown local history after bundle lineage recovery."""
+    _require_complete_history(root)
+    refs = _equivalent_git(
+        root, ["for-each-ref", "--format=%(refname) %(objectname)"],
+        "inspect delivered bundle refs",
+    ).splitlines()
+    expected = f"refs/heads/{branch} {head}"
+    if expected not in refs or len(refs) > 128:
+        raise _fail("WORKSPACE_CONTENDED", "bundle candidate refs are unproven")
+    for line in refs:
+        if line == expected:
+            continue
+        ref, sep, sha = line.partition(" ")
+        if not sep or not ref.startswith("refs/remotes/origin/") or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise _fail("WORKSPACE_CONTENDED", "bundle candidate has extra Git refs")
+        _equivalent_git(root, ["merge-base", "--is-ancestor", sha, head], "prove bundle tracking history")
+    if _equivalent_git(root, ["ls-files", "--others", "--ignored", "--exclude-standard"],
+                       "inspect bundle candidate ignored files"):
+        raise _fail("WORKSPACE_CONTENDED", "bundle candidate has ignored files")
+    if _run_git(
+        root, ["--no-replace-objects", "-c", "core.commitGraph=false",
+               "fsck", "--full", "--no-reflogs", "--unreachable"],
+        timeout=60, operation="inspect delivered bundle unreachable Git objects",
+    ).strip():
+        raise _fail("WORKSPACE_CONTENDED", "bundle candidate contains unreachable Git objects")
+
+
+def _require_managed_bundle_marker(
+    root: Path, *, project: str, branch: str, head: str,
+) -> None:
+    """Bind the legacy origin marker without opening or trusting bundle bytes."""
+    from examples.mcp_server.agent_paths import managed_source_bundle_path
+
+    names = _run_git(root, ["remote"], operation="inspect bundle remotes").splitlines()
+    fetch = _run_git(root, ["remote", "get-url", "--all", "origin"],
+                     operation="inspect bundle origin").splitlines()
+    push = _run_git(root, ["remote", "get-url", "--push", "--all", "origin"],
+                    operation="inspect bundle push origin").splitlines()
+    if names != ["origin"] or len(fetch) != 1 or push != fetch:
+        raise _fail("POLICY_DENIED", "bundle candidate remote identity is ambiguous")
+    origin = fetch[0]
+    match = re.fullmatch(r"([0-9a-f]{40})[.]bundle", Path(origin).name)
+    if match is None:
+        raise _fail("POLICY_DENIED", "bundle candidate origin is unproven")
+    base = match.group(1)
+    if (
+        origin != managed_source_bundle_path(project, base)
+        or _project_id(project, branch, base) != root.name
+    ):
+        raise _fail("POLICY_DENIED", "bundle candidate origin or identity does not match")
+    _require_delivered_bundle_local_history(root, branch=branch, head=head)
+    _equivalent_git(root, ["merge-base", "--is-ancestor", base, head], "prove bundle base ancestry")
 
 
 def _prove_candidate_identity_locked(
@@ -3172,18 +3232,21 @@ def _prove_candidate_identity_locked(
     expected_source_project: str,
     workspace_root: Path,
     source_root: Path,
+    config_dir: Path,
     reference_guard: Callable[[], None],
+    bundle_delivery_guard: Callable[[], None] | None = None,
 ) -> IdentityProof:
     candidates_root = _candidate_clones_root(workspace_root)
     candidate_root = candidates_root / project_id
-    _validate_candidate_root(candidate_root, candidates_root)
+    root_identity = _validate_candidate_root(candidate_root, candidates_root)
     _reject_symlinked_git_dir(candidate_root)
     try:
         _source_username, source_url, _source_token = _resolve_trusted_remote(source_root)
     except ManagedSourceBundleError as exc:
         raise _fail("CHECK_FAILED", "trusted source repository identity could not be resolved", retryable=True) from exc
     candidate_url = _legacy_trusted_remote(candidate_root)
-    if not candidate_url or candidate_url != source_url:
+    managed_bundle = candidate_url is None and callable(bundle_delivery_guard)
+    if candidate_url != source_url and not managed_bundle:
         raise _fail(
             "POLICY_DENIED",
             "legacy candidate repository identity does not match the requested source project",
@@ -3223,12 +3286,38 @@ def _prove_candidate_identity_locked(
         }.items():
             if metadata.get(key) != value:
                 raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata conflicts with proven identity")
+    if managed_bundle:
+        if not _registry_has_candidate(config_dir, project_id, expected_root=f".mcp-candidate-clones/{project_id}"):
+            raise _fail("POLICY_DENIED", "bundle candidate registration is unproven")
+        _require_tracked_files_match_head(candidate_root)
+        _require_managed_bundle_marker(
+            candidate_root, project=expected_source_project,
+            branch=expected_branch, head=expected_head_sha,
+        )
+        _enforce_delivery_guard(bundle_delivery_guard)
+        # Reobserve after the remote proof; never accept an open or changed worktree.
+        if (
+            _validate_candidate_root(candidate_root, candidates_root) != root_identity
+            or _status_state(candidate_root)[0]
+            or _equivalent_git(candidate_root, ["rev-parse", "--abbrev-ref", "HEAD"],
+                               "recheck bundle branch") != expected_branch
+            or _equivalent_git(candidate_root, ["rev-parse", "HEAD"],
+                               "recheck bundle HEAD") != expected_head_sha
+            or _candidate_has_active_evidence(candidate_root)
+        ):
+            raise _fail("WORKSPACE_CONTENDED", "bundle candidate changed during adoption")
+        _require_tracked_files_match_head(candidate_root)
+        _require_managed_bundle_marker(
+            candidate_root, project=expected_source_project,
+            branch=expected_branch, head=expected_head_sha,
+        )
     _enforce_reference_guard(reference_guard)
     return IdentityProof(
         source_project=expected_source_project,
         branch=expected_branch,
         head_sha=expected_head_sha,
         candidate_dir_name=project_id,
+        managed_bundle=managed_bundle,
     )
 
 
@@ -3241,6 +3330,7 @@ def adopt_candidate_lineage(
     config_dir: Path,
     journal_root: Path,
     reference_guard: Callable[[], None],
+    bundle_delivery_guard: Callable[[], None] | None = None,
 ) -> CandidateAdoptionReceipt:
     """Adopt one proven same-repository legacy candidate without deleting or registering it."""
     if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
@@ -3259,14 +3349,17 @@ def adopt_candidate_lineage(
     candidate_root = _candidate_clones_root(workspace_root) / project_id
     expected_registry_root = f".mcp-candidate-clones/{project_id}"
     tombstone_path, _tombstone_id = _cleanup_tombstone_path(journal_root, project_id)
-    if _read_cleanup_tombstone(tombstone_path) is not None:
-        raise _fail(
-            "WORKSPACE_CONTENDED",
-            "candidate cleanup transaction already exists; adoption is not allowed",
-            retryable=False,
-            details={"project_id": project_id, "recovery_action": "resume_candidate_cleanup"},
-        )
-    with _lineage_lock(workspace_root, expected_source_project, expected_branch):
+    with (
+        _lineage_lock(workspace_root, expected_source_project, expected_branch),
+        project_registry_mutation_lock(journal_root),
+    ):
+        if _read_cleanup_tombstone(tombstone_path) is not None:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate cleanup transaction already exists; adoption is not allowed",
+                retryable=False,
+                details={"project_id": project_id, "recovery_action": "resume_candidate_cleanup"},
+            )
         proof = _prove_candidate_identity_locked(
             project_id=project_id,
             expected_head_sha=expected_head_sha,
@@ -3274,7 +3367,9 @@ def adopt_candidate_lineage(
             expected_source_project=expected_source_project,
             workspace_root=workspace_root,
             source_root=source_root,
+            config_dir=config_dir,
             reference_guard=reference_guard,
+            bundle_delivery_guard=bundle_delivery_guard,
         )
         metadata_path = _metadata_path(candidate_root)
         if metadata_path.exists() or metadata_path.is_symlink():
@@ -3296,6 +3391,8 @@ def adopt_candidate_lineage(
             "lineage_reconstructed": True,
             "historical_provenance": {"kind": "unknown", "base_ref": None, "base_sha": None},
         }
+        if proof.managed_bundle:
+            metadata["recovery_mode"] = "delivered_managed_bundle"
         _write_metadata(metadata_path, metadata)
         return CandidateAdoptionReceipt(
             project_id=project_id,
