@@ -286,3 +286,189 @@ def test_recovery_refuses_live_writer_and_does_not_create_new_lock(incident):
     with pytest.raises(FileNotFoundError):
         recovery.observe(**args)
     assert not lock.exists()
+
+
+def _collection_args(args):
+    pins = {"receipt_sha256", "reflog_sha256", "lock_inode", "receipt_inode", "receipt_ctime_ns"}
+    return {key: value for key, value in args.items() if key not in pins}
+
+
+def test_operator_collection_cross_repository_matches_pinned_observation(cross_repository_incident):
+    args, receipt, lock, reflog = cross_repository_incident
+    before = [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock, reflog)]
+    pinned = recovery.observe(**args)
+    result = recovery.collect_and_observe(**_collection_args(args), attest_continuity=True)
+    assert result["pin_source"] == "operator_local_collection"
+    assert result["operator_continuity_attested"] is True
+    assert result["receipt_ctime_ns"] == str(receipt.stat().st_ctime_ns)
+    for field in ("state", "operation_key", "contract_sha256", "receipt_sha256",
+                  "reflog_sha256", "expected_head_sha", "observed_remote_sha",
+                  "writer_reference_separate", "expected_object_absent"):
+        assert result[field] == pinned[field]
+    assert result["authorizes_mutation"] is False
+    assert result["replay_allowed"] is False
+    assert [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock, reflog)] == before
+
+
+@pytest.mark.parametrize("damage", ["no_ack", "bad_key", "bad_sha", "bad_branch", "wrong_contract",
+                                    "dispatching", "missing_lock", "busy", "bad_reflog"])
+def test_operator_collection_preserves_fail_closed_contract(cross_repository_incident, damage):
+    args, receipt, lock, reflog = cross_repository_incident
+    call = {**_collection_args(args), "attest_continuity": True}
+    active = None
+    if damage == "no_ack":
+        call["attest_continuity"] = False
+    elif damage == "bad_key":
+        call["operation_key"] = "../foreign"
+    elif damage == "bad_sha":
+        call["writer_build"] = "--help"
+    elif damage == "bad_branch":
+        call["branch"] = "../foreign"
+    elif damage == "wrong_contract":
+        call["contract_json"] = "[]"
+    elif damage == "dispatching":
+        record = json.loads(receipt.read_bytes())
+        record.update(phase="dispatching", audit_intent_id="d" * 32)
+        receipt.write_text(json.dumps(record))
+    elif damage == "missing_lock":
+        lock.unlink()
+    elif damage == "busy":
+        active = lock.open("rb")
+        fcntl.flock(active.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif damage == "bad_reflog":
+        reflog.write_bytes(b"truncated")
+    saved = receipt.read_bytes()
+    try:
+        with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
+            recovery.collect_and_observe(**call)
+    finally:
+        if active is not None:
+            active.close()
+    assert receipt.read_bytes() == saved
+    if damage == "missing_lock":
+        assert not lock.exists()
+
+
+@pytest.mark.parametrize("damage", ["receipt", "reflog", "lock"])
+def test_operator_collection_rejects_changes_between_pin_and_observer(
+    cross_repository_incident, monkeypatch, damage,
+):
+    args, receipt, lock, reflog = cross_repository_incident
+    actual = recovery.observe
+
+    def change_then_observe(**kwargs):
+        if damage == "receipt":
+            receipt.write_bytes(receipt.read_bytes() + b"\n")
+        elif damage == "reflog":
+            reflog.write_bytes(reflog.read_bytes() + b"\n")
+        else:
+            lock.rename(lock.with_suffix(".old"))
+            lock.touch(mode=0o600)
+        return actual(**kwargs)
+
+    monkeypatch.setattr(recovery, "observe", change_then_observe)
+    with pytest.raises(recovery.RecoveryRefused):
+        recovery.collect_and_observe(**_collection_args(args), attest_continuity=True)
+
+
+def _remote_args(args):
+    return {key: value for key, value in _collection_args(args).items()
+            if key != "journal_root"}
+
+
+def test_split_evidence_never_needs_private_journal_access(cross_repository_incident):
+    import asyncio
+
+    from app import gitea_verified_push_journal as journal
+
+    args, receipt, lock, reflog = cross_repository_incident
+
+    async def never_invoke(_before_dispatch):
+        pytest.fail("read-only recovery evidence started a mutation")
+
+    record = json.loads(receipt.read_bytes())
+    request = {
+        "root": args["journal_root"], "operation_key": args["operation_key"],
+        "actor": record["actor"], "contract": json.loads(args["contract_json"]),
+        "expected_head_sha": args["head"], "receipt_only": True, "invoke": never_invoke,
+    }
+    before = asyncio.run(journal.verified_push_with_receipt(**request))["pre_dispatch_evidence"]
+    assert before["state"] == "locked_started_snapshot"
+    # The Gitea operator does not have the journal mounted at all.
+    root = args["journal_root"]
+    hidden = root.with_name("unmounted-journal")
+    root.rename(hidden)
+    try:
+        remote = recovery.observe_remote_only(**_remote_args(args), attest_continuity=True)
+    finally:
+        hidden.rename(root)
+    after = asyncio.run(journal.verified_push_with_receipt(**request))["pre_dispatch_evidence"]
+    assert before == after
+    assert remote["state"] == "remote_pre_dispatch_evidence_verified"
+    assert remote["journal_evidence_verified"] is False
+    assert remote["contract_sha256"] == before["contract_sha256"]
+    assert remote["expected_head_sha"] == before["expected_head_sha"]
+    assert remote["reflog_sha256"] == hashlib.sha256(reflog.read_bytes()).hexdigest()
+    assert remote["expected_object_absent"] is True
+    assert not remote["authorizes_mutation"] and not remote["replay_allowed"]
+    assert not before["authorizes_mutation"] and not after["replay_allowed"]
+    assert receipt.exists() and lock.exists()
+
+
+@pytest.mark.parametrize("damage", ["no_ack", "changed_ref", "present", "missing_log", "symlink_log"])
+def test_remote_only_rejects_unqualified_git_evidence(cross_repository_incident, damage):
+    args, _, _, reflog = cross_repository_incident
+    call = {**_remote_args(args), "attest_continuity": True}
+    if damage == "no_ack":
+        call["attest_continuity"] = False
+    elif damage == "changed_ref":
+        _git(args["repo"], "update-ref", "-d", "refs/heads/" + args["branch"])
+    elif damage == "present":
+        oid = _git(args["repo"], "hash-object", "-w", "--stdin", data=b"present target")
+        call["head"] = oid
+        contract = json.loads(call["contract_json"])
+        contract[5] = oid
+        call["contract_json"] = json.dumps(contract)
+    elif damage == "missing_log":
+        reflog.unlink()
+    elif damage == "symlink_log":
+        alias = reflog.with_suffix(".original")
+        reflog.rename(alias)
+        reflog.symlink_to(alias)
+    with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
+        recovery.observe_remote_only(**call)
+
+
+@pytest.mark.parametrize("mode", ["explicit", "collect", "remote", "mixed", "no_ack"])
+def test_operator_cli_modes_are_explicit_and_never_grant_replay(
+    cross_repository_incident, monkeypatch, capsys, mode,
+):
+    args, _, _, _ = cross_repository_incident
+    if mode == "explicit":
+        values = args
+        flags = []
+    elif mode == "remote":
+        values = _remote_args(args)
+        flags = ["--remote-only", "--attest-continuity"]
+    else:
+        values = _collection_args(args)
+        flags = ["--collect-pins"]
+        if mode != "no_ack":
+            flags.append("--attest-continuity")
+        if mode == "mixed":
+            flags.extend(["--lock-inode", str(args["lock_inode"])])
+    argv = ["verified_push_pre_dispatch_recovery.py", *flags]
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), str(value)])
+    monkeypatch.setattr("sys.argv", argv)
+    status = recovery.main()
+    payload = json.loads(capsys.readouterr().out)
+    if mode in {"mixed", "no_ack"}:
+        assert status == 2 and payload["state"] == "refused"
+    else:
+        assert status == 0
+        assert payload["replay_allowed"] is False
+        assert payload["state"] in {
+            "pre_dispatch_recovery_evidence_verified", "remote_pre_dispatch_evidence_verified",
+        }
+    assert payload["authorizes_mutation"] is False

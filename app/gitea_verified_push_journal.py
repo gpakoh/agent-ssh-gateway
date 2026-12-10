@@ -8,6 +8,8 @@ Only the trusted server's existing private audit volume is used.
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -150,6 +152,103 @@ def _read(root: Path, key: str) -> dict[str, Any] | None:
         raise _unavailable() from exc
 
 
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+        info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _safe_evidence_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+        and info.st_nlink == 1 and not info.st_mode & 0o077
+    )
+
+
+def _pre_dispatch_snapshot(
+    root: Path, key: str, old: dict[str, Any],
+) -> dict[str, Any]:
+    """Observe only an already authenticated, exact started receipt.
+
+    Take the existing writer lock, never create it. Anchor both reads to
+    one directory descriptor; recheck all identities before releasing the
+    lock. This does not attest historical continuity or remote nonmutation.
+    """
+    unavailable = {
+        "state": "unavailable", "authorizes_mutation": False, "replay_allowed": False,
+    }
+    directory_fd: int | None = None
+    lock_fd: int | None = None
+    receipt_fd: int | None = None
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        directory = os.fstat(directory_fd)
+        if directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+            return unavailable
+        name = digest(key)
+        lock_name, receipt_name = name + ".lock", name + ".json"
+        lock_fd = os.open(lock_name, flags, dir_fd=directory_fd)
+        lock = os.fstat(lock_fd)
+        if not _safe_evidence_file(lock):
+            return unavailable
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        receipt_fd = os.open(receipt_name, flags, dir_fd=directory_fd)
+        receipt = os.fstat(receipt_fd)
+        if not _safe_evidence_file(receipt) or receipt.st_size > _MAX_BYTES:
+            return unavailable
+        # A regular-file read may be short; keep the original hard bound.
+        raw = bytearray()
+        while len(raw) <= _MAX_BYTES:
+            chunk = os.read(receipt_fd, _MAX_BYTES + 1 - len(raw))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if len(raw) != receipt.st_size:
+            return unavailable
+        # Compare canonical JSON rather than Python dict equality (True == 1).
+        # The original record has already passed _read and _binding.
+        if json.dumps(json.loads(raw), sort_keys=True, allow_nan=False) != json.dumps(
+            old, sort_keys=True, allow_nan=False,
+        ):
+            return unavailable
+        if any((
+            _file_identity(os.fstat(receipt_fd)) != _file_identity(receipt),
+            _file_identity(os.stat(receipt_name, dir_fd=directory_fd, follow_symlinks=False))
+            != _file_identity(receipt),
+            _file_identity(os.stat(lock_name, dir_fd=directory_fd, follow_symlinks=False))
+            != _file_identity(lock),
+            _file_identity(os.fstat(lock_fd)) != _file_identity(lock),
+            _file_identity(root.lstat()) != _file_identity(directory),
+        )):
+            return unavailable
+        # Decimal strings survive JSON/JavaScript round trips without losing
+        # precision (nanosecond timestamps exceed the safe integer range).
+        return {
+            "state": "locked_started_snapshot",
+            "contract_sha256": old["contract_sha256"],
+            "expected_head_sha": old["expected_head_sha"],
+            "receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            "receipt_inode": str(receipt.st_ino),
+            "receipt_ctime_ns": str(receipt.st_ctime_ns),
+            "lock_inode": str(lock.st_ino),
+            "lock_ctime_ns": str(lock.st_ctime_ns),
+            "journal_inode": str(directory.st_ino),
+            "journal_device": str(directory.st_dev),
+            "atomic_with_receipt": True,
+            "authorizes_mutation": False,
+            "replay_allowed": False,
+            "current_remote_state_verified": False,
+        }
+    except (OSError, ValueError, TypeError):
+        return unavailable
+    finally:
+        for fd in (receipt_fd, lock_fd, directory_fd):
+            if fd is not None:
+                os.close(fd)
+
+
 def _binding(record: dict[str, Any], actor: str, contract_sha: str) -> None:
     if record["actor"] != actor:
         raise PushJournalError("AUTH_ERROR", "Verified push operation belongs to another caller")
@@ -250,6 +349,10 @@ async def verified_push_with_receipt(
                 "scope": "local_exclusive_writer_lock_inode",
                 "atomic_with_receipt": False,
             }
+            if old["phase"] == "started":
+                if old["expected_head_sha"] != expected_head_sha:
+                    raise _unavailable()
+                view["pre_dispatch_evidence"] = _pre_dispatch_snapshot(root, operation_key, old)
         return view
 
     try:

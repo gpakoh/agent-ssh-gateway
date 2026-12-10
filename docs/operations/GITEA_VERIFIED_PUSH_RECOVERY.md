@@ -185,6 +185,85 @@ no-mutation adjudication in place of the missing original terminal receipt
 requires an explicitly approved recovery contract; do not self-authorize
 an exception using this output.
 
+### Separate Gateway and Gitea operator evidence
+
+For an exact authenticated `receipt_only=true` request in `started`, the
+Gateway additionally returns `pre_dispatch_evidence`. A successful
+`locked_started_snapshot` is sampled while holding the existing **exclusive**
+writer lock, with the original caller, contract and expected HEAD already
+validated. The reader opens the private directory and existing files
+read-only, refuses aliases, unsafe modes/links, contention and changes, then
+rechecks descriptor/path identities. The result contains only the receipt
+SHA-256, exact contract/head, lock/receipt inodes and ctime, and journal
+device/inode. Integers used as identity pins are decimal strings so that a
+JSON/JavaScript round trip cannot round nanoseconds. It never returns the
+raw receipt, actor fingerprint, filesystem paths or arbitrary journal data.
+
+A missing, contended or changed snapshot reports `unavailable`. The legacy
+`operation_lock_observation` is still a separate non-atomic sample; use the
+new snapshot for pinning only. No snapshot is emitted for terminal or
+dispatching records. A successful snapshot still has
+`current_remote_state_verified=false`, `authorizes_mutation=false`,
+`replay_allowed=false`; it neither attests historical storage continuity
+nor certifies remote nonapplication.
+
+When the Gateway journal and Gitea storage are administered separately,
+the operator does **not** need to expose either private store to the other
+service or to the agent:
+
+1. Obtain the exact caller-bound `locked_started_snapshot` through the
+   original key and contract. Retain the full structured result.
+2. On the authorized Gitea host, use the reviewed offline script with
+   `--remote-only --attest-continuity`, the exact normalized contract,
+   operation key, previous/head/ref and the independently established
+   writer/observed builds. Pass the canonical target and writer bare
+   repositories. The flag is the operator's attestation of actual
+   historical deployment and storage continuity, not an automatic proof.
+   The script checks complete continuous branch reflog, unchanged exact
+   ref, absent expected object and both qualified writer tuples. It
+   neither needs nor accepts `--journal-root` or any journal pin in this
+   mode. The result is **remote evidence only**, with
+   `journal_evidence_verified=false`.
+3. Obtain a fresh caller-bound snapshot with the same original key and
+   contract. Require both successful snapshots to match **all** identity
+   pins, and the Git observation to match the exact contract SHA, original
+   operation key and expected head/ref/base. If any evidence differs,
+   is unavailable, or operator continuity cannot be established, HOLD.
+4. Record the two snapshots and the Git observation in the existing
+   incident for independent, explicit operator adjudication. This
+   split observation is not a single cross-service transaction. It is
+   not an original terminal receipt, does not authorize replay and does
+   not change the original key or any ref. Do not select a replacement key
+   until the existing recovery approval gate has accepted this exact
+   incident.
+
+For an authorized host operator who already has access to both private
+stores, `--collect-pins --attest-continuity` collects the exact receipt,
+lock and reflog pins using the existing filesystem permissions, then
+re-acquires the same writer lock through the strict observer to verify
+the pins and complete original proof. It refuses mixed explicit/collected
+pins, unknown writer protocol, a changed identity or missing evidence.
+It creates no files, changes no modes, emits no raw data and grants
+no authority. The original explicit-pin invocation remains supported.
+
+Example (run the reviewed script from the merged Gateway revision; all
+paths/builds must be independently verified by the authorized operator):
+
+```sh
+python3 scripts/verified_push_pre_dispatch_recovery.py \
+  --remote-only --attest-continuity \
+  --repo "$TARGET_BARE_REPO" --writer-repo "$GATEWAY_BARE_REPO" \
+  --operation-key "$ORIGINAL_KEY" --contract-json "$EXACT_CONTRACT_JSON" \
+  --branch "$FEATURE_BRANCH" --previous "$ORIGINAL_REMOTE_SHA" \
+  --head "$EXPECTED_HEAD_SHA" --writer-build "$ORIGINAL_WRITER_BUILD" \
+  --observed-build "$OBSERVED_GATEWAY_BUILD"
+```
+
+For joint authorized-host collection replace `--remote-only` with
+`--collect-pins --journal-root "$PRIVATE_JOURNAL_ROOT"`. Never mount
+private storage into untrusted PR CI, expose a raw receipt, change
+permissions, or substitute API absence for the authoritative Git check.
+
 Keep journal records as recovery evidence; there is no automatic expiry
 or receipt-deletion operation. This is a caller-bound observation journal,
 not an atomic Gitea receive-pack transaction. Legacy unkeyed requests
