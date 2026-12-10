@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
+from scripts import private_mcp_network_preflight as preflight
 from scripts.private_mcp_network_preflight import (
     NETWORK_VERIFIED_ENV,
     PROFILE_ENV,
@@ -16,6 +18,7 @@ from scripts.private_mcp_network_preflight import (
     resolve_private_client_profile,
     validate_network,
 )
+from scripts.private_mcp_route_probe import verify_routes
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ipaddress.IPv4Address("192.168.56.20")
@@ -261,3 +264,202 @@ printf 'ROLLBACK=%s\\nOWNER=%s\\n' "$COMPOSE" "$PRIVATE_MCP_TARGET_OWNER"
         f"DEPLOY=fake-compose -f docker/{expected_overlay}",
         f"ROLLBACK={expected_rollback}", f"OWNER={rollback_owner}",
     ]
+
+
+@pytest.fixture
+def internal_default_ipam():
+    # Real shape observed on Docker 26.1.5 after an internal macvlan
+    # allocated the first usable address in IPAM, but not to its endpoint.
+    network = {
+        "Name": "existing-private", "Id": "a" * 64, "Driver": "macvlan",
+        "Internal": True, "EnableIPv6": False, "Options": {"parent": "eth2"},
+        "IPAM": {"Driver": "default", "Options": {}, "Config": [{
+            "Subnet": "10.10.20.0/29", "Gateway": "10.10.20.1",
+            "AuxiliaryAddresses": {"windows": "10.10.20.2"},
+        }]},
+        "Containers": {"b" * 64: {
+            "Name": "mcp-oauth", "EndpointID": "c" * 64,
+            "MacAddress": "02:42:0a:0a:14:03",
+            "IPv4Address": "10.10.20.3/29", "IPv6Address": "",
+        }},
+    }
+    return network, ipaddress.IPv4Address("10.10.20.3"), {ipaddress.IPv4Address("10.10.20.2")}
+
+
+def test_internal_default_ipam_reservation_requires_exact_live_endpoint_proof(internal_default_ipam):
+    network, server, peers = internal_default_ipam
+    calls = []
+
+    def probe(observed_network, container_id, endpoint, interface):
+        calls.append((observed_network, container_id, endpoint, interface))
+
+    assert validate_network(
+        network, "existing-private", server, peers, shared=True, endpoint_probe=probe,
+    ) == "mcp-oauth"
+    assert calls == [(network, "b" * 64, network["Containers"]["b" * 64],
+                      ipaddress.IPv4Interface("10.10.20.3/29"))]
+    with pytest.raises(ValueError, match="endpoint.*proof"):
+        validate_network(network, "existing-private", server, peers, shared=True)
+
+
+@pytest.mark.parametrize("damage", [
+    "external", "other_driver", "other_gateway", "extra_subnet", "ipv6", "no_parent",
+    "unreserved_peer", "gateway_is_peer", "gateway_is_server", "empty", "wrong_owner",
+    "foreign_endpoint", "prefix", "endpoint_ipv6",
+])
+def test_internal_reservation_never_waives_existing_security_fences(internal_default_ipam, damage):
+    network, server, peers = internal_default_ipam
+    item = network["IPAM"]["Config"][0]
+    endpoint = network["Containers"]["b" * 64]
+    if damage == "external":
+        network["Internal"] = False
+    elif damage == "other_driver":
+        network["IPAM"]["Driver"] = "custom"
+    elif damage == "other_gateway":
+        item["Gateway"] = "10.10.20.4"
+    elif damage == "extra_subnet":
+        network["IPAM"]["Config"].append({"Subnet": "10.10.21.0/29"})
+    elif damage == "ipv6":
+        network["EnableIPv6"] = True
+    elif damage == "no_parent":
+        network["Options"] = {}
+    elif damage == "unreserved_peer":
+        item["AuxiliaryAddresses"] = {}
+    elif damage == "gateway_is_peer":
+        item["Gateway"] = "10.10.20.2"
+    elif damage == "gateway_is_server":
+        item["Gateway"] = "10.10.20.3"
+    elif damage == "empty":
+        network["Containers"] = {}
+    elif damage == "wrong_owner":
+        endpoint["Name"] = "mcp-server"
+    elif damage == "foreign_endpoint":
+        network["Containers"]["d" * 64] = {"Name": "foreign", "IPv4Address": "10.10.20.4/29"}
+    elif damage == "prefix":
+        endpoint["IPv4Address"] = "10.10.20.3/24"
+    else:
+        endpoint["IPv6Address"] = "fd00::3/64"
+    with pytest.raises(ValueError):
+        validate_network(
+            network, "existing-private", server, peers, shared=True,
+            endpoint_probe=lambda *_: pytest.fail("unsafe network reached endpoint probe"),
+        )
+
+
+@pytest.fixture
+def endpoint_observation(internal_default_ipam):
+    network, server, peers = internal_default_ipam
+    attachment = {
+        "NetworkID": network["Id"], "EndpointID": "c" * 64,
+        "IPAddress": str(server), "IPPrefixLen": 29, "MacAddress": "02:42:0a:0a:14:03",
+        "Gateway": "", "IPv6Gateway": "", "GlobalIPv6Address": "",
+    }
+    observed = ["b" * 64, "/mcp-oauth", True, "2026-12-10T19:07:19Z", {
+        "existing-private": attachment,
+    }]
+    return network, server, peers, observed
+
+
+@pytest.mark.parametrize("damage", [
+    "none", "gateway", "missing_gateway", "ipv6_gateway", "wrong_endpoint",
+    "wrong_mac", "wrong_network", "wrong_prefix", "not_running", "wrong_id",
+    "no_receipt", "container_drift", "network_drift", "timeout",
+])
+def test_existing_endpoint_probe_is_bound_and_fails_closed(endpoint_observation, monkeypatch, damage):
+    network, server, peers, observed = endpoint_observation
+    attachment = observed[4]["existing-private"]
+    if damage == "gateway":
+        attachment["Gateway"] = "10.10.20.1"
+    elif damage == "missing_gateway":
+        attachment.pop("Gateway")
+    elif damage == "ipv6_gateway":
+        attachment["IPv6Gateway"] = "fd00::1"
+    elif damage == "wrong_endpoint":
+        attachment["EndpointID"] = "d" * 64
+    elif damage == "wrong_mac":
+        attachment["MacAddress"] = "02:42:0a:0a:14:04"
+    elif damage == "wrong_network":
+        attachment["NetworkID"] = "d" * 64
+    elif damage == "wrong_prefix":
+        attachment["IPPrefixLen"] = 24
+    elif damage == "not_running":
+        observed[2] = False
+    elif damage == "wrong_id":
+        observed[0] = "d" * 64
+    calls = []
+
+    def docker(argv, *, source=None):
+        calls.append(argv)
+        if argv[1:3] == ["container", "inspect"]:
+            assert argv[-1] == "b" * 64
+            assert source is None
+            if len(calls) > 1 and damage == "container_drift":
+                return json.dumps([*observed[:3], "changed", observed[4]])
+            return json.dumps(observed)
+        if argv[1] == "exec":
+            assert argv[2:] == ["-i", "b" * 64, "python3", "-", "10.10.20.3/29",
+                                "02:42:0a:0a:14:03"]
+            assert source == (ROOT / "scripts" / "private_mcp_route_probe.py").read_text()
+            if damage == "timeout":
+                raise subprocess.TimeoutExpired(argv, 15)
+            return "" if damage == "no_receipt" else "private MCP endpoint route proof: OK\n"
+        assert argv == ["docker", "network", "inspect", "existing-private"]
+        return json.dumps([{**network, "Id": "d" * 64}] if damage == "network_drift" else [network])
+
+    monkeypatch.setattr(preflight, "_docker_output", docker)
+    args = (network, "existing-private", server, peers)
+    if damage == "none":
+        assert validate_network(
+            *args, shared=True, endpoint_probe=preflight._verify_existing_endpoint_route,
+        ) == "mcp-oauth"
+        assert len(calls) == 4
+    else:
+        with pytest.raises((ValueError, subprocess.TimeoutExpired)):
+            validate_network(
+                *args, shared=True, endpoint_probe=preflight._verify_existing_endpoint_route,
+            )
+        if damage not in {"no_receipt", "container_drift", "network_drift", "timeout"}:
+            assert len(calls) == 1
+
+
+_IPV4_ROUTES = (
+    "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+    "eth0 00000000 010013AC 0003 0 0 0 00000000 0 0 0\n"
+    "eth1 00140A0A 00000000 0001 0 0 0 F8FFFFFF 0 0 0\n"
+    "eth0 000013AC 00000000 0001 0 0 0 0000FFFF 0 0 0\n"
+    "eth2 004916AC 00000000 0001 0 0 0 00FFFFFF 0 0 0\n"
+)
+_IPV6_ROUTES = (
+    "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+    "00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n"
+)
+
+
+@pytest.mark.parametrize("damage", [
+    "none", "default_private", "gateway_private", "nonconnected_private", "wrong_mask",
+    "missing", "duplicate", "ipv6_private", "malformed",
+])
+def test_kernel_route_proof_qualifies_real_route_shape(damage):
+    ipv4, ipv6 = _IPV4_ROUTES, _IPV6_ROUTES
+    row = "eth1 00140A0A 00000000 0001 0 0 0 F8FFFFFF 0 0 0\n"
+    if damage == "default_private":
+        ipv4 += "eth1 00000000 01140A0A 0003 0 0 0 00000000 0 0 0\n"
+    elif damage == "gateway_private":
+        ipv4 = ipv4.replace(row, row.replace("00000000 0001", "01140A0A 0003"))
+    elif damage == "nonconnected_private":
+        ipv4 += row.replace("00140A0A", "00150A0A")
+    elif damage == "wrong_mask":
+        ipv4 = ipv4.replace("F8FFFFFF", "00FFFFFF")
+    elif damage == "missing":
+        ipv4 = ipv4.replace(row, "")
+    elif damage == "duplicate":
+        ipv4 += row
+    elif damage == "ipv6_private":
+        ipv6 = ipv6.replace(" lo", " eth1")
+    elif damage == "malformed":
+        ipv4 += "eth1 broken\n"
+    if damage == "none":
+        verify_routes(ipv4, ipv6, "eth1", ipaddress.IPv4Interface("10.10.20.3/29"))
+    else:
+        with pytest.raises(ValueError):
+            verify_routes(ipv4, ipv6, "eth1", ipaddress.IPv4Interface("10.10.20.3/29"))
