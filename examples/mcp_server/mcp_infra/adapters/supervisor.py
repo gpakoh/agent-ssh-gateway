@@ -84,6 +84,7 @@ from examples.mcp_server.supervisor_integration import (
     integrate_file,
     recover_pending,
 )
+from examples.mcp_server.verifier_retention import inventory_verifier_retention
 
 logger = logging.getLogger(__name__)
 
@@ -1105,6 +1106,42 @@ async def candidate_adopt(
         fn=_run,
         success_text="Adopted candidate lineage.",
     )
+
+
+def candidate_verifier_retention_inventory(
+    source_project: str,
+    max_rows: int = 50,
+    after_project_id: str | None = None,
+) -> dict[str, Any]:
+    """Observe historical generated verifier roots for one registered source.
+
+    Read-only, bounded non-atomic review queue. Does not grant deletion
+    authority, attest delivery, lock quiescence or calculate freed bytes.
+    Replay only through normal guarded candidate_cleanup with fresh proof.
+    Pagination uses a lexicographic project ID cursor, not a mutation lease.
+    """
+    tool = "candidate_verifier_retention_inventory"
+
+    def _run() -> dict[str, Any]:
+        try:
+            source, _root = _resolve_project(source_project)
+            config_dir = _resolve_registry_config_dir()
+            journal_root = _journal_root_for_project("workspace-registry", config_dir)
+        except _ProjectResolutionError:
+            return tool_error(tool=tool, code="PROJECT_NOT_FOUND", message="Source project unavailable.")
+        except ValueError:
+            return tool_error(tool=tool, code="INVALID_INPUT", message="Registry configuration unavailable.")
+        try:
+            result = inventory_verifier_retention(
+                config_dir=config_dir, journal_root=journal_root, source_project=source,
+                max_rows=max_rows, after_project_id=after_project_id,
+            )
+        except ValueError:
+            return tool_error(tool=tool, code="INVALID_INPUT", message="Invalid inventory request.")
+        return tool_success(tool=tool, result=result, success_text="Observed historical verifier roots.")
+
+    return run_tool(tool=tool, title="Observe historical verifier roots", fn=_run,
+                    success_text="Observed historical verifier roots.")
 
 
 async def candidate_cleanup_abort_legacy_prepared(
@@ -2781,6 +2818,9 @@ def register_all() -> None:
             candidate_cleanup_abort_legacy_prepared
         )
     )
+    register_tool("candidate_verifier_retention_inventory")(
+        instrumented("candidate_verifier_retention_inventory")(candidate_verifier_retention_inventory)
+    )
     register_tool("candidate_orphan_finalize")(
         instrumented("candidate_orphan_finalize")(candidate_orphan_finalize)
     )
@@ -2802,5 +2842,6 @@ __all__ = [
     "candidate_preserve_delivery_plan",
     "candidate_discard_untracked_files",
     "candidate_cleanup_abort_legacy_prepared",
+    "candidate_verifier_retention_inventory",
     "candidate_orphan_finalize",
 ]
