@@ -175,6 +175,61 @@ artifacts, eliminate symlink risks or claim protection against arbitrary
 same-UID writers. Additional metadata scans and one-time migration costs
 must be measured; the existing persistent lock is never removed.
 
+## Offline hash-pinned wheelhouse qualification (#1133)
+
+The next artifact boundary is the existing immutable verifier image (or a
+separately proven read-only mount), not a new writable shared volume. The
+internal verifier_wheelhouse module binds a trusted producer's effective
+input digest, resolved requirements, exact wheel index, runtime/base image,
+Python ABI/platform/runtime digest, installer digest, selected extras/groups,
+trust domain and fixed offline copy policy into a deterministic SHA-256 key.
+The base image digest is the image before artifact publication; the final
+image digest must be attested separately to avoid a circular build identity.
+The key cannot prove that the producer actually observed all effective inputs.
+
+The plan accepts only a fully resolved flat set of exact version pins and
+SHA-256 hashes, rejects duplicates, includes, URLs, markers and editable
+installs, and passes the exact checked manifest bytes to uv via stdin.
+A fresh private venv is created with no-cache, offline and no-config;
+installation additionally uses no-index, wheel-only, require-hashes and
+copy. There is no shared mutable venv or persistent interpreter cache.
+The trusted caller still has to establish a read-only artifact boundary,
+private scratch and a sanitized environment. This is an internal
+qualification primitive, not an enabled production consumer or publisher.
+
+Initial native executor qualification on 2026-12-10, job
+d09dbac1-e591-4b51-a7af-920084632196, used two local fixture wheels including
+one transitive dependency, an exact hash-pinned manifest and ten fresh
+venvs. Every installed payload had a separate regular-file inode; writing
+one venv left the wheelhouse and the other live venv unchanged. The
+wheelhouse occupied 671,744 allocated bytes, the deliberately empty
+persistent cache directory stayed at 4,096 bytes (zero new entries), and
+transient scratch was empty after normal exit. Install elapsed times
+ranged from 522 to 1,018 ms. Missing a transitive pin or replacing a wheel
+with a different valid ZIP under the same name/version was refused.
+These timings are for venv creation plus wheel installation, not the
+whole verifier invocation, and cannot be compared directly to earlier
+runner elapsed times. This fixture uses test-owned directories and
+does not simulate a kernel-enforced read-only boundary.
+
+The follow-up native execution of the identity-bound stdin plan (job
+483e46fc-62f0-4148-acdb-e753ad31023a) passed all 31 contract and native
+scenarios. Ten installs retained the exact same allocation and refusal
+results; installation elapsed 230–273 ms in this observation. Key changes
+for trust, dependency inputs, requirements, wheel index, runtime, base
+image, installer and selected groups/extras were tested independently.
+The fixture uses a synthetic base-image identity; it is not an OCI
+attestation or a controlled performance comparison.
+
+Remaining gates: a trusted lock-to-wheel producer with effective input
+and wheel index verification, image publication/admission and actual
+runtime/trust verification; editable project installation remains a
+separate operation. No automatic fallback from a corrupted matched
+artifact to an unverified online install. Qualify real isolated container
+consumption, concurrent publication and restart, production dependency
+graphs, and full registered-candidate terminal cycles before enabling
+reuse in production. No global cache deletion or physical savings claim.
+
 ## Rollout and existing history
 
 Before enabling the new lifecycle on the real shared volume, drain prior

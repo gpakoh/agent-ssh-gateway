@@ -1488,6 +1488,178 @@ def test_real_uv_cross_checkout_wheel_reuse(
             }, sort_keys=True))
 
 
+def test_real_uv_hash_pinned_wheelhouse_without_persistent_cache(
+    tmp_path, capsys,
+):
+    """Qualify the offline consumer primitive before adding a trusted image producer."""
+    import hashlib
+    import json
+    import subprocess
+    import time
+    import zipfile
+    from dataclasses import replace
+
+    from examples.mcp_server.verifier_wheelhouse import (
+        WheelhouseIdentity,
+        build_offline_install_plan,
+    )
+
+    uv_path = shutil.which("uv")
+    if uv_path is None:
+        pytest.skip("actual uv executable required")
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    cache = tmp_path / "persistent-uv-cache"
+    cache.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    payload = b"immutable-dependency" * 32768
+    records = []
+    for name in ("wheelhouse_dependency", "wheelhouse_consumer"):
+        wheel = wheelhouse / f"{name}-1.0-py3-none-any.whl"
+        dist = f"{name}-1.0.dist-info"
+        metadata = f"Metadata-Version: 2.1\nName: {name.replace('_', '-')}\nVersion: 1.0\n"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            if name == "wheelhouse_consumer":
+                metadata += "Requires-Dist: wheelhouse-dependency==1.0\n"
+                archive.writestr(
+                    f"{name}.py",
+                    "from wheelhouse_dependency import VALUE\n",
+                )
+            else:
+                archive.writestr(f"{name}.py", "VALUE = 'WHEELHOUSE_OK'\n")
+                archive.writestr("wheelhouse_payload.bin", payload)
+            archive.writestr(f"{dist}/METADATA", metadata)
+            archive.writestr(
+                f"{dist}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            archive.writestr(f"{dist}/RECORD", "")
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        records.append(f"{name.replace('_', '-')}==1.0 --hash=sha256:{digest}\n")
+    requirements = wheelhouse / "requirements.txt"
+    requirements.write_text("".join(records))
+    expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheelhouse.iterdir()}
+
+    # Fixture-only descriptor; the real producer must attest the base
+    # image, complete dependency inputs and runtime. Never publish this key.
+    identity = WheelhouseIdentity(
+        trust_domain="fixture:no-production",
+        effective_inputs_sha256=expected["requirements.txt"],
+        requirements_sha256=expected["requirements.txt"],
+        wheel_index_sha256=hashlib.sha256(
+            json.dumps(expected, sort_keys=True).encode("ascii")
+        ).hexdigest(),
+        base_image_sha256="0" * 64,
+        python_runtime_sha256=hashlib.sha256(sys.version.encode()).hexdigest(),
+        installer_sha256=hashlib.sha256(Path(uv_path).read_bytes()).hexdigest(),
+        selection=(),
+    )
+    expected_key = identity.key()
+
+    # The fixture directory belongs to the test UID. Mode bits are not a
+    # security boundary; production must mount the artifact read-only.
+    # No production cache, network, or privileged mount is involved.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("UV_", "PIP_"))
+        and key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
+    }
+    env.update(
+        UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        UV_CACHE_DIR=str(cache), TMPDIR=str(scratch),
+    )
+
+    def call(args, *, content=None):
+        return subprocess.run(
+            args, env=env, input=content, text=True, capture_output=True,
+            timeout=30, check=False,
+        )
+
+    def install(root, *, manifest=requirements):
+        content = manifest.read_bytes()
+        selected = identity if manifest == requirements else replace(
+            identity, requirements_sha256=hashlib.sha256(content).hexdigest(),
+        )
+        plan = build_offline_install_plan(
+            uv=Path(uv_path), python=Path(sys.executable),
+            wheelhouse=wheelhouse, destination=root, content=content,
+            identity=selected,
+            expected_key=expected_key if manifest == requirements else selected.key(),
+        )
+        created = call(plan.create_argv)
+        assert created.returncode == 0, created.stdout + created.stderr
+        return call(plan.install_argv, content=plan.requirements.decode("ascii"))
+
+    def snapshot():
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheelhouse.iterdir()}
+
+    def allocated(root):
+        return sum(p.lstat().st_blocks * 512 for p in (root, *root.rglob("*")))
+
+    roots = []
+    timings = []
+    cache_before = allocated(cache)
+    artifact_before = allocated(wheelhouse)
+    for index in range(10):
+        root = tmp_path / f"environment-{index}"
+        started = time.monotonic_ns()
+        result = install(root)
+        timings.append((time.monotonic_ns() - started) // 1_000_000)
+        assert result.returncode == 0, result.stdout + result.stderr
+        checked = call([str(root / "bin/python3"), "-I", "-c",
+                        "import wheelhouse_consumer; print(wheelhouse_consumer.VALUE)"])
+        assert checked.returncode == 0, checked.stdout + checked.stderr
+        assert checked.stdout.strip() == "WHEELHOUSE_OK"
+        installed, = root.rglob("wheelhouse_payload.bin")
+        assert installed.stat().st_nlink == 1
+        assert installed.read_bytes() == payload
+        installed.write_bytes(b"private-mutation")
+        assert snapshot() == expected
+        roots.append(root)
+        if index > 0:
+            previous, = roots[-2].rglob("wheelhouse_payload.bin")
+            assert previous.read_bytes() == b"private-mutation"
+            assert previous.stat().st_ino != installed.stat().st_ino
+            shutil.rmtree(roots[-2])
+        assert not list(cache.iterdir()), "no-cache must not retain interpreter metadata"
+        assert not list(scratch.iterdir()), "uv transient cache must be removed after normal exit"
+    shutil.rmtree(roots[-1])
+    assert allocated(cache) == cache_before
+    assert allocated(wheelhouse) == artifact_before
+
+    # Missing transitive pin cannot fall back to a live index or sdist.
+    incomplete = tmp_path / "incomplete.txt"
+    incomplete.write_text(records[1])
+    result = install(tmp_path / "incomplete-env", manifest=incomplete)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert not list((tmp_path / "incomplete-env").rglob("wheelhouse_consumer.py"))
+
+    # A different valid wheel with the same filename/version must not be
+    # admitted under the old hash. Test valid ZIP replacement, not just
+    # malformed archive handling.
+    wheel = wheelhouse / "wheelhouse_dependency-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("tampered.txt", b"changed")
+    assert snapshot() != expected
+    result = install(tmp_path / "tampered-env")
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "hash" in result.stderr.lower(), result.stdout + result.stderr
+    assert not list((tmp_path / "tampered-env").rglob("wheelhouse_payload.bin"))
+    assert not list(cache.iterdir())
+    assert not list(scratch.iterdir())
+
+    with capsys.disabled():
+        print("VERIFIER_WHEELHOUSE_NO_CACHE " + json.dumps({
+            "cycles": len(timings),
+            "install_ms": timings,
+            "artifact_allocated_bytes": artifact_before,
+            "persistent_cache_before": cache_before,
+            "persistent_cache_after": allocated(cache),
+            "missing_transitive_pin_refused": True,
+            "tampered_wheel_refused": True,
+        }, sort_keys=True))
+
+
 @pytest.mark.parametrize("directive", ["-r", "--requirement", "-c", "--constraint"])
 def test_real_uv_requirements_include_change_invalidates_cached_environment(
     tmp_path, trusted_verifier_root, directive,
