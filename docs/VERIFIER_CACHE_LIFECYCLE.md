@@ -358,6 +358,32 @@ publication/consumption and measure actual allocation under the existing
 Docker/SSH boundary before enabling it. Do not add a per-candidate
 wheelhouse, shared writable venv or additional persistent cache.
 
+## Historical completed-tombstone review queue
+
+In the admin/repo-scoped write-mode MCP catalog, the read-only
+`candidate_verifier_retention_inventory(source_project, max_rows=50,
+after_project_id=None)` joins modern existing verifier keys to the exact
+current cleanup tombstones. It uses server-controlled workspace, journal
+and verifier roots. The bounded scan checks source identity, registry and
+physical absence, the stable verifier name, an existing lock inode, known
+generated root entries, and a complete matching journal. It does not open
+remote Git or Gitea, take a writer lease, create a marker, change a journal
+or remove anything. The queue is non-atomic and capped at 100 rows per
+page, with a lexicographic project ID cursor and 10,000-root scan budget.
+Incomplete scans withhold the queue. Counts and pagination are observations,
+not proof of eligible bytes or an exhaustive historical delivery record.
+Legacy names, missing or unsafe journals, abandoned/equivalent-merge
+transactions and unknown roots are excluded from the retry queue.
+
+Each review row is a candidate for the existing normal
+`candidate_cleanup` contract, not a bulk-delete instruction. Reconfirm
+exact current PR/remote preservation, candidate/registry absence and the
+existing reference, task, audit, journal and verifier lock guards for
+each individual reclaim. A preserved ref must still be valid. A completed
+tombstone does not authorize deletion by itself. Retain the persistent
+lock inode and unknown data. Measure the same root before/after if
+claiming allocated-tree reduction, not unique extents or global df savings.
+
 ## Rollout and existing history
 
 Before enabling the new lifecycle on the real shared volume, drain prior

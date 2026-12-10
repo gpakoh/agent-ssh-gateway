@@ -1581,7 +1581,34 @@ async def test_delivery_plan_receipt_only_skips_remote_fleet_and_mutation_audit(
     assert not audit.success
 
 
-def test_register_all_registers_exactly_fifteen_tools(monkeypatch):
+def test_verifier_retention_adapter_resolves_server_roots(project, immediate_run_tool, monkeypatch):
+    root, _ = project
+    config_dir = root / "registry"
+    config_dir.mkdir()
+    monkeypatch.setattr(supervisor, "_resolve_registry_config_dir", lambda: config_dir)
+    observed = {"scan_complete": True, "deletion_authorized": False, "review_candidates": []}
+    calls = []
+
+    def inventory(**kwargs):
+        calls.append(kwargs)
+        return observed
+
+    monkeypatch.setattr(supervisor, "inventory_verifier_retention", inventory)
+    result = supervisor.candidate_verifier_retention_inventory(
+        "demo", max_rows=7, after_project_id="candidate-prev",
+    )
+    assert result["ok"] and result["result"] == observed
+    assert calls == [{
+        "config_dir": config_dir,
+        "journal_root": supervisor._journal_root_for_project("workspace-registry", config_dir),
+        "source_project": "demo", "max_rows": 7, "after_project_id": "candidate-prev",
+    }]
+    assert str(root) not in repr(result)
+    missing = supervisor.candidate_verifier_retention_inventory("missing")
+    assert missing["error"]["code"] == "PROJECT_NOT_FOUND" and len(calls) == 1
+
+
+def test_register_all_registers_exactly_sixteen_tools(monkeypatch):
     registered: list[str] = []
 
     def _register(name):
@@ -1611,6 +1638,7 @@ def test_register_all_registers_exactly_fifteen_tools(monkeypatch):
         "candidate_preserve_delivery_plan",
         "candidate_discard_untracked_files",
         "candidate_cleanup_abort_legacy_prepared",
+        "candidate_verifier_retention_inventory",
         "candidate_orphan_finalize",
     ]
 

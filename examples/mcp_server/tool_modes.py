@@ -402,6 +402,7 @@ TOOL_NAMES_BY_MODE["mcp_client_write"] = (
     "candidate_discard_untracked_files",
     "candidate_preserve_delivery_plan",
     "candidate_cleanup_abort_legacy_prepared",
+    "candidate_verifier_retention_inventory",
     "candidate_orphan_finalize",
     "fleet_status",
     "fleet_reconcile_unbound",

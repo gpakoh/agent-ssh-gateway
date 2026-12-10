@@ -1029,7 +1029,7 @@ def _read_cleanup_tombstone(
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         raise _fail("POLICY_DENIED", "secure candidate cleanup tombstone reads are unavailable")
-    flags = os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | nofollow | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 
     with _cleanup_journal_dir(path, create=False) as cleanup_fd:
         if cleanup_fd is None:

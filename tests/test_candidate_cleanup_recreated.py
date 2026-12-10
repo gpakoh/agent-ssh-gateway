@@ -456,8 +456,11 @@ def test_terminal_cache_journal_failure_preserves_source_receipt(
 def test_terminal_cache_retry_requires_fresh_reference_guard(
     registry_fixture, monkeypatch, tmp_path,
 ):
-    from examples.mcp_server import verifier_storage
+    from examples.mcp_server import verifier_retention, verifier_storage
 
+    monkeypatch.delenv("MCP_RUNTIME_PROJECTS_PATH", raising=False)
+    monkeypatch.delenv("MCP_SUPERVISOR_JOURNAL_ROOT", raising=False)
+    monkeypatch.setattr(verifier_retention, "_trusted_base", lambda path: path.lstat().st_dev)
     root, _retired, path, _previous, args, kwargs = _recreated(registry_fixture, monkeypatch)
     verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
     inode = lock.stat().st_ino
@@ -469,6 +472,16 @@ def test_terminal_cache_retry_requires_fresh_reference_guard(
         result = candidate_cleanup(*args, **kwargs)
     assert result.directory_removed
     before = path.read_bytes()
+    inventory_kwargs = {
+        "config_dir": kwargs["config_dir"], "journal_root": kwargs["journal_root"],
+        "source_project": args[3],
+    }
+    observed = verifier_retention.inventory_verifier_retention(**inventory_kwargs)
+    assert observed["scan_complete"] and not observed["deletion_authorized"]
+    row, = observed["review_candidates"]
+    assert row["tombstone_id"] == result.tombstone_id
+    replay = {key: value for key, value in row.items()
+              if key not in {"tombstone_id", "generated_tree_count"}}
     denied = []
 
     def refuse():
@@ -476,15 +489,18 @@ def test_terminal_cache_retry_requires_fresh_reference_guard(
         raise CandidateCloneError("WORKSPACE_CONTENDED", "new protected reference or audit unavailable")
 
     with pytest.raises(CandidateCloneError, match="new protected reference"):
-        candidate_cleanup(*args, **{**kwargs, "reference_guard": refuse})
+        candidate_cleanup(**replay, **{**kwargs, "reference_guard": refuse})
     assert denied == [True]
     assert path.read_bytes() == before
     assert (verifier / ".venv" / "generated").is_file()
     assert lock.stat().st_ino == inode
     allowed = []
-    retry = candidate_cleanup(*args, **{**kwargs, "reference_guard": lambda: allowed.append(True)})
+    retry = candidate_cleanup(**replay, **{**kwargs, "reference_guard": lambda: allowed.append(True)})
     assert allowed == [True]
     assert retry.already_cleaned and retry.verifier_cache_receipt_persisted
     assert retry.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
     assert not (verifier / ".venv").exists()
     assert lock.stat().st_ino == inode
+    final = verifier_retention.inventory_verifier_retention(**inventory_kwargs)
+    assert final["scan_complete"] and not final["review_candidates"]
+    assert final["counts"] == {"no_generated_trees_observed": 1}

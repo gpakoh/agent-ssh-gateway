@@ -150,6 +150,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "candidate_discard_untracked_files": ["mcp:repo", "mcp:admin"],
     "candidate_preserve_delivery_plan": ["mcp:repo", "mcp:admin"],
     "candidate_cleanup_abort_legacy_prepared": ["mcp:admin"],
+    "candidate_verifier_retention_inventory": ["mcp:repo", "mcp:admin"],
     "candidate_orphan_finalize": ["mcp:repo", "mcp:admin"],
     "fleet_status": ["mcp:agent-run", "mcp:admin"],
     "fleet_reconcile_unbound": ["mcp:agent-run", "mcp:admin"],
