@@ -1,0 +1,11 @@
+**
+!pyproject.toml
+!uv.lock
+!examples/
+!examples/mcp_server/
+!examples/mcp_server/agent_paths.py
+!examples/mcp_server/agent_source_lifecycle.py
+!examples/mcp_server/verifier_wheelhouse.py
+!examples/mcp_server/verifier_wheelhouse_image.py
+!docker/verifier-wheelhouse/Dockerfile
+!docker/verifier-wheelhouse/Dockerfile.dockerignore
