@@ -410,6 +410,54 @@ editable-project build/install semantics. Do not retain one artifact
 per candidate or per release: artifact reuse and retention must be
 keyed by stable effective graph and runtime, not release timestamps.
 
+## Separate editable-project qualification
+
+The runtime lock does not include setuptools even though the exact
+Gateway metadata requests `setuptools>=68.0` with
+`setuptools.build_meta`. The qualification image therefore adds a
+separate build-only wheel, pinned to setuptools 84.2.1 and the PyPI
+wheel SHA-256 in docker/verifier-wheelhouse/build-requirements.txt
+(https://pypi.org/project/setuptools/84.2.1/#files). This is an explicit
+qualification policy choice, not a package from uv.lock or a claim that
+every other build environment resolves the same setuptools version.
+The trusted image acquisition uses hash-required, no-deps, wheel-only
+pip download; the consumer revalidates the separate read-only
+requirements and wheel index. Its editable key binds the original
+runtime graph key, backend manifest and backend wheel index.
+
+The exact checkout's tracked pyproject, uv.lock, README, app tree and
+two existing project test modules are streamed by git archive into
+fresh private tmpfs in a second nonroot, network-disabled, read-only
+container of the same observed image. Only the bounded allowed
+regular-file/directory subset is accepted; traversal, aliases,
+nonregular members, duplicate entries and missing required files fail.
+No source checkout is baked into the wheelhouse image or persisted.
+The helper admits the exact graph and supported static build-system
+before creating a private environment. It installs the 117 locked
+runtime packages offline, then uses uv pip install --editable with
+build isolation and --no-deps, --no-index, --offline, --no-cache and
+only the separate verified build-wheel directory. The installed
+distribution set must change by exactly the one local project.
+Setuptools stays out of the runtime environment. PEP 610 editable
+metadata and an isolated import from an unrelated cwd must point
+at the temporary source tree. No setup.py/setup.cfg/uv.toml override
+or preexisting project venv is admitted.
+
+The qualification runs the real repository's build-info and
+circuit-breaker pytest tests and mypy on their actual application
+modules, using uv run --frozen --extra dev --no-sync with the private
+environment and original project config. The tracked source bytes
+must remain unchanged, no permanent uv cache or in-source venv may
+exist, and the temp environment is removed. Generated setuptools
+metadata inside the disposable source is allowed. The final workflow
+PASS now requires the existing full-graph checks AND this editable
+check. This is still qualification, not an enabled production
+dispatch path, a full application test-suite parity proof, a trusted
+registry promotion, or a claim of actual production storage savings.
+A production dispatcher must independently bind the immutable final
+image/graph and support the exact requested check semantics, including
+the read-only-source no-install-project case.
+
 ## Image-pinned lint-only fast path
 
 The primary SSH `run_ruff` path may now reuse the already installed,

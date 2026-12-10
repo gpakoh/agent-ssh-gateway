@@ -6,6 +6,7 @@ on:
       - 'docker/verifier-wheelhouse/**'
       - 'examples/mcp_server/verifier_wheelhouse.py'
       - 'examples/mcp_server/verifier_wheelhouse_image.py'
+      - 'examples/mcp_server/verifier_editable_image.py'
       - 'pyproject.toml'
       - 'uv.lock'
   workflow_dispatch:
@@ -61,4 +62,13 @@ jobs:
             --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g,mode=1777 \
             --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_wheelhouse_image \
             qualify /opt/mcp-wheelhouse-qualifier "$base"
+          # No checkout copy in any image layer. Send a bounded tracked
+          # source subset of this same exact commit to disposable tmpfs.
+          git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+            tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
+            docker run --rm -i --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges:true --user mcpuser \
+              --memory 2g --cpus 2 --pids-limit 256 \
+              --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g,mode=1777 \
+              --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image "$base"
           echo "WHEELHOUSE_IMAGE_QUALIFICATION_PASS image=$image source=$GITHUB_SHA"
