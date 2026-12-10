@@ -254,9 +254,60 @@ large wheelhouses adds I/O; no production consumer is enabled, and a
 real immutable boundary may permit a separately qualified admission
 cache. Never treat a successful observation as a lifetime write fence.
 
-Remaining gates: a trusted lock-to-wheel producer with complete effective
-input resolution, image publication/admission and actual runtime/trust
-verification; editable project installation remains a separate operation. No automatic fallback from a corrupted matched
+## Locked wheel selection and staging producer
+
+The producer consumes exact bytes from a trusted `uv export --locked`
+of an attested dependency input graph and the SHA-256-bound uv.lock
+(version 1, revision 3). The native qualification uses
+`--offline --no-cache --no-config --no-emit-project --no-header
+--no-annotate --all-extras --format requirements-txt`. The caller must
+attest the actual uv execution, project/lock/configuration and chosen
+extras/groups, and use the locked producer toolchain (including packaging).
+The helper evaluates exported PEP 508 markers on the current producer
+runtime, rejects unresolved extra/group selection and non-registry
+packages, and intersects exported hashes with exact locked wheel hashes
+(excludes sdists). It does not independently prove that arbitrary export
+bytes contain the complete graph.
+
+For the initial PyPI-only contract, selection uses packaging's runtime
+wheel tags, one deterministic best compatible wheel per selected pin,
+and the exact lock filename, SHA-256 and length. Only the existing
+pypi.org/simple registry and HTTPS files.pythonhosted.org/packages/
+origin are accepted. No re-resolution, sdist build, generic caller URL
+or cross-platform cache sharing is introduced. Producer and consumer
+must have attested compatible runtime/toolchain identities. The
+conservative textual version restriction still applies.
+
+The internal staging context streams each selected wheel from a trusted
+producer transport into a fresh private scratch directory, verifies exact
+length and SHA-256, then computes the observed wheel index. No incomplete
+directory is yielded. Normal exit or exceptions remove only the
+context-owned scratch tree. The transport must impose a deadline and
+verify the origin; there is no production downloader or publication
+endpoint yet. Process-death scratch recovery, single-flight immutable
+image publication, final image digest attestation and actual read-only
+consumer integration remain distinct gates. Never treat scratch mode
+bits or the observed index as an immutable security boundary.
+
+Native qualification on 2026-12-10, job
+6a7c141a-4483-40a6-b8b6-72478db7df80: 63 contract/native tests passed.
+Actual locked export of the Gateway project on Python 3.12.16 selected
+117 dependencies (excluding the editable project) with unchanged lock
+and pyproject. The compatible wheel plan contains 117 exact wheels,
+83,576,838 bytes of declared locked payload and 11,365 manifest bytes
+(previous multi-platform export manifest: 177,107 bytes). This is
+metadata selection, not an actual download or physical storage estimate.
+An independently staged valid local fixture wheel was installed and
+imported by actual offline uv, then the staging directory was removed.
+Short/long/corrupt payload, interrupted transport/publication and
+non-private scratch refusals were exercised. The existing ten-install
+fixture retained an empty persistent cache at 4,096 bytes.
+
+Remaining gates: attest complete effective input and actual toolchain
+observations, implement the approved acquisition transport and immutable
+OCI publication/admission, qualify actual runtime/trust and consumer
+integration with a production dependency graph. Editable project
+installation remains a separate operation. No automatic fallback from a corrupted matched
 artifact to an unverified online install. Qualify real isolated container
 consumption, concurrent publication and restart, production dependency
 graphs, and full registered-candidate terminal cycles before enabling
