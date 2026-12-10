@@ -164,12 +164,45 @@ docker run --rm --network none \
 '
 
 # Match the candidate verifier's non-root, read-only execution boundary.
-# No source mounts, credentials, network or package installation.
-docker run --rm --network none \
+# Only the exact checked-out dependency inputs enter disposable tmpfs via
+# stdin. No host source mounts, credentials, network or package installation.
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tar -C "$repo_root" -cf - pyproject.toml uv.lock |
+docker run --rm --network none -i \
   --memory 1g --cpus 2.0 --pids-limit 256 \
   --user mcpuser --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
+  --tmpfs /tmp:rw,nosuid,nodev,size=32m,mode=1777 \
   --entrypoint /bin/sh "$image_id" -ec '
+  fixture="$(mktemp -d)"
+  tar -xf - -C "$fixture"
+  cd "$fixture"
+  inputs="$(sha256sum pyproject.toml uv.lock)"
+  # Metadata of fixed public image artifacts only; never read secrets or
+  # dump caller environment on failure. Distinguish image admission from
+  # source-lock admission before running the lint.
+  stat -c "%n type=%F uid=%u mode=%a links=%h" \
+    / /usr /usr/bin /usr/bin/uv /usr/bin/ruff \
+    /usr/local /usr/local/share /usr/local/share/mcp-verifier \
+    /usr/local/share/mcp-verifier/ruff \
+    /usr/local/share/mcp-verifier/ruff/requirements.txt \
+    /usr/local/share/mcp-verifier/ruff/binary.sha256 \
+    /usr/local/libexec/mcp-verifier/locked-ruff-admission.py
+  /usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py --verify-image
+  /usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py "$fixture"
+  printf "%s\n" "answer = 42" > sample.py
+  /usr/bin/ruff check --no-cache sample.py
+  test ! -e .venv
+  test ! -e .ruff_cache
+  test "$(sha256sum pyproject.toml uv.lock)" = "$inputs"
+  touch uv.toml
+  if /usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py "$fixture"; then
+    echo "unsupported uv configuration unexpectedly admitted" >&2
+    exit 1
+  else
+    test "$?" = 3
+  fi
+  echo "locked image Ruff admission (real Gateway graph, offline, no venv): PASS"
   ruff --version
   printf "%s\n" "answer = 42" |
     ruff check --isolated --no-cache --stdin-filename smoke.py -

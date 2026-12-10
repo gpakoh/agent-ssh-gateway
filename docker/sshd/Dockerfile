@@ -69,8 +69,20 @@ COPY verifier-requirements.txt /tmp/verifier-requirements.txt
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
         --require-hashes --no-deps --only-binary=:all: \
         -r /tmp/verifier-requirements.txt && \
+    test "$(command -v ruff)" = /usr/bin/ruff && \
+    test "$(command -v uv)" = /usr/bin/uv && \
+    install -d -m 0755 /usr/local/share/mcp-verifier /usr/local/share/mcp-verifier/ruff /usr/local/libexec/mcp-verifier && \
+    install -m 0444 /tmp/verifier-requirements.txt /usr/local/share/mcp-verifier/ruff/requirements.txt && \
+    sha256sum /usr/bin/ruff | cut -d' ' -f1 > /usr/local/share/mcp-verifier/ruff/binary.sha256 && \
+    grep -Eq '^[0-9a-f]{64}$' /usr/local/share/mcp-verifier/ruff/binary.sha256 && \
+    chmod 0444 /usr/local/share/mcp-verifier/ruff/binary.sha256 && \
     rm /tmp/verifier-requirements.txt && \
     ruff --version
+
+COPY --chmod=0444 locked-ruff-admission.py /usr/local/libexec/mcp-verifier/locked-ruff-admission.py
+# Check the final receipt as the same unprivileged user before the
+# immutable-image offline smoke. Fail at the exact artifact predicate.
+RUN su -s /bin/sh mcpuser -c '/usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py --verify-image'
 
 COPY authorized_keys /home/mcpuser/.ssh/authorized_keys
 

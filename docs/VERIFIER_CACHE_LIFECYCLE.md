@@ -358,6 +358,53 @@ publication/consumption and measure actual allocation under the existing
 Docker/SSH boundary before enabling it. Do not add a per-candidate
 wheelhouse, shared writable venv or additional persistent cache.
 
+## Image-pinned lint-only fast path
+
+The primary SSH `run_ruff` path may now reuse the already installed,
+hash-pinned Ruff in the executor image instead of creating or syncing an
+application virtual environment solely for lint. The image retains its
+hash-pinned wheel requirement and the installed binary SHA-256 in a
+root-owned receipt; the fixed root-owned admission helper verifies the
+receipt, binary bytes and version. Under the original project lock, it
+reads bounded no-follow dependency inputs, admits only the supported
+single-project PyPI-only uv lock (no local/VCS/direct URL packages,
+dependency groups, dynamic metadata, uv configuration or non-admitted
+environment overrides), checks the exact Ruff package version and both
+approved wheel hashes, and performs a real offline locked export from
+private copies of the inputs. Exactly one unconditional selected Ruff
+pin must include the approved image hashes. A final source-input
+observation must match the initial snapshot.
+
+A graph non-match or old image without the helper keeps the existing
+project sync path. A corrupt trusted artifact or timed-out admission
+does not authorize an online retry. A dispatched lint runs exactly once
+with the same targets, source working directory and per-project cache,
+and emits `VERIFIER_LOCKED_IMAGE_TOOL: ruff` (lint only, no project sync).
+The persistent lock remains held until the owned execution completes.
+No existing .venv is removed by lint. This is a lint result, not a
+successful application dependency installation or CI equivalence proof.
+
+The image build verifies the receipt and actual version independently as
+mcpuser, with explicitly provisioned receipt directory modes. Artifact
+failures expose fixed role/predicate diagnostics, never raw subprocess
+output or caller paths. The pre-push smoke repeats receipt verification
+and reports metadata of the fixed public image files before graph admission.
+CI 31427 rejected the original implementation at the immutable image
+admission gate; native mock-authority tests did not reproduce that error.
+This follow-up preserves every trust predicate and adds earlier qualification;
+only a green exact-image smoke proves the production boundary.
+
+The pre-push SSHD smoke transfers only the exact root pyproject/lock by
+stdin into disposable tmpfs on the exact built image, with networking
+disabled, non-root user and read-only image root. It tests positive
+admission, actual lint, absent venv/cache, unchanged inputs and rejection
+of a local uv configuration. Native tests exercise two distinct cold
+source identities, positive/negative Ruff outcomes, stale or incompatible
+locks and tampered artifact receipts. No new persistent shared cache,
+writable shared venv, generic dependency shortcut or new clone.
+The full pytest/mypy dependency artifact and editable-project contract
+remain separate P0 gates.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only
