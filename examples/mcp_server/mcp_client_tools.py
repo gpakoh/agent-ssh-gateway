@@ -651,6 +651,28 @@ def _build_primary_script(
         f"export UV_PROJECT_ENVIRONMENT={shlex.quote(venv)}",
         f"export PYTHONPYCACHEPREFIX={shlex.quote(_verifier_project_cache_root(project_dir) + '/pycache')}",
     ]
+    if tool == "ruff":
+        # A lint-only check does not need the application's Python packages.
+        # The fixed image helper admits only its exact locked Ruff wheel
+        # identity. A non-match preserves the existing project sync; once a
+        # check is dispatched, no second check or fallback is authorized.
+        admission = "/usr/local/libexec/mcp-verifier/locked-ruff-admission.py"
+        cache_s = " ".join(shlex.quote(a) for a in _tool_cache_args(tool, project_dir))
+        lines.extend([
+            f'if [ -f {admission} ] && [ "$(command -v uv)" = /usr/bin/uv ]; then',
+            f'  if verifier_uv /usr/bin/python3 -I -S -B {admission} "$PROJECT_DIR"; then',
+            '    echo "VERIFIER_LOCKED_IMAGE_TOOL: ruff (locked wheel identity; lint only, no project sync)" >&2',
+            '    cd "$PROJECT_DIR"',
+            *("    " + line for line in _verifier_check_execution(
+                tool, f"/usr/bin/ruff check {cache_s} -- {target_args}",
+            )),
+            "    exit 0",
+            "  else",
+            "    _MCP_RUFF_ADMISSION_RC=$?",
+            '    if [ "$_MCP_RUFF_ADMISSION_RC" -ne 3 ]; then exit "$_MCP_RUFF_ADMISSION_RC"; fi',
+            "  fi",
+            "fi",
+        ])
     if tool == "compileall":
         walk = _build_compileall_walk_code()
         # Syntax-only compilation needs no project venv, uv.lock or native

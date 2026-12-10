@@ -1,0 +1,203 @@
+"""Exact image tool admission and no-venv primary lint regression."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import mcp_client_tools as tools
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "docker/sshd/locked-ruff-admission.py"
+REQUIREMENTS = ROOT / "docker/sshd/verifier-requirements.txt"
+
+
+@pytest.fixture
+def policy():
+    spec = importlib.util.spec_from_file_location("locked_ruff_admission", HELPER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _pin():
+    raw = REQUIREMENTS.read_bytes()
+    version = re.search(rb"ruff==([0-9.]+)", raw).group(1).decode()
+    hashes = {value.decode() for value in re.findall(rb"sha256:([0-9a-f]{64})", raw)}
+    return version, hashes
+
+
+@pytest.mark.parametrize("damage", [
+    "none", "version", "hash", "registry", "extra_package", "dependency", "uv_config",
+    "dynamic", "duplicate", "groups",
+])
+def test_exact_locked_tool_identity(policy, damage):
+    meta = (ROOT / "pyproject.toml").read_bytes()
+    lock = (ROOT / "uv.lock").read_bytes()
+    version, hashes = _pin()
+    if damage == "version":
+        version = "1.2.3"
+    elif damage == "hash":
+        hashes = {"0" * 64}
+    elif damage == "registry":
+        lock = lock.replace(b'https://pypi.org/simple', b'https://else.invalid/simple')
+    elif damage == "extra_package":
+        lock += b'\n[[package]]\nname = "local"\nversion = "1.0"\nsource = { editable = "./other" }\n'
+    elif damage == "dependency":
+        lock = lock.replace(b'name = "ruff"\nversion = ', b'name = "ruff"\ndependencies = [{name = "other"}]\nversion = ')
+    elif damage == "uv_config":
+        meta += b'\n[tool.uv]\nno-sources = true\n'
+    elif damage == "dynamic":
+        meta = meta.replace(b'[project]\n', b'[project]\ndynamic = ["version"]\n')
+    elif damage == "duplicate":
+        lock += b'\n[[package]]\nname = "ruff"\nversion = "1.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+    elif damage == "groups":
+        meta += b'\n[dependency-groups]\nextra = []\n'
+    assert policy._locked_pin(meta, lock, version, hashes) is (damage == "none")
+
+
+@pytest.mark.parametrize("damage", ["none", "wrong_hash", "wrong_version", "marker", "duplicate", "missing", "extra"])
+def test_export_requires_one_unconditional_exact_pin(policy, damage):
+    version, hashes = _pin()
+    line = f"ruff=={version}" + "".join(f" --hash=sha256:{h}" for h in sorted(hashes))
+    if damage == "wrong_hash":
+        line = f"ruff=={version} --hash=sha256:" + "0" * 64
+    elif damage == "wrong_version":
+        line = line.replace(version, "1.2.3")
+    elif damage == "marker":
+        line = line.replace(" --hash=", ' ; python_version > "3" --hash=', 1)
+    elif damage == "duplicate":
+        line += "\n" + line
+    elif damage == "missing":
+        line = "other==1.0"
+    elif damage == "extra":
+        line = line.replace("==", "[some]==", 1)
+    assert policy._export_matches((line + "\n").encode(), version, hashes) is (damage == "none")
+
+
+@pytest.fixture
+def native_image_fixture(tmp_path, monkeypatch, policy):
+    uv = shutil.which("uv")
+    ruff = shutil.which("ruff")
+    if uv is None or ruff is None:
+        pytest.skip("actual uv and Ruff required")
+    version, _ = _pin()
+    probe = subprocess.run([ruff, "--version"], capture_output=True, check=True, timeout=10)
+    if probe.stdout != f"ruff {version}\n".encode():
+        pytest.skip("native fixture does not match the image Ruff pin")
+    uv, ruff = Path(uv).resolve(), Path(ruff).resolve()
+    receipt = tmp_path / "receipt"
+    receipt.mkdir()
+    (receipt / "requirements.txt").write_bytes(REQUIREMENTS.read_bytes())
+    with ruff.open("rb") as stream:
+        (receipt / "binary.sha256").write_text(hashlib.file_digest(stream, "sha256").hexdigest() + "\n")
+    for key in list(os.environ):
+        if key.startswith("UV_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-config"))
+    monkeypatch.setattr(policy, "RUFF", ruff)
+    monkeypatch.setattr(policy, "UV", uv)
+    monkeypatch.setattr(policy, "RECEIPT", receipt)
+    # Only fixture authority is substituted. The real image smoke tests
+    # the actual root-owned artifact under --read-only/--network none.
+    monkeypatch.setattr(policy, "_trusted", lambda path: path.stat())
+    return uv, ruff, receipt
+
+
+def _source(path):
+    path.mkdir()
+    for name in ("pyproject.toml", "uv.lock"):
+        (path / name).write_bytes((ROOT / name).read_bytes())
+    (path / "sample.py").write_text("answer = 42\n")
+    return path
+
+
+def test_native_exact_export_and_artifact_corruption(tmp_path, monkeypatch, policy, native_image_fixture):
+    _, _, receipt = native_image_fixture
+    source = _source(tmp_path / "source")
+    before = {p.name: p.read_bytes() for p in source.iterdir()}
+    assert policy.admit(source)
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == before
+    assert not (source / ".venv").exists()
+    with monkeypatch.context() as patch:
+        patch.setenv("UV_INDEX", "https://other.invalid/simple")
+        assert not policy.admit(source)
+    (source / "uv.toml").touch()
+    assert not policy.admit(source)
+    (source / "uv.toml").unlink()
+    (source / "pyproject.toml").write_bytes(before["pyproject.toml"].replace(b'"ruff",', b'"ruff==0.0.0",'))
+    assert not policy.admit(source)
+    (source / "pyproject.toml").write_bytes(before["pyproject.toml"])
+    (source / "uv.lock").write_bytes(before["uv.lock"].replace(b'ruff', b'other-ruff'))
+    assert not policy.admit(source)
+    (receipt / "binary.sha256").write_text("0" * 64)
+    with pytest.raises(policy.ArtifactError):
+        policy.admit(source)
+
+
+def test_native_primary_two_cold_lints_and_no_replay(tmp_path, monkeypatch, native_image_fixture, capsys):
+    uv, ruff, receipt = native_image_fixture
+    base = tmp_path / "verifier"
+    base.mkdir(mode=0o700)
+    monkeypatch.setenv("MCP_VERIFIER_ROOT", str(base))
+    monkeypatch.setattr(tools, "_verifier_root_bootstrap", lambda _: [])
+    # Execute the real production script under the real per-project flock
+    # and watchdog with fixture-only substitutions for immutable image paths.
+    launcher = tmp_path / "admission.py"
+    launcher.write_text(
+        "import runpy\nfrom pathlib import Path\n"
+        f"m = runpy.run_path({str(HELPER)!r})\n"
+        "g = m['admit'].__globals__\n"
+        f"g.update(RUFF=Path({str(ruff)!r}), UV=Path({str(uv)!r}), "
+        f"RECEIPT=Path({str(receipt)!r}), _trusted=lambda path: path.stat())\n"
+        "raise SystemExit(m['main']())\n"
+    )
+    env = dict(os.environ)
+    env["PATH"] = str(uv.parent) + os.pathsep + env["PATH"]
+    elapsed = []
+    sizes = []
+    for index in range(2):
+        source = _source(tmp_path / f"source-{index}")
+        root = Path(tools._verifier_project_root(str(source)))
+        if index:
+            (source / "sample.py").write_text("print(undefined_name)\n")
+        script = tools._build_primary_script("ruff", str(source), ["sample.py"])
+        script = script.replace("/usr/local/libexec/mcp-verifier/locked-ruff-admission.py", shlex.quote(str(launcher)))
+        script = script.replace("/usr/bin/python3 -I -S -B", shlex.quote(sys.executable) + " -I -S -B")
+        script = script.replace('= /usr/bin/uv ];', f'= {shlex.quote(str(uv))} ];')
+        script = script.replace("/usr/bin/ruff check", shlex.quote(str(ruff)) + " check")
+        before = {p.name: p.read_bytes() for p in source.iterdir()}
+        start = time.monotonic()
+        result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, timeout=60, text=True)
+        elapsed.append(round((time.monotonic() - start) * 1000))
+        assert result.returncode == index, (result.stdout, result.stderr)
+        assert "VERIFIER_LOCKED_IMAGE_TOOL: ruff" in result.stderr
+        assert "VERIFIER_CHECK_PHASE: sync" not in result.stderr
+        assert result.stderr.count("VERIFIER_CHECK_PHASE: execute") == 1
+        assert "F821" in result.stdout if index else "All checks passed" in result.stdout
+        assert not (root / ".venv").exists() and not (root / ".sync-incomplete-v1").exists()
+        assert (root / ".sync.lock").is_file()
+        assert {p.name: p.read_bytes() for p in source.iterdir()} == before
+        sizes.append(sum(p.lstat().st_blocks * 512 for p in [root, *root.rglob("*")]))
+    with capsys.disabled():
+        print(f"LOCKED_RUFF cold_checks_ms={elapsed} verifier_allocated_bytes={sizes} venvs=0")
+
+
+def test_only_ruff_primary_has_image_admission_before_sync():
+    script = tools._build_primary_script("ruff", "/safe/project", ["src"])
+    assert script.index("flock -n 9") < script.index("locked-ruff-admission.py")
+    assert script.index("locked-ruff-admission.py") < script.index("VERIFIER_CHECK_PHASE: sync")
+    assert 'if [ "$_MCP_RUFF_ADMISSION_RC" -ne 3 ]' in script
+    assert "VERIFIER_LOCKED_IMAGE_TOOL: ruff" in script
+    for tool in ("pytest", "mypy", "compileall"):
+        assert "locked-ruff-admission.py" not in tools._build_primary_script(tool, "/safe/project", ["src"])

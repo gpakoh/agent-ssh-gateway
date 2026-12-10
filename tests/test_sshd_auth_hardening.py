@@ -51,6 +51,9 @@ def test_standalone_verifier_ruff_matches_gateway_lock_and_wheel_hashes() -> Non
     assert "--require-hashes --no-deps --only-binary=:all:" in dockerfile
     assert "-r /tmp/verifier-requirements.txt" in dockerfile
     assert "ruff --version" in dockerfile
+    assert "install -m 0444 /tmp/verifier-requirements.txt" in dockerfile
+    assert "sha256sum /usr/bin/ruff" in dockerfile
+    assert "COPY --chmod=0444 locked-ruff-admission.py" in dockerfile
     script = SMOKE.read_text(encoding="utf-8")
     assert "ssh_executor ruff --version" in script
     assert "ssh_executor ruff check --isolated --no-cache" in script
@@ -117,7 +120,7 @@ def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
         '#!/bin/sh\n'
         'printf "%s\\n" CALL "$@" >> "$DOCKER_ARGS"\n'
         'for arg in "$@"; do\n'
-        '  if [ "$arg" = --user ]; then exit "$VERIFIER_EXIT"; fi\n'
+        '  if [ "$arg" = --user ]; then cat >/dev/null; exit "$VERIFIER_EXIT"; fi\n'
         'done\n'
         'exit "$DOCKER_EXIT"\n',
         encoding="utf-8",
@@ -152,6 +155,10 @@ def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
         assert verifier[verifier.index("--cap-drop") + 1] == "ALL"
         assert verifier[verifier.index("--security-opt") + 1] == "no-new-privileges:true"
         assert "--mount" not in verifier
+        assert "-i" in verifier and "--tmpfs" in verifier
+        assert verifier[verifier.index("--tmpfs") + 1] == "/tmp:rw,nosuid,nodev,size=32m,mode=1777"
+        assert "locked-ruff-admission.py" in calls[1]
+        assert "test ! -e .venv" in calls[1]
         assert image in verifier
         assert "ruff --version" in calls[1]
         assert "test \"$rc\" = 1" in calls[1]
