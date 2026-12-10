@@ -18,8 +18,9 @@ import stat
 import sys
 from pathlib import Path
 
-root = Path(sys.argv[1])
+project_root = Path(sys.argv[1])
 action = sys.argv[2]
+root = Path(sys.argv[3]) if len(sys.argv) == 4 else project_root
 marker = root / ".sync-incomplete-v1"
 venv = root / ".venv"
 
@@ -95,20 +96,25 @@ def validate_tree(device):
     return linked
 
 def run():
-    if not root.is_absolute() or root.resolve(strict=True) != root:
+    if not project_root.is_absolute() or project_root.resolve(strict=True) != project_root:
         raise ValueError("unsafe root")
-    base = owned_directory(root.parent, private=True)
-    # As in terminal verifier cleanup, the private base protects descendants;
-    # executor-created project directories may have legacy mode bits.
-    device = owned_directory(root, base.st_dev).st_dev
-    lock = root / ".sync.lock"
+    base = owned_directory(project_root.parent, private=True)
+    # Both primary and user-specific fallback writers hold the original
+    # per-project lock. No independent fallback lock or caller path.
+    device = owned_directory(project_root, base.st_dev).st_dev
+    if root != project_root:
+        if (root.parent != project_root or root.resolve(strict=True) != root
+                or not re.fullmatch(r"fallback-u%d-[A-Za-z0-9_.-]+" % os.geteuid(), root.name)):
+            raise ValueError("unsafe root")
+        owned_directory(root, device)
+    lock = project_root / ".sync.lock"
     expected = lock_identity(os.fstat(9), device)
     if expected != lock_identity(lock.lstat(), device):
         raise ValueError("lock identity changed")
     # The same inherited open-file description remains locked until the
     # final writer exits. Never unlock or close the caller's lock.
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    require_no_mounts(root)
+    require_no_mounts(project_root)
     previous = info(marker)
     lease = None
     if previous is not None:
@@ -124,6 +130,16 @@ def run():
     current = info(venv)
     if current is not None:
         current = owned_directory(venv, device)
+    if action == "probe":
+        if previous is not None or current is None:
+            print("sync")
+            return
+        generated(current, device)
+        linked = validate_tree(device)
+        if identity(venv.lstat()) != identity(current):
+            raise ValueError("environment replaced")
+        print("sync" if linked else "reuse")
+        return
     if action == "finish":
         if previous is None or lease is not None or current is None:
             raise ValueError("uncommitted environment")
@@ -135,7 +151,7 @@ def run():
         marker.rmdir()
         sync_dir(root)
         return
-    if action != "begin":
+    if action not in {"begin", "begin_rebuild"}:
         raise ValueError("unknown sync action")
     if previous is None:
         migrate = False
@@ -144,7 +160,7 @@ def run():
             # Do not trust a stale isolation stamp after a rollback or a
             # check that introduced an alias. Observe the actual generated
             # tree under the existing lock before uv can change its files.
-            migrate = validate_tree(device)
+            migrate = validate_tree(device) or action == "begin_rebuild"
             if identity(venv.lstat()) != identity(current):
                 raise ValueError("environment replaced")
         marker.mkdir(mode=0o700)
@@ -194,8 +210,9 @@ except (OSError, ValueError, IndexError) as exc:
 """
 
 
-def sync_transaction_command(action: str) -> str:
-    """Render only fixed begin/finish actions for the owned child supervisor."""
-    if action not in {"begin", "finish"}:
+def sync_transaction_command(action: str, *, fallback: bool = False) -> str:
+    """Render fixed journal actions under the same per-project writer lease."""
+    if action not in ({"begin", "begin_rebuild", "finish", "probe"} if fallback else {"begin", "finish"}):
         raise ValueError("unknown verifier sync action")
-    return f'verifier_uv python3 -I -c {shlex.quote(_SYNC_SOURCE)} "$PPROJ" {action}'
+    command = f'verifier_uv python3 -I -c {shlex.quote(_SYNC_SOURCE)} "$PPROJ" {action}'
+    return command + ' "$TMP_ROOT"' if fallback else command

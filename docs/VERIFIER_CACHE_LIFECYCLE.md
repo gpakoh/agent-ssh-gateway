@@ -40,9 +40,11 @@ is introduced.
 ## Dependency artifact reuse qualification (#1133)
 
 A shared wheel cache is not equivalent to a shared virtual environment.
-The native, offline `test_real_uv_cross_checkout_wheel_reuse` fixture
-executes the actual readonly fallback runner for two different checkout
+The original native, offline `test_real_uv_cross_checkout_wheel_reuse` fixture
+executed the actual readonly fallback runner for two different checkout
 paths with an identical pinned local wheel, using a fixture-only cache.
+After fallback copy admission, the copy arm still runs the production runner;
+clone/hardlink arms invoke uv directly only inside disposable test fixtures.
 It verifies a cold preparation, warm cache hit without another preparation,
 stable cached artifact identity, unchanged source manifests and actual
 device/inode identity of both installed files and the cache artifact.
@@ -142,11 +144,36 @@ This is protection against regular-file aliasing for cooperating primary
 runner invocations, not a proof of artifact authenticity, absence of all
 symlink targets, or isolation from arbitrary same-UID processes. It does
 not repair an already poisoned uv cache; no trust domains are combined.
-Readonly fallback and other installers retain their existing policy and
-require separate qualification. The added scans spend metadata I/O; a
+Other installers require separate qualification. The added scans spend metadata I/O; a
 linked legacy environment can require one reinstall and additional private
 allocated bytes. Drain older writers before rollout and measure the
 actual overhead; never claim this safety migration as reclaimed storage.
+
+## Readonly fallback copy admission
+
+Readonly fallback now uses the same primary journal primitive with the
+original FD 9 project lock and its fixed direct, user-specific fallback
+directory. Before accepting a warm stamp, the probe checks owned-tree
+regular-file link counts, identity, mounts and the existing journal.
+A known generated venv with aliases or a broken interpreter is rebuilt
+through the inode-bound journal, not a bare recursive shell removal.
+Unrecognized or unsafe environment entries fail closed and remain intact.
+
+All fallback sync and requirements installations explicitly request
+`--link-mode copy`, independent of the ambient uv link mode. The same
+journal validates the post-sync environment before publishing the stamp;
+a failed or interrupted sync cannot authorize reuse. The actual uv fixture
+now requests ambient hardlink mode in the production copy arm and introduces
+a real legacy cache alias after the A/B observation. A warm invocation
+must rebuild that alias before executing, with the original lock, source,
+second environment and cache preserved. Deliberately unsafe link modes are
+only exercised by direct uv commands in disposable fixtures.
+
+This extends regular-file isolation, not a read-only artifact boundary or
+provenance of existing cache bytes. It does not repair previously corrupted
+artifacts, eliminate symlink risks or claim protection against arbitrary
+same-UID writers. Additional metadata scans and one-time migration costs
+must be measured; the existing persistent lock is never removed.
 
 ## Rollout and existing history
 

@@ -670,7 +670,7 @@ class TestReadOnlyFallbackMypyPackageBase:
         sync_lines = [ln for ln in script.splitlines() if "uv sync" in ln]
         # A locked read-only source still provides its lock and dependencies,
         # but editable-install can write .egg-info into the source checkout.
-        assert "    verifier_uv uv sync --all-extras --frozen --no-install-project 2>&1" in sync_lines
+        assert "    verifier_uv uv sync --all-extras --frozen --no-install-project --link-mode copy 2>&1" in sync_lines
         assert "--extra dev" not in script
         assert 'export UV_PROJECT_ENVIRONMENT="$TMP_ROOT/.venv"' in script
         assert 'cd "$PROJECT_DIR"' in script
@@ -760,8 +760,8 @@ class TestReadOnlyFallbackMypyPackageBase:
             ln for ln in script.splitlines() if ".venv/bin/python3" in ln and "! -x" in ln
         ]
         assert probe, "expected interpreter health probe"
-        cleanup = [ln for ln in script.splitlines() if "rm -rf" in ln and ".venv" in ln]
-        assert cleanup, "broken .venv must be removed before resync"
+        assert 'begin_rebuild "$TMP_ROOT"' in script
+        assert 'rm -rf "$TMP_ROOT/.venv"' not in script
         assert 'rm -f "$STAMP"' in script, "stamp must be cleared with a broken venv"
 
     def test_readonly_fallback_does_not_build_synthetic_source_tree(self):
@@ -843,6 +843,7 @@ def test_readonly_fallback_locked_project_executes_from_source_with_external_ven
         "printf 'cwd=%s|env=%s|args=%s\\n' \"$PWD\" \"$UV_PROJECT_ENVIRONMENT\" \"$*\" >> \"$UV_LOG\"\n"
         "if [ \"$1\" = sync ]; then\n"
         "  mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "  touch \"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg\"\n"
         "  printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "  chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "fi\n"
@@ -883,6 +884,92 @@ def test_readonly_fallback_locked_project_executes_from_source_with_external_ven
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("damage", ["legacy_alias", "install_alias", "unknown_fifo"])
+def test_fallback_copy_admission_rejects_or_migrates_aliases(
+    tmp_path, trusted_verifier_root, damage,
+):
+    import subprocess
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    project = tmp_path / "source"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.0.0"\n')
+    (project / "uv.lock").write_text("version = 1\n")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    cache = tmp_path / "cached-wheel-payload"
+    cache.write_text("unchanged")
+    log = tmp_path / "uv.log"
+    uv = fake_bin / "uv"
+    uv.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$*" >> "$UV_LOG"\n'
+        'if [ "$1" = sync ]; then\n'
+        '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  touch "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
+        '  if [ "$MCP_TEST_ALIAS" = 1 ]; then\n'
+        '    ln "$MCP_TEST_CACHE" "$UV_PROJECT_ENVIRONMENT/payload"\n'
+        '  else\n'
+        '    cp "$MCP_TEST_CACHE" "$UV_PROJECT_ENVIRONMENT/payload"\n'
+        '  fi\n'
+        'fi\n'
+        'exit 0\n'
+    )
+    uv.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}",
+               UV_LINK_MODE="hardlink", UV_LOG=str(log),
+               MCP_TEST_CACHE=str(cache), MCP_TEST_ALIAS="0")
+    script = _build_readonly_fallback_script("pytest", str(project), ["."])
+
+    def invoke(alias=False):
+        return subprocess.run(
+            ["sh", "-c", script], env={**env, "MCP_TEST_ALIAS": str(int(alias))},
+            text=True, capture_output=True, timeout=20,
+        )
+
+    if damage == "install_alias":
+        result = invoke(alias=True)
+        assert result.returncode == 90, result.stdout + result.stderr
+        assert "VERIFIER_CHECK_PHASE: execute" not in result.stderr
+        assert not list(trusted_verifier_root.glob("*/fallback-u*/.uv_sync_stamp"))
+        assert cache.read_text() == "unchanged"
+        result = invoke()
+        assert result.returncode == 0, result.stdout + result.stderr
+        payload, = trusted_verifier_root.glob("*/fallback-u*/.venv/payload")
+        assert payload.stat().st_ino != cache.stat().st_ino
+        return
+
+    result = invoke()
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload, = trusted_verifier_root.glob("*/fallback-u*/.venv/payload")
+    lock = payload.parents[2] / ".sync.lock"
+    inode = lock.stat().st_ino
+    if damage == "unknown_fifo":
+        os.mkfifo(payload.parent / "unknown-fifo")
+        previous = log.read_text()
+        result = invoke()
+        assert result.returncode == 90, result.stdout + result.stderr
+        assert previous == log.read_text()
+        assert (payload.parent / "unknown-fifo").exists()
+        return
+    payload.unlink()
+    os.link(cache, payload)
+    result = invoke()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "VERIFIER_SYNC_RECOVERED" in result.stderr
+    assert payload.stat().st_ino != cache.stat().st_ino
+    assert cache.read_text() == "unchanged"
+    assert lock.stat().st_ino == inode
+    assert "--link-mode copy" in log.read_text()
+    assert not list(trusted_verifier_root.glob("*/fallback-u*/.sync-incomplete-v1"))
+    result = invoke()
+    assert result.returncode == 0
+    assert "VERIFIER_CHECK_PHASE: sync" not in result.stderr
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_fallback_reuse_requires_same_toolchain_selection(
     tmp_path, trusted_verifier_root, locked,
@@ -903,6 +990,7 @@ def test_fallback_reuse_requires_same_toolchain_selection(
         '#!/bin/sh\n'
         'if [ "$1" = sync ]; then\n'
         '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  touch "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"\n'
         '  printf "#!/bin/sh\\nexit 0\\n" > "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
         '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python3"\n'
         'fi\n'
@@ -993,6 +1081,7 @@ def test_readonly_fallback_legacy_requirements_execute_without_source_mutation(
         "printf 'cwd=%s|env=%s|args=%s\\n' \"$PWD\" \"$UV_PROJECT_ENVIRONMENT\" \"$*\" >> \"$UV_LOG\"\n"
         "if [ \"$1\" = sync ]; then\n"
         "  mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "  touch \"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg\"\n"
         "  printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "  chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "fi\n"
@@ -1109,6 +1198,7 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
         "printf 'cwd=%s|args=%s\\n' \"$PWD\" \"$*\" >> \"$UV_LOG\"\n"
         "if [ \"$1\" = sync ]; then\n"
         "  mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "  touch \"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg\"\n"
         "  printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "  chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "fi\n"
@@ -1172,13 +1262,13 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
 def test_real_uv_cross_checkout_wheel_reuse(
     tmp_path, trusted_verifier_root, link_mode, capsys,
 ):
-    """Qualify cache reuse separately from writable environment sharing."""
+    """Production copy runner and direct uv negative controls for link modes."""
     import json
     import subprocess
     import time
     import zipfile
 
-    from mcp_client_tools import _build_readonly_fallback_script
+    from mcp_client_tools import _build_readonly_fallback_script, _verifier_project_root
 
     if shutil.which("uv") is None:
         pytest.skip("actual uv executable required")
@@ -1200,7 +1290,8 @@ def test_real_uv_cross_checkout_wheel_reuse(
     env = {key: value for key, value in os.environ.items() if not key.startswith("UV_")}
     env.update(
         UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", UV_NO_INDEX="1",
-        UV_NO_CONFIG="1", UV_LINK_MODE=link_mode, UV_CACHE_DIR=str(cache),
+        UV_NO_CONFIG="1", UV_LINK_MODE="hardlink" if link_mode == "copy" else link_mode,
+        UV_CACHE_DIR=str(cache),
         UV_FIND_LINKS=str(wheels), UV_PYTHON=sys.executable,
     )
 
@@ -1210,10 +1301,33 @@ def test_real_uv_cross_checkout_wheel_reuse(
         before = {path.name: path.read_bytes() for path in project.iterdir()}
         script = _build_readonly_fallback_script("pytest", str(project), ["."])
         start = time.monotonic_ns()
-        result = subprocess.run(
-            ["sh", "-c", script], env=env, text=True, capture_output=True,
-            timeout=30, check=False,
-        )
+        if link_mode == "copy":
+            result = subprocess.run(
+                ["sh", "-c", script], env=env, text=True, capture_output=True,
+                timeout=30, check=False,
+            )
+        else:
+            # Exercise deliberately unsafe modes only via direct fixture uv,
+            # never by disabling the production runner's copy admission.
+            root = Path(_verifier_project_root(str(project)))
+            venv = root / f"fallback-u{os.geteuid()}-{pwd.getpwuid(os.geteuid()).pw_name}" / ".venv"
+            venv.parent.mkdir(parents=True, mode=0o700)
+            commands = [
+                ["uv", "venv", "--python", sys.executable, str(venv)],
+                ["uv", "pip", "install", "--link-mode", link_mode, "--python",
+                 str(venv / "bin/python3"), "-r", str(project / "requirements.txt")],
+                [str(venv / "bin/pytest")],
+            ]
+            outputs = []
+            for command in commands:
+                result = subprocess.run(
+                    command, cwd=project, env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+                )
+                assert result.returncode == 0, result.stdout
+                outputs.append(result.stdout)
+            result.stdout = "\n".join(outputs)
+            result.stderr = ""
         elapsed_ms.append((time.monotonic_ns() - start) // 1_000_000)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "REUSE_FIXTURE_OK" in result.stdout
@@ -1284,7 +1398,16 @@ def test_real_uv_cross_checkout_wheel_reuse(
 
         # Restore the first private fixture installation so every peak
         # measures the same dependency payload.
-        a.write_bytes(payload)
+        # Actual legacy hardlink migration, with unchanged source and stamp.
+        # The production runner must observe the alias even on a warm hit.
+        a.unlink()
+        os.link(cached, a)
+        assert a.stat().st_ino == cached.stat().st_ino
+        migrated = run(first)
+        migration_ms = elapsed_ms.pop()
+        assert "VERIFIER_SYNC_RECOVERED" in migrated.stderr
+        assert a.stat().st_ino != cached.stat().st_ino
+        assert a.read_bytes() == b.read_bytes() == cached.read_bytes() == payload
         cache_bytes = allocated(cache)
         cache_breakdown_before = {path.name: allocated(path) for path in cache.iterdir()}
         cache_totals = []
@@ -1356,6 +1479,7 @@ def test_real_uv_cross_checkout_wheel_reuse(
                 "cache_breakdown_before": cache_breakdown_before,
                 "cache_breakdown_after": {path.name: allocated(path) for path in cache.iterdir()},
                 "cold_ms": elapsed_ms[0],
+                "legacy_migration_ms": migration_ms,
                 "warm_ms": elapsed_ms[1:],
                 "peak_allocated_bytes_per_root": peaks,
                 "residual_allocated_bytes_per_root": residuals,
@@ -1501,6 +1625,7 @@ def test_readonly_fallback_does_not_reuse_interrupted_sync_after_source_revert(
         "case \"$1\" in\n"
         "  sync)\n"
         "    mkdir -p \"$UV_PROJECT_ENVIRONMENT/bin\"\n"
+        "    touch \"$UV_PROJECT_ENVIRONMENT/pyvenv.cfg\"\n"
         "    printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "    chmod +x \"$UV_PROJECT_ENVIRONMENT/bin/python3\"\n"
         "    printf 'sync\\n' >> \"$UV_LOG\"\n"
@@ -3246,7 +3371,7 @@ class TestSyncRunPytestReadonlyFallback:
         assert "requirements-test.txt" in script
         assert "for req in requirements.txt requirements-dev.txt requirements-test.txt; do" in script
         assert 'req_src="$PROJECT_DIR/$req"' in script
-        assert 'verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" 2>&1' in script
+        assert 'verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" --link-mode copy 2>&1' in script
 
     def test_locked_project_keeps_primary_sync_path(self, monkeypatch, tmp_path):
         from mcp_client_tools import _run_uv_tool
@@ -3291,7 +3416,8 @@ class TestSyncRunPytestReadonlyFallback:
         assert result["result"]["job_id"] == "j-primary"
         assert "VERIFIER_CHECK_PHASE: sync" in captured["stdin"]
         assert "uv sync --frozen" in captured["stdin"]
-        assert "fallback-u" not in captured["stdin"]
+        assert "TMP_ROOT=" not in captured["stdin"]
+        assert '"$TMP_ROOT"' not in captured["stdin"]
 
 
 def test_redact_project_root_replaces_abs_paths():

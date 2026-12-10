@@ -1393,7 +1393,9 @@ def _build_readonly_fallback_script(
         # A legacy empty stamp or changed interpreter/installer selection
         # cannot authorize reuse, even with identical source manifests.
         'TOOLCHAIN_KEY=$(' + _fallback_toolchain_fingerprint_command() + ') || exit 90',
+        'ENV_STATE=$(' + sync_transaction_command("probe", fallback=True) + ') || exit 90',
         "NEED_SYNC=0",
+        'if [ "$ENV_STATE" != reuse ]; then NEED_SYNC=1; fi',
         'if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$TOOLCHAIN_KEY" ]; then NEED_SYNC=1; fi',
         'if [ ! -f "$SOURCE_META" ] || ! diff -q "$SOURCE_META_NEW" "$SOURCE_META" >/dev/null 2>&1; then NEED_SYNC=1; fi',
         'if [ -f "$PROJECT_DIR/uv.lock" ]; then',
@@ -1435,9 +1437,10 @@ def _build_readonly_fallback_script(
         "fi",
         # Stale/broken venv (dangling interpreter symlink, unreadable base
         # python, partial sync from a killed run) must not be reused.
+        "REBUILD_ENV=0",
         'if [ ! -x "$TMP_ROOT/.venv/bin/python3" ] || [ ! -r "$TMP_ROOT/.venv/bin/python3" ]; then',
         "  NEED_SYNC=1",
-        '  if [ -e "$TMP_ROOT/.venv" ]; then rm -rf "$TMP_ROOT/.venv"; fi',
+        "  REBUILD_ENV=1",
         '  rm -f "$STAMP"',
         "fi",
         "if [ $NEED_SYNC -eq 1 ]; then",
@@ -1447,6 +1450,11 @@ def _build_readonly_fallback_script(
         # Publish a new stamp only after all installs and snapshots succeed.
         '  rm -f "$STAMP"',
         '  echo "VERIFIER_CHECK_PHASE: sync" >&2',
+        '  if [ "$REBUILD_ENV" -eq 1 ]; then',
+        "    " + sync_transaction_command("begin_rebuild", fallback=True),
+        "  else",
+        "    " + sync_transaction_command("begin", fallback=True),
+        "  fi",
         # Reinstalled wheels can have identical file size and integer mtime.
         # Python's timestamp-based bytecode would then accept stale code.
         # Invalidate only this fallback's owned cache while FD9 is held.
@@ -1456,7 +1464,7 @@ def _build_readonly_fallback_script(
         # source project. --frozen forbids lock writes and the external venv
         # prevents .venv or package metadata writes inside the checkout.
         '    cd "$PROJECT_DIR"',
-        "    verifier_uv uv sync --all-extras --frozen --no-install-project 2>&1",
+        "    verifier_uv uv sync --all-extras --frozen --no-install-project --link-mode copy 2>&1",
         '    cp "$PROJECT_DIR/uv.lock" "$SOURCE_LOCK"',
         '    SYNC_PROJECT="$PROJECT_DIR"',
         "  else",
@@ -1465,13 +1473,13 @@ def _build_readonly_fallback_script(
         '    cp "$SOURCE_META_NEW" "$TMP_ROOT/pyproject.toml"',
         '    rm -f "$TMP_ROOT/uv.lock"',
         '    cd "$TMP_ROOT"',
-        "    verifier_uv uv sync --all-extras --no-install-project 2>&1",
+        "    verifier_uv uv sync --all-extras --no-install-project --link-mode copy 2>&1",
         f"    for req in {requirement_args}; do",
         '      req_src="$PROJECT_DIR/$req"',
         '      req_cache="$TMP_ROOT/.source-$(printf %s "$req" | tr / _)"',
         '      if [ -L "$req_src" ] || [ -L "$PROJECT_DIR/${req%%/*}" ]; then echo "VERIFIER_ROOT_UNSAFE: symlinked requirements source" >&2; exit 90; fi',
         '      if [ -f "$req_src" ]; then',
-        '        verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" 2>&1',
+        '        verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" --link-mode copy 2>&1',
         '        cp "$req_src" "$req_cache"',
         "      else",
         '        rm -f "$req_cache"',
@@ -1485,6 +1493,7 @@ def _build_readonly_fallback_script(
         '  if [ "$(' + _fallback_toolchain_fingerprint_command() + ')" != "$TOOLCHAIN_KEY" ]; then',
         '    echo "VERIFIER_BOOTSTRAP_FAILED: toolchain selection changed during sync" >&2; exit 90',
         "  fi",
+        "  " + sync_transaction_command("finish", fallback=True),
         '  printf "%s\\n" "$TOOLCHAIN_KEY" > "$STAMP"',
         "else",
         '  if [ $HAS_LOCK -eq 1 ]; then SYNC_PROJECT="$PROJECT_DIR"; else SYNC_PROJECT="$TMP_ROOT"; fi',
