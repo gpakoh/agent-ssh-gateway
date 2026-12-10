@@ -16,8 +16,12 @@ import json
 import os
 import re
 import stat
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from examples.mcp_server.agent_source_lifecycle import open_directory
 
@@ -116,6 +120,284 @@ def validate_pinned_manifest(content: bytes, expected_sha256: str) -> bytes:
             raise ValueError("duplicate wheelhouse package")
         seen.add(name)
     return content
+
+
+def flatten_locked_export(
+    exported: bytes, lock: bytes, *, expected_lock_sha256: str,
+) -> bytes:
+    """Project a trusted uv locked requirements export onto this Python runtime.
+
+    The caller must execute uv export --locked in a trusted, quiescent
+    producer with the intended extras/groups and all effective inputs
+    attested. This is not a resolver and arbitrary export bytes are not
+    a proof of dependency closure. The producer's locked packaging
+    library interprets PEP 508 markers; no source or index is contacted here.
+    Only hashes for wheels recorded by the exact lock may reach the result.
+    """
+    import tomllib
+
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.version import InvalidVersion, Version
+
+    if not isinstance(lock, bytes) or not 0 < len(lock) <= 16 * 1024**2:
+        raise ValueError("invalid producer lock size")
+    if hashlib.sha256(lock).hexdigest() != _digest(expected_lock_sha256):
+        raise ValueError("producer lock digest mismatch")
+    if not isinstance(exported, bytes) or not 0 < len(exported) <= 8 * 1024**2:
+        raise ValueError("invalid locked export size")
+    try:
+        document = tomllib.loads(lock.decode("utf-8"))
+        lines = exported.decode("ascii").split("\n")
+        if lines.pop() != "":
+            raise ValueError("unterminated locked export")
+    except (UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError("invalid producer inputs") from exc
+    packages = document.get("package")
+    if (type(document.get("version")) is not int or document["version"] != 1
+            or type(document.get("revision")) is not int or document["revision"] != 3
+            or not isinstance(packages, list) or not 0 < len(packages) <= _MAX_PACKAGES):
+        raise ValueError("unsupported producer lock")
+    candidates: dict[tuple[str, str], list[dict]] = {}
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("invalid locked package")
+        name, version = package.get("name"), package.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            raise ValueError("invalid locked package identity")
+        try:
+            canonical = re.sub(r"[-_.]+", "-", name).lower()
+            candidates.setdefault((canonical, str(Version(version))), []).append(package)
+        except InvalidVersion as exc:
+            raise ValueError("invalid locked package version") from exc
+
+    # uv emits one requirement followed by backslash-continuation hash
+    # options. Do not accept arbitrary requirements-file directives.
+    records: list[str] = []
+    pending: list[str] = []
+    for line in lines:
+        if not line or line != line.rstrip():
+            raise ValueError("invalid locked export record")
+        if pending and not line.lstrip().startswith("--hash=sha256:"):
+            raise ValueError("invalid locked export continuation")
+        if line.endswith("\\"):
+            pending.append(line[:-1].strip())
+            continue
+        records.append(" ".join([*pending, line.strip()]))
+        pending.clear()
+        if len(records) > _MAX_PACKAGES:
+            raise ValueError("locked export entry budget exhausted")
+    if pending:
+        raise ValueError("unterminated locked export continuation")
+
+    selected: dict[str, str] = {}
+    for record in records:
+        raw, separator, hashes = record.partition(" --hash=")
+        if not separator or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}(?: --hash=sha256:[0-9a-f]{64})*", hashes,
+        ):
+            raise ValueError("unsupported locked export hash options")
+        try:
+            requirement = Requirement(raw)
+            specifiers = list(requirement.specifier)
+            if (requirement.url is not None or len(specifiers) != 1
+                    or specifiers[0].operator != "==" or "*" in specifiers[0].version):
+                raise ValueError("unsupported locked export requirement")
+            version = str(Version(specifiers[0].version))
+        except (InvalidRequirement, InvalidVersion) as exc:
+            raise ValueError("unsupported locked export requirement") from exc
+        if requirement.marker is not None:
+            marker = str(requirement.marker)
+            # uv must have resolved extra/group selection before export.
+            # Do not silently drop dependencies with a selection variable.
+            if re.search(r"\b(?:extra|extras|dependency_groups)\b", marker):
+                raise ValueError("unresolved locked export selection")
+            if not requirement.marker.evaluate():
+                continue
+        name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+        matches = candidates.get((name, version), [])
+        if len(matches) != 1 or name in selected:
+            raise ValueError("ambiguous or missing locked export package")
+        package = matches[0]
+        source = package.get("source")
+        if (not isinstance(source, dict) or set(source) != {"registry"}
+                or not isinstance(source["registry"], str)):
+            raise ValueError("non-registry locked export package")
+        wheels = package.get("wheels")
+        if not isinstance(wheels, list) or not wheels or len(wheels) > _MAX_WHEELS:
+            raise ValueError("no approved locked wheels")
+        wheel_hashes: set[str] = set()
+        for wheel in wheels:
+            if not isinstance(wheel, dict) or not isinstance(wheel.get("hash"), str):
+                raise ValueError("invalid locked wheel")
+            value = wheel["hash"]
+            if not value.startswith("sha256:"):
+                raise ValueError("invalid locked wheel hash")
+            wheel_hashes.add(_digest(value.removeprefix("sha256:")))
+        approved = wheel_hashes.copy()
+        sdist = package.get("sdist")
+        if sdist is not None:
+            if not isinstance(sdist, dict) or not isinstance(sdist.get("hash"), str):
+                raise ValueError("invalid locked sdist")
+            value = sdist["hash"]
+            if not value.startswith("sha256:"):
+                raise ValueError("invalid locked sdist hash")
+            approved.add(_digest(value.removeprefix("sha256:")))
+        requested = set(re.findall(r"sha256:([0-9a-f]{64})", hashes))
+        if not requested <= approved or not requested & wheel_hashes:
+            raise ValueError("export hash not approved by lock or no wheel hash")
+        # Preserve the lock's exact textual version for the wheel index.
+        selected[name] = (
+            f"{name}=={package['version']}"
+            + "".join(f" --hash=sha256:{sha}" for sha in sorted(requested & wheel_hashes))
+        )
+    content = ("\n".join(selected[name] for name in sorted(selected)) + "\n").encode("ascii")
+    return validate_pinned_manifest(content, hashlib.sha256(content).hexdigest())
+
+
+@dataclass(frozen=True)
+class LockedWheel:
+    filename: str
+    sha256: str
+    size: int
+    url: str
+
+
+@dataclass(frozen=True)
+class LockedWheelSelection:
+    requirements: bytes
+    wheels: tuple[LockedWheel, ...]
+
+
+def select_locked_wheels(
+    exported: bytes, lock: bytes, *, expected_lock_sha256: str,
+) -> LockedWheelSelection:
+    """Select one compatible PyPI wheel per exported pin on the producer runtime.
+
+    No network I/O or source build is performed. This initial producer
+    supports the project's existing PyPI lock contract only. The caller
+    must use the same attested platform/Python runtime for consumption.
+    """
+    import tomllib
+    from urllib.parse import unquote, urlsplit
+
+    from packaging.tags import sys_tags
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+    from packaging.version import Version
+
+    manifest = flatten_locked_export(exported, lock, expected_lock_sha256=expected_lock_sha256)
+    packages = tomllib.loads(lock.decode("utf-8"))["package"]
+    ranks = {tag: index for index, tag in enumerate(sys_tags())}
+    by_pin = {(re.sub(r"[-_.]+", "-", entry["name"]).lower(), str(Version(entry["version"]))): entry
+              for entry in packages}
+    result: list[LockedWheel] = []
+    selected_lines: list[str] = []
+    total = 0
+    for line in manifest.decode("ascii").splitlines():
+        match = _PIN.fullmatch(line)
+        assert match is not None
+        name, version = match.groups()
+        hashes = set(re.findall(r"--hash=sha256:([0-9a-f]{64})", line))
+        package = by_pin[name, str(Version(version))]
+        if package["source"] != {"registry": "https://pypi.org/simple"}:
+            raise ValueError("unapproved wheel registry")
+        compatible: list[tuple[int, str, LockedWheel]] = []
+        filenames: set[str] = set()
+        for wheel in package["wheels"]:
+            sha = wheel["hash"].removeprefix("sha256:")
+            if sha not in hashes:
+                continue
+            url, size = wheel.get("url"), wheel.get("size")
+            if not isinstance(url, str) or type(size) is not int or not 0 < size <= _MAX_WHEEL_BYTES:
+                raise ValueError("invalid locked wheel acquisition record")
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or parsed.netloc != "files.pythonhosted.org"
+                    or parsed.query or parsed.fragment or not parsed.path.startswith("/packages/")):
+                raise ValueError("unapproved wheel origin")
+            filename = unquote(parsed.path.rsplit("/", 1)[-1])
+            file_match = _WHEEL_NAME.fullmatch(filename)
+            if file_match is None:
+                raise ValueError("invalid locked wheel filename")
+            if filename in filenames:
+                raise ValueError("ambiguous locked wheel filename")
+            filenames.add(filename)
+            try:
+                parsed_name, parsed_version, _, tags = parse_wheel_filename(filename)
+            except InvalidWheelFilename as exc:
+                raise ValueError("invalid locked wheel filename") from exc
+            if (parsed_name != name or parsed_version != Version(version)
+                    or file_match.group(2) != version):
+                raise ValueError("locked wheel filename does not match pin")
+            matches = [ranks[tag] for tag in tags if tag in ranks]
+            if matches:
+                compatible.append((min(matches), filename, LockedWheel(filename, sha, size, url)))
+        if not compatible:
+            raise ValueError(f"no compatible locked wheel for {name}")
+        # Prefer the best supported tag. Within the same tag rank select
+        # deterministically by exact filename, never by a mutable index.
+        chosen = min(compatible, key=lambda value: value[:2])[2]
+        total += chosen.size
+        if total > _MAX_WHEEL_BYTES:
+            raise ValueError("wheel acquisition byte budget exhausted")
+        result.append(chosen)
+        selected_lines.append(f"{name}=={version} --hash=sha256:{chosen.sha256}")
+    content = ("\n".join(selected_lines) + "\n").encode("ascii")
+    validate_pinned_manifest(content, hashlib.sha256(content).hexdigest())
+    return LockedWheelSelection(content, tuple(result))
+
+
+@dataclass(frozen=True)
+class StagedWheelhouse:
+    root: Path
+    requirements: bytes
+    wheel_index_sha256: str
+
+
+@contextmanager
+def stage_locked_wheelhouse(
+    exported: bytes,
+    lock: bytes,
+    *,
+    expected_lock_sha256: str,
+    scratch: Path,
+    fetch: Callable[[LockedWheel], AbstractContextManager[BinaryIO]],
+) -> Iterator[StagedWheelhouse]:
+    """Acquire exact selected wheels into one private, disposable build input.
+
+    Fetch is an internal trusted producer transport, not a caller URL or
+    an exposed download endpoint. The caller owns an exclusive scratch root
+    and must impose a transport deadline. Nothing is published by this
+    function; consume the staging directory only within the context.
+    Every byte is checked against the trusted lock size and SHA-256 before
+    an immutable image publisher can receive the completed directory.
+    Normal exit and exceptions remove this test/build-owned staging tree;
+    process death requires separate executor scratch lifecycle admission.
+    """
+    selection = select_locked_wheels(exported, lock, expected_lock_sha256=expected_lock_sha256)
+    with open_directory(scratch) as fd:
+        value = os.fstat(fd)
+        if value.st_uid != os.geteuid() or value.st_mode & 0o077:
+            raise ValueError("producer scratch is not private")
+        with tempfile.TemporaryDirectory(prefix="wheelhouse-", dir=scratch) as temporary:
+            root = Path(temporary)
+            for wheel in selection.wheels:
+                digest = hashlib.sha256()
+                left = wheel.size
+                with fetch(wheel) as source, (root / wheel.filename).open("xb") as output:
+                    while left:
+                        data = source.read(min(left, 1024 * 1024))
+                        if not data or len(data) > left:
+                            raise ValueError("locked wheel size mismatch")
+                        digest.update(data)
+                        output.write(data)
+                        left -= len(data)
+                    if source.read(1):
+                        raise ValueError("locked wheel size mismatch")
+                if digest.hexdigest() != wheel.sha256:
+                    raise ValueError("locked wheel digest mismatch")
+            index = observe_wheel_index(
+                root, selection.requirements, hashlib.sha256(selection.requirements).hexdigest(),
+            )
+            yield StagedWheelhouse(root, selection.requirements, index)
 
 
 def _stat_identity(value: os.stat_result) -> tuple[int, ...]:
