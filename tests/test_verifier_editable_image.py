@@ -1,0 +1,164 @@
+"""Exact source and backend admission for the offline editable image."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import tarfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+from examples.mcp_server import verifier_editable_image as editable
+from examples.mcp_server import verifier_wheelhouse_image as image
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _archive(entries):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, value in entries:
+            entry = tarfile.TarInfo(name)
+            if value is None:
+                entry.type = tarfile.DIRTYPE
+                archive.addfile(entry)
+            elif isinstance(value, tarfile.TarInfo):
+                archive.addfile(value)
+            else:
+                entry.size = len(value)
+                archive.addfile(entry, io.BytesIO(value))
+    stream.seek(0)
+    return stream
+
+
+def _files():
+    return [(name, name.encode()) for name in sorted(
+        editable._FILES | {"app/__init__.py", *editable.TYPE_TARGETS}
+    )]
+
+
+def test_extract_exact_source_and_detect_tracked_change(tmp_path):
+    project = tmp_path / "source"
+    entries = [("app", None), ("tests", None), *_files()]
+    before = editable.extract_source(_archive(entries), project)
+    assert before == {name: _sha(data) for name, data in _files()}
+    editable._source_unchanged(project, before)
+    (project / "app/build_info.py").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="modified tracked source"):
+        editable._source_unchanged(project, before)
+
+
+@pytest.mark.parametrize("name", ["../outside", "/absolute", "tests/unrelated.py",
+                                 "app/../escape", ".git/config", "app/.hidden",
+                                 "app/back\\slash", "app/control\x01name"])
+def test_extract_refuses_unapproved_paths(tmp_path, name):
+    with pytest.raises(ValueError):
+        editable.extract_source(_archive([*_files(), (name, b"bad")]), tmp_path / "source")
+    assert not (tmp_path / "outside").exists()
+
+
+@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE])
+def test_extract_refuses_nonregular_entries(tmp_path, kind):
+    item = tarfile.TarInfo("app/unsafe")
+    item.type = kind
+    item.linkname = "/outside"
+    with pytest.raises(ValueError):
+        editable.extract_source(_archive([*_files(), (item.name, item)]), tmp_path / "source")
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "missing", "byte_budget", "entry_budget"])
+def test_extract_rejects_incomplete_ambiguous_or_unbounded_source(tmp_path, monkeypatch, damage):
+    entries = _files()
+    if damage == "duplicate":
+        entries.append(entries[0])
+    elif damage == "missing":
+        entries.pop()
+    elif damage == "byte_budget":
+        monkeypatch.setattr(editable, "_MAX_SOURCE_BYTES", 1)
+    else:
+        monkeypatch.setattr(editable, "_MAX_SOURCE_ENTRIES", 1)
+    with pytest.raises(ValueError):
+        editable.extract_source(_archive(entries), tmp_path / "source")
+
+
+def test_build_metadata_accepts_exact_gateway_and_rejects_override(tmp_path):
+    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+    version = editable._build_metadata(tmp_path)
+    assert version
+    (tmp_path / "setup.py").touch()
+    with pytest.raises(ValueError, match="build override"):
+        editable._build_metadata(tmp_path)
+    (tmp_path / "setup.py").unlink()
+    content = (tmp_path / "pyproject.toml").read_text()
+    (tmp_path / "pyproject.toml").write_text(content.replace("setuptools>=68.0", "setuptools"))
+    with pytest.raises(ValueError, match="build-system"):
+        editable._build_metadata(tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["none", "manifest", "wheel", "additional", "badname"])
+def test_separate_build_artifact_integrity(tmp_path, monkeypatch, damage):
+    root = tmp_path / "artifact"
+    root.mkdir()
+    wheels = root / "wheels"
+    wheels.mkdir()
+    payload = b"fixture wheel bytes"
+    pin = f"setuptools==84.2.1 --hash=sha256:{_sha(payload)}\n".encode()
+    monkeypatch.setattr(editable, "BUILD_PIN", pin)
+    # Real image authority and readonly mount are proven by the Docker gate.
+    monkeypatch.setattr(image, "_trusted", lambda *_args, **_kw: None)
+    (root / "requirements.txt").write_bytes(pin)
+    wheel = wheels / "setuptools-84.2.1-py3-none-any.whl"
+    wheel.write_bytes(payload)
+    if damage == "manifest":
+        (root / "requirements.txt").write_bytes(b"bad")
+    elif damage == "wheel":
+        wheel.write_bytes(b"bad")
+    elif damage == "additional":
+        (wheels / "extra.whl").touch()
+    elif damage == "badname":
+        wheel.rename(wheels / "setuptools-84.2.1-other.whl")
+    if damage == "none":
+        index = editable.read_build_artifact(root)
+        key = editable.editable_key("a" * 64, index)
+        assert len(key) == 64
+        assert key != editable.editable_key("b" * 64, index)
+        assert key != editable.editable_key("a" * 64, "c" * 64)
+    else:
+        with pytest.raises(ValueError):
+            editable.read_build_artifact(root)
+
+
+def test_build_pin_matches_reviewed_image_input():
+    path = ROOT / "docker/verifier-wheelhouse/build-requirements.txt"
+    assert path.read_bytes() == editable.BUILD_PIN
+
+
+def test_editable_image_gate_is_offline_exact_source_and_isolated():
+    data = yaml.safe_load((ROOT / ".github/workflows/verifier-wheelhouse.yml").read_text())
+    script = data["jobs"]["qualify-wheelhouse"]["steps"][1]["run"]
+    assert 'git archive --format=tar "$GITHUB_SHA"' in script
+    assert "--rm -i --network none --read-only --cap-drop ALL" in script
+    assert '--entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image "$base"' in script
+    assert script.index("verifier_editable_image") < script.index("WHEELHOUSE_IMAGE_QUALIFICATION_PASS")
+    dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
+    assert "--no-cache-dir --no-deps --only-binary=:all: --require-hashes" in dockerfile
+    assert "COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py" in dockerfile
+    assert "COPY app" not in dockerfile
+    assert "COPY tests" not in dockerfile
+
+
+def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 0)
+    with pytest.raises(ValueError, match="nonroot"):
+        editable.install_editable(tmp_path / "project", tmp_path / "env", tmp_path,
+                                  base="unused", root=tmp_path, build_root=tmp_path)
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 1000)
+    with pytest.raises(ValueError, match="read-only"):
+        editable.install_editable(tmp_path / "project", tmp_path / "env", tmp_path,
+                                  base="unused", root=tmp_path, build_root=tmp_path)
