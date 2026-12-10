@@ -1502,6 +1502,7 @@ def test_real_uv_hash_pinned_wheelhouse_without_persistent_cache(
     from examples.mcp_server.verifier_wheelhouse import (
         WheelhouseIdentity,
         build_offline_install_plan,
+        observe_wheel_index,
     )
 
     uv_path = shutil.which("uv")
@@ -1536,19 +1537,18 @@ def test_real_uv_hash_pinned_wheelhouse_without_persistent_cache(
             archive.writestr(f"{dist}/RECORD", "")
         digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
         records.append(f"{name.replace('_', '-')}==1.0 --hash=sha256:{digest}\n")
-    requirements = wheelhouse / "requirements.txt"
+    requirements = tmp_path / "requirements.txt"
     requirements.write_text("".join(records))
     expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheelhouse.iterdir()}
+    manifest_sha = hashlib.sha256(requirements.read_bytes()).hexdigest()
 
     # Fixture-only descriptor; the real producer must attest the base
     # image, complete dependency inputs and runtime. Never publish this key.
     identity = WheelhouseIdentity(
         trust_domain="fixture:no-production",
-        effective_inputs_sha256=expected["requirements.txt"],
-        requirements_sha256=expected["requirements.txt"],
-        wheel_index_sha256=hashlib.sha256(
-            json.dumps(expected, sort_keys=True).encode("ascii")
-        ).hexdigest(),
+        effective_inputs_sha256=manifest_sha,
+        requirements_sha256=manifest_sha,
+        wheel_index_sha256=observe_wheel_index(wheelhouse, requirements.read_bytes(), manifest_sha),
         base_image_sha256="0" * 64,
         python_runtime_sha256=hashlib.sha256(sys.version.encode()).hexdigest(),
         installer_sha256=hashlib.sha256(Path(uv_path).read_bytes()).hexdigest(),
@@ -1630,9 +1630,18 @@ def test_real_uv_hash_pinned_wheelhouse_without_persistent_cache(
     # Missing transitive pin cannot fall back to a live index or sdist.
     incomplete = tmp_path / "incomplete.txt"
     incomplete.write_text(records[1])
-    result = install(tmp_path / "incomplete-env", manifest=incomplete)
-    assert result.returncode != 0, result.stdout + result.stderr
-    assert not list((tmp_path / "incomplete-env").rglob("wheelhouse_consumer.py"))
+    with pytest.raises(ValueError, match="exact pin"):
+        install(tmp_path / "incomplete-env", manifest=incomplete)
+    assert not (tmp_path / "incomplete-env").exists()
+
+    # Retain an actual uv negative control after preflight, to exercise
+    # defense in depth if an admitted artifact is subsequently corrupted.
+    tampered_root = tmp_path / "tampered-env"
+    plan = build_offline_install_plan(
+        uv=Path(uv_path), python=Path(sys.executable), wheelhouse=wheelhouse,
+        destination=tampered_root, content=requirements.read_bytes(),
+        identity=identity, expected_key=expected_key,
+    )
 
     # A different valid wheel with the same filename/version must not be
     # admitted under the old hash. Test valid ZIP replacement, not just
@@ -1641,7 +1650,12 @@ def test_real_uv_hash_pinned_wheelhouse_without_persistent_cache(
     with zipfile.ZipFile(wheel, "a") as archive:
         archive.writestr("tampered.txt", b"changed")
     assert snapshot() != expected
-    result = install(tmp_path / "tampered-env")
+    with pytest.raises(ValueError, match="hash"):
+        install(tampered_root)
+    assert not tampered_root.exists()
+    created = call(plan.create_argv)
+    assert created.returncode == 0, created.stdout + created.stderr
+    result = call(plan.install_argv, content=plan.requirements.decode("ascii"))
     assert result.returncode != 0, result.stdout + result.stderr
     assert "hash" in result.stderr.lower(), result.stdout + result.stderr
     assert not list((tmp_path / "tampered-env").rglob("wheelhouse_payload.bin"))
