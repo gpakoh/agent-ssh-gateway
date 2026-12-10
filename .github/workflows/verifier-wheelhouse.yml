@@ -1,0 +1,74 @@
+name: Verifier wheelhouse qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/verifier-wheelhouse.yml'
+      - 'docker/verifier-wheelhouse/**'
+      - 'examples/mcp_server/verifier_wheelhouse.py'
+      - 'examples/mcp_server/verifier_wheelhouse_image.py'
+      - 'examples/mcp_server/verifier_editable_image.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  workflow_dispatch:
+    inputs:
+      base_digest:
+        description: Exact previously admitted SSHD OCI digest (sha256 hex, no prefix)
+        required: true
+        type: string
+        default: '23ae16e6d48ecad5cd942da7be7f1420ba98e6baa91589cdc9830936bf4e97f8'
+jobs:
+  qualify-wheelhouse:
+    if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
+    runs-on: docker-e2e-ci
+    timeout-minutes: 45
+    container:
+      image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_DIGEST: ${{ inputs.base_digest || '23ae16e6d48ecad5cd942da7be7f1420ba98e6baa91589cdc9830936bf4e97f8' }}
+      DOCKER_HTTP_PROXY: ${{ vars.CI_DOCKER_HTTP_PROXY }}
+      DOCKER_HTTPS_PROXY: ${{ vars.CI_DOCKER_HTTPS_PROXY }}
+      DOCKER_NO_PROXY: ${{ vars.CI_DOCKER_NO_PROXY }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and qualify one exact immutable local image
+        run: |
+          set -euo pipefail
+          [[ "$BASE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base="192.168.1.103:3005/gpakoh/ssh-gateway-sshd@sha256:$BASE_DIGEST"
+          # The approved base is already present on the deployed runner host.
+          # No credential is mounted into this PR job and no tag is published.
+          docker image inspect "$base" >/dev/null
+          iidfile="$(mktemp)"
+          trap 'rm -f -- "$iidfile"' EXIT
+          docker build -f docker/verifier-wheelhouse/Dockerfile \
+            --iidfile "$iidfile" --build-arg SSHD_BASE="$base" \
+            --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
+            --build-arg https_proxy="$DOCKER_HTTPS_PROXY" \
+            --build-arg no_proxy="$DOCKER_NO_PROXY" \
+            --build-arg HTTP_PROXY="$DOCKER_HTTP_PROXY" \
+            --build-arg HTTPS_PROXY="$DOCKER_HTTPS_PROXY" \
+            --build-arg NO_PROXY="$DOCKER_NO_PROXY" .
+          image="$(cat "$iidfile")"
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
+          echo "WHEELHOUSE_IMAGE_OBSERVED source=$GITHUB_SHA base=$base image=$image"
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --user mcpuser \
+            --memory 2g --cpus 2 --pids-limit 256 \
+            --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g,mode=1777 \
+            --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_wheelhouse_image \
+            qualify /opt/mcp-wheelhouse-qualifier "$base"
+          # No checkout copy in any image layer. Send a bounded tracked
+          # source subset of this same exact commit to disposable tmpfs.
+          git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+            tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
+            docker run --rm -i --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges:true --user mcpuser \
+              --memory 2g --cpus 2 --pids-limit 256 \
+              --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g,mode=1777 \
+              --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image "$base"
+          echo "WHEELHOUSE_IMAGE_QUALIFICATION_PASS image=$image source=$GITHUB_SHA"
