@@ -1168,6 +1168,94 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
     assert not (project / ".venv").exists()
 
 
+@pytest.mark.parametrize("link_mode", ["copy", "clone", "hardlink"])
+def test_real_uv_cross_checkout_wheel_reuse(
+    tmp_path, trusted_verifier_root, link_mode,
+):
+    """Qualify cache reuse separately from writable environment sharing."""
+    import subprocess
+    import zipfile
+
+    from mcp_client_tools import _build_readonly_fallback_script
+
+    if shutil.which("uv") is None:
+        pytest.skip("actual uv executable required")
+    # Keep cache and environments on the same filesystem: a cross-device
+    # fallback would hide the hardlink aliasing risk we intend to exercise.
+    cache = trusted_verifier_root / "isolated-wheel-cache"
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    wheel = wheels / "verifier_reuse_fixture-1.0-py3-none-any.whl"
+    dist = "verifier_reuse_fixture-1.0.dist-info"
+    payload = b"fixture-data" * 32768
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("verifier_reuse_fixture.py", "def main(): print('REUSE_FIXTURE_OK')\n")
+        archive.writestr("verifier_reuse_payload.bin", payload)
+        archive.writestr(f"{dist}/METADATA", "Metadata-Version: 2.1\nName: verifier-reuse-fixture\nVersion: 1.0\n")
+        archive.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr(f"{dist}/entry_points.txt", "[console_scripts]\npytest = verifier_reuse_fixture:main\n")
+        archive.writestr(f"{dist}/RECORD", "")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("UV_")}
+    env.update(
+        UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", UV_NO_INDEX="1",
+        UV_NO_CONFIG="1", UV_LINK_MODE=link_mode, UV_CACHE_DIR=str(cache),
+        UV_FIND_LINKS=str(wheels), UV_PYTHON=sys.executable,
+    )
+
+    def run(project):
+        before = {path.name: path.read_bytes() for path in project.iterdir()}
+        script = _build_readonly_fallback_script("pytest", str(project), ["."])
+        result = subprocess.run(
+            ["sh", "-c", script], env=env, text=True, capture_output=True,
+            timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "REUSE_FIXTURE_OK" in result.stdout
+        assert {path.name: path.read_bytes() for path in project.iterdir()} == before
+        return result
+
+    first, second = tmp_path / "candidate-a", tmp_path / "candidate-b"
+    for project in (first, second):
+        project.mkdir()
+        (project / "requirements.txt").write_text("verifier-reuse-fixture==1.0\n")
+    cold = run(first)
+    cached, = cache.rglob("verifier_reuse_payload.bin")
+    initial = cached.stat()
+    warm = run(second)
+    assert "Prepared 1 package" in cold.stdout
+    assert "Prepared 1 package" not in warm.stdout
+    assert list(cache.rglob("verifier_reuse_payload.bin")) == [cached]
+    final = cached.stat()
+    assert (initial.st_dev, initial.st_ino, initial.st_mtime_ns) == (
+        final.st_dev, final.st_ino, final.st_mtime_ns,
+    )
+    installed = []
+    for project in (first, second):
+        root, = trusted_verifier_root.glob(project.name + "-*")
+        file, = root.glob("fallback-u*/.venv/lib/python*/site-packages/verifier_reuse_payload.bin")
+        installed.append(file)
+    a, b = installed
+    assert a.stat().st_dev == b.stat().st_dev == cached.stat().st_dev
+    assert a.read_bytes() == b.read_bytes() == cached.read_bytes() == payload
+    # Only copy is qualified for a reusable mutable checkout environment.
+    # Clone is deliberately observational: on a filesystem without reflink
+    # support uv can fall back to hardlinks. Never treat its name as proof
+    # of isolation. Record actual file identity rather than assuming mode.
+    def identity(path):
+        value = path.stat()
+        return value.st_dev, value.st_ino
+
+    a_id, b_id, cache_id = map(identity, (a, b, cached))
+    if link_mode == "copy":
+        assert len({a_id, b_id, cache_id}) == 3
+    a.write_bytes(b"changed")
+    assert b.read_bytes() == (b"changed" if a_id == b_id else payload)
+    assert cached.read_bytes() == (b"changed" if a_id == cache_id else payload)
+    if link_mode == "copy":
+        # Warm cache reuse did not alias either writable installation.
+        assert b.read_bytes() == cached.read_bytes() == payload
+
+
 @pytest.mark.parametrize("directive", ["-r", "--requirement", "-c", "--constraint"])
 def test_real_uv_requirements_include_change_invalidates_cached_environment(
     tmp_path, trusted_verifier_root, directive,
