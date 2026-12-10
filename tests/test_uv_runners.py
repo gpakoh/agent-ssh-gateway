@@ -1170,10 +1170,12 @@ def test_readonly_fallback_nested_requirements_resync_without_source_mutation(
 
 @pytest.mark.parametrize("link_mode", ["copy", "clone", "hardlink"])
 def test_real_uv_cross_checkout_wheel_reuse(
-    tmp_path, trusted_verifier_root, link_mode,
+    tmp_path, trusted_verifier_root, link_mode, capsys,
 ):
     """Qualify cache reuse separately from writable environment sharing."""
+    import json
     import subprocess
+    import time
     import zipfile
 
     from mcp_client_tools import _build_readonly_fallback_script
@@ -1202,19 +1204,25 @@ def test_real_uv_cross_checkout_wheel_reuse(
         UV_FIND_LINKS=str(wheels), UV_PYTHON=sys.executable,
     )
 
+    elapsed_ms = []
+
     def run(project):
         before = {path.name: path.read_bytes() for path in project.iterdir()}
         script = _build_readonly_fallback_script("pytest", str(project), ["."])
+        start = time.monotonic_ns()
         result = subprocess.run(
             ["sh", "-c", script], env=env, text=True, capture_output=True,
             timeout=30, check=False,
         )
+        elapsed_ms.append((time.monotonic_ns() - start) // 1_000_000)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "REUSE_FIXTURE_OK" in result.stdout
         assert {path.name: path.read_bytes() for path in project.iterdir()} == before
         return result
 
-    first, second = tmp_path / "candidate-a", tmp_path / "candidate-b"
+    store = tmp_path / ".mcp-candidate-clones"
+    store.mkdir()
+    first, second = store / "candidate-a", store / "candidate-b"
     for project in (first, second):
         project.mkdir()
         (project / "requirements.txt").write_text("verifier-reuse-fixture==1.0\n")
@@ -1254,6 +1262,106 @@ def test_real_uv_cross_checkout_wheel_reuse(
     if link_mode == "copy":
         # Warm cache reuse did not alias either writable installation.
         assert b.read_bytes() == cached.read_bytes() == payload
+
+        # Qualify the actual terminal-verifier primitive with generated uv
+        # environments. This fixture owns all sources; it is not the Git
+        # delivery/registry admission transaction or a production GC run.
+        from examples.mcp_server.verifier_storage import (
+            terminal_verifier_lease,
+            verifier_project_root,
+        )
+
+        def allocated(path):
+            seen = set()
+            total = 0
+            for entry in (path, *path.rglob("*")):
+                value = entry.lstat()
+                key = (value.st_dev, value.st_ino)
+                if key not in seen:
+                    total += value.st_blocks * 512
+                    seen.add(key)
+            return total
+
+        # Restore the first private fixture installation so every peak
+        # measures the same dependency payload.
+        a.write_bytes(payload)
+        cache_bytes = allocated(cache)
+        cache_breakdown_before = {path.name: allocated(path) for path in cache.iterdir()}
+        cache_totals = []
+        peaks = []
+        residuals = []
+        retained_totals = []
+
+        def reclaim(project):
+            root = Path(verifier_project_root(str(project)))
+            lock = root / ".sync.lock"
+            inode = lock.stat().st_ino
+            peaks.append(allocated(root))
+            with terminal_verifier_lease(project) as lease:
+                assert lease.state == "locked"
+                assert lease.reclaim(project) == {
+                    "state": "deferred_unsafe", "removed_trees": 0,
+                }
+                # Only test-owned, exact source; never an actual checkout.
+                (project / "requirements.txt").unlink()
+                project.rmdir()
+                result = lease.reclaim(project)
+                assert result["state"] == "reclaimed"
+                assert result["removed_trees"] >= 1
+                assert lease.reclaim(project) == {
+                    "state": "reclaimed", "removed_trees": 0,
+                }
+            assert lock.stat().st_ino == inode
+            assert not list(root.rglob(".venv"))
+            assert not list(root.rglob(".pycache"))
+            assert cached.read_bytes() == payload
+            residuals.append(allocated(root))
+            assert residuals[-1] < peaks[-1]
+            retained_totals.append(sum(residuals))
+            cache_totals.append(allocated(cache))
+
+        # A/B simultaneously live before the first reclaim; then 8 fresh
+        # independent checkout identities against the same prepared wheel.
+        reclaim(first)
+        assert b.read_bytes() == payload
+        reclaim(second)
+        for index in range(8):
+            project = store / f"candidate-cycle-{index}"
+            project.mkdir()
+            (project / "requirements.txt").write_text("verifier-reuse-fixture==1.0\n")
+            result = run(project)
+            assert "Prepared 1 package" not in result.stdout
+            assert list(cache.rglob("verifier_reuse_payload.bin")) == [cached]
+            file, = Path(verifier_project_root(str(project))).rglob("verifier_reuse_payload.bin")
+            assert file.stat().st_nlink == 1
+            assert file.stat().st_ino != cached.stat().st_ino
+            assert file.read_bytes() == payload
+            reclaim(project)
+        assert len(residuals) == 10
+        # Prepared payload is immutable across cycles; uv can retain small
+        # per-project metadata even when it reuses the actual wheel.
+        observed = cached.stat()
+        assert (observed.st_dev, observed.st_ino, observed.st_mtime_ns) == (
+            initial.st_dev, initial.st_ino, initial.st_mtime_ns,
+        )
+        assert sum(residuals) < sum(peaks)
+        # Report actual allocated directory blocks, not unique extents or
+        # global disk delta. Stable wheel storage does not mean total zero
+        # growth: lock/metadata roots intentionally survive reclamation.
+        with capsys.disabled():
+            print("VERIFIER_REUSE_CYCLES " + json.dumps({
+                "cycles": len(residuals),
+                "cache_allocated_bytes_after_ab": cache_bytes,
+                "cache_allocated_bytes_per_cycle": cache_totals,
+                "cache_breakdown_before": cache_breakdown_before,
+                "cache_breakdown_after": {path.name: allocated(path) for path in cache.iterdir()},
+                "cold_ms": elapsed_ms[0],
+                "warm_ms": elapsed_ms[1:],
+                "peak_allocated_bytes_per_root": peaks,
+                "residual_allocated_bytes_per_root": residuals,
+                "cumulative_residual_bytes": retained_totals,
+                "sum_per_root_allocated_reduction_bytes": sum(peaks) - sum(residuals),
+            }, sort_keys=True))
 
 
 @pytest.mark.parametrize("directive", ["-r", "--requirement", "-c", "--constraint"])

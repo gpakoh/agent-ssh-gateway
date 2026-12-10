@@ -83,6 +83,41 @@ terminal-cycle retention, including changed dependency inputs and
 interrupted/concurrent publication. This fixture is a prerequisite,
 not closure of the #1133 storage reduction gate.
 
+## Ten terminal cycles: native fixture observation
+
+The copy-mode cross-checkout fixture additionally creates ten independent
+source identities, with two simultaneously present before the first
+reclamation. It exercises the real terminal_verifier_lease primitive,
+verifies refusal while the fixture source exists, removes only its own
+test source, verifies generated venv/bytecode absence, idempotent reclaim,
+stable lock inode, unchanged cached wheel bytes and no repeated wheel
+preparation. This is the lower-level cleanup primitive, not an end-to-end
+Git delivery/registry transaction. It does not touch production storage.
+
+Native executor observation on 2026-12-10, job
+526ff5ee-098e-4e53-a989-1e2e14247501 (three link-mode tests passed):
+the first two active fixture roots occupied 1,662,976 bytes each; the
+remaining eight 1,667,072 bytes each. All ten retained 32,768 bytes per
+root after reclaim (327,680 bytes total), including intentionally retained
+lock/metadata directories. Summed per-root allocated reduction was
+16,334,848 bytes. The one fixture wheel archive retained 425,984 bytes.
+Total uv cache allocation increased from 483,328 to 516,096 bytes between
+the A/B and final observations: the entire 32,768-byte increase was in
+interpreter-v4, not archive-v0 or wheels-v6. The test originally assumed
+constant total cache allocation; actual observation disproved that
+assumption, so the portable test separately verifies wheel identity and
+reports cache categories and per-cycle allocation instead.
+
+Cold elapsed time was 2,135 ms; the nine warm runs ranged from 1,457 to
+2,134 ms. These are elapsed fixture invocations, not isolated dependency
+install time or a performance guarantee. Measurements use lstat st_blocks
+times 512, counting each device/inode once per measured tree and not
+following symlinks. They do not measure unique physical extents, host
+writes, or a global df delta. The tiny local wheel is not representative
+of production dependency graphs. Retained metadata still grows with
+checkout identities, so neither total retention stabilization nor the
+immutable cross-trust-domain artifact design is qualified by this test.
+
 ## Primary runner copy admission
 
 The primary locked Python runner now requests `uv sync --link-mode copy`
