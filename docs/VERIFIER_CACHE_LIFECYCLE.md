@@ -313,6 +313,51 @@ consumption, concurrent publication and restart, production dependency
 graphs, and full registered-candidate terminal cycles before enabling
 reuse in production. No global cache deletion or physical savings claim.
 
+## Actual Gateway graph acquisition and offline qualification
+
+The producer now snapshots the two supported exact inputs (pyproject.toml
+and uv.lock) into private scratch and invokes the trusted uv binary itself
+with the fixed offline, locked, no-config export. It does not accept a
+caller-supplied export as evidence of the selected graph. This initial
+contract excludes uv.toml, tool.uv, dependency groups, workspaces, source
+overrides and dynamic project metadata. The input source must be a trusted
+producer checkout, not a candidate. The two-file digest describes this
+narrow export contract, not arbitrary build-time dependencies.
+
+The fixed acquisition transport accepts only the HTTPS PyPI file origin
+and exact lock URL, verifies TLS, forbids redirects and encoded responses,
+checks the declared length, and delegates actual byte length and digest
+verification to the existing staging operation. A socket timeout is not
+a whole-publication deadline: the supervising job must impose its own
+total deadline. There is no automatic retry or persistent staging cache.
+
+Actual native qualification, job 13feb476-ec55-4553-8b73-bc644402ae2c
+(2026-12-10, Alpine 3.22.7, Python 3.12.16, uv 0.12.5 musl):
+
+- 117 actual locked wheels, 83,576,838 payload bytes,
+  83,816,448 allocated bytes across the wheel files.
+- Observed wheel index SHA-256:
+  7f24fbf24f9db93f3a2e5b87f0a96b1d2cf2ac802e246f6a5a9e9e2cfe210a1d.
+- Initial HTTPS staging took 1,487,585 ms. Two fresh offline installations,
+  exact installed distribution-set comparison, uv pip check and actual
+  pytest/Ruff/Mypy version probes took 6,027 and 5,581 ms respectively.
+  The persistent uv cache directory was absent. All fixture scratch
+  was removed on normal completion, with original inputs unchanged.
+- The full qualification uses a synthetic base-image identity; the
+  interpreter executable hash is not an attestation of the entire runtime.
+  It does not prove a kernel-enforced read-only artifact boundary,
+  editable-project install equivalence, or normal production check
+  execution. No new production artifact was retained.
+
+This network-dependent qualification is explicitly selected by the full
+pytest node ID, not run as an automatic host-smoke download or a routine
+unit check. The observed cold acquisition time is unsuitable for repeated
+per-release downloads. The next integrated image path must reuse one
+immutable artifact by effective-input and toolchain identity, qualify
+publication/consumption and measure actual allocation under the existing
+Docker/SSH boundary before enabling it. Do not add a per-candidate
+wheelhouse, shared writable venv or additional persistent cache.
+
 ## Rollout and existing history
 
 Before enabling the new lifecycle on the real shared volume, drain prior

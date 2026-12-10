@@ -819,7 +819,7 @@ _RESUME_METADATA_MAX_BYTES = 64 * 1024
 def _resume_candidate_lineage(
     registry: Any, candidates_root: Path, project_id: str,
 ) -> dict[str, Any] | None:
-    """Read a bounded creation record; never treat it as current Git evidence."""
+    """Read bounded recorded lineage; never treat it as current Git evidence."""
     try:
         if not project_id.startswith("candidate-") or not _PROJECT_ID_RE.fullmatch(project_id):
             return None
@@ -861,7 +861,7 @@ def _resume_candidate_lineage(
             ):
                 return None
         record = json.loads(data)
-        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
+        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] not in (1, 2):
             return None
         source = record.get("source_project")
         branch = record.get("branch")
@@ -869,12 +869,24 @@ def _resume_candidate_lineage(
         if (
             not isinstance(source, str) or not source or len(source) > 128
             or not isinstance(branch, str) or _validate_branch(branch) != branch
-            or not isinstance(base, str) or re.fullmatch(r"[a-f0-9]{40}", base) is None
             or record.get("project_id") != project_id
             or record.get("root") != f"{_CANDIDATE_CLONES_DIRNAME}/{project_id}"
-            or _project_id(source, branch, base) != project_id
         ):
             return None
+        if record["version"] == 1:
+            if (not isinstance(base, str) or re.fullmatch(r"[a-f0-9]{40}", base) is None
+                    or _project_id(source, branch, base) != project_id):
+                return None
+        else:
+            # Adoption explicitly cannot reconstruct the creation base. Never
+            # present the adoption HEAD or the ID suffix as that historical SHA.
+            head = record.get("head")
+            if (record.get("lineage_reconstructed") is not True
+                    or record.get("historical_provenance") != {"kind": "unknown", "base_ref": None, "base_sha": None}
+                    or "base_sha" in record or "base_ref" in record
+                    or not isinstance(head, str) or re.fullmatch(r"[a-f0-9]{40}", head) is None
+                    or record.get("recovery_mode") not in (None, "delivered_managed_bundle")):
+                return None
         source_info = registry.project_info(source)
         if (
             source_info.get("project_id") != source
@@ -882,10 +894,14 @@ def _resume_candidate_lineage(
             or not isinstance(source_info.get("root"), str)
         ):
             return None
-        return {
+        projection = {
             "project_id": project_id, "source_project": source,
             "recorded_branch": branch, "creation_base_sha": base,
         }
+        if record["version"] == 2:
+            projection.update(creation_base_sha=None, lineage_reconstructed=True,
+                              adoption_head_sha=record["head"], historical_provenance="unknown")
+        return projection
     except (CandidateCloneError, OSError, ValueError, TypeError, RecursionError, WorkspacePolicyError):
         return None
 
@@ -897,7 +913,7 @@ def candidate_resume_projection(
     common: dict[str, Any] = {
         "state": "unavailable", "atomic_snapshot": False,
         "authorizes_mutation": False,
-        "note": "Creation records only; inspect info(candidate) for current local Git state. "
+        "note": "Recorded lineage only; creation provenance may be unknown. Inspect info(candidate) for current local Git state. "
                 "Not a delivery, activity or cleanup lease; unavailable/unregistered roots are not inventoried.",
     }
     metadata = registry.project_info(project)
@@ -920,8 +936,14 @@ def candidate_resume_projection(
         )
         if lineage is None:
             unknown += 1
-        elif lineage["source_project"] == project:
-            matches.append(lineage)
+        else:
+            # Reconstructed records have no full creation base with which to
+            # reproduce the ID. Include their reported identity, but do not
+            # claim an exhaustive verified source association from metadata.
+            if lineage.get("lineage_reconstructed"):
+                unknown += 1
+            if lineage["source_project"] == project:
+                matches.append(lineage)
     scan_truncated = len(registered) > _RESUME_CANDIDATE_SCAN_LIMIT
     exact = not scan_truncated and unknown == 0
     return {

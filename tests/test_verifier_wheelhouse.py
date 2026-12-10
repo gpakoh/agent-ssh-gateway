@@ -139,6 +139,218 @@ def test_real_locked_export_selects_current_runtime_without_source_changes(tmp_p
               f"manifest_bytes={len(selection.requirements)} sha256={_sha(selection.requirements)}")
 
 
+
+def test_project_producer_uses_actual_export_and_preserves_input(tmp_path):
+    import shutil
+
+    from examples.mcp_server.verifier_wheelhouse import stage_project_wheelhouse
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("actual uv executable required")
+    project = Path(__file__).resolve().parents[1]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    original = {name: (project / name).read_bytes() for name in ("pyproject.toml", "uv.lock")}
+    seen = []
+
+    def interrupted(wheel):
+        seen.append(wheel)
+        raise ValueError("fixture interrupted before transport")
+
+    with pytest.raises(ValueError, match="fixture interrupted"):
+        with stage_project_wheelhouse(project=project, uv=Path(uv), scratch=scratch, fetch=interrupted):
+            pytest.fail("partial staging was yielded")
+    assert len(seen) == 1
+    assert not list(scratch.iterdir())
+    assert all((project / name).read_bytes() == value for name, value in original.items())
+
+
+@pytest.mark.parametrize("damage", ["uv_config", "uv_sources", "workspace", "groups", "dynamic", "symlink"])
+def test_project_producer_refuses_unqualified_effective_inputs(tmp_path, damage):
+    from examples.mcp_server.verifier_wheelhouse import stage_project_wheelhouse
+
+    project = tmp_path / "project"
+    project.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    manifest = '[project]\nname = "demo"\nversion = "1"\n'
+    if damage == "uv_config":
+        (project / "uv.toml").write_text("")
+    elif damage == "uv_sources":
+        manifest += '\n[tool.uv.sources]\ndemo = { path = "../demo" }\n'
+    elif damage == "workspace":
+        manifest += '\n[tool.uv.workspace]\nmembers = ["child"]\n'
+    elif damage == "groups":
+        manifest += '\n[dependency-groups]\ndev = ["pytest"]\n'
+    elif damage == "dynamic":
+        manifest += 'dynamic = ["dependencies"]\n'
+    (project / "pyproject.toml").write_text(manifest)
+    if damage == "symlink":
+        lock = tmp_path / "other.lock"
+        lock.write_text("version = 1\n")
+        (project / "uv.lock").symlink_to(lock)
+    else:
+        (project / "uv.lock").write_text("version = 1\n")
+
+    with pytest.raises((ValueError, OSError)):
+        with stage_project_wheelhouse(
+            project=project, uv=Path("/not-executed/uv"), scratch=scratch,
+            fetch=lambda wheel: pytest.fail("unexpected wheel transport"),
+        ):
+            pytest.fail("unsupported graph staged")
+    assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize("damage", ["none", "url", "redirect", "length", "encoding", "network"])
+def test_locked_https_transport_requires_exact_origin_and_headers(monkeypatch, damage):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from examples.mcp_server.verifier_wheelhouse import LockedWheel, fetch_locked_pypi_wheel
+
+    payload = b"wheel fixture"
+    url = "https://files.pythonhosted.org/packages/fixture/demo-1.0-py3-none-any.whl"
+    wheel = LockedWheel("demo-1.0-py3-none-any.whl", _sha(payload), len(payload),
+                        "https://other.invalid/demo.whl" if damage == "url" else url)
+    calls = []
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = {
+            "Content-Length": str(len(payload) + (damage == "length")),
+            "Content-Encoding": "gzip" if damage == "encoding" else "identity",
+        }
+
+        def geturl(self):
+            return "https://other.invalid/demo.whl" if damage == "redirect" else url
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            assert request.get_header("Accept-encoding") == "identity"
+            assert timeout == 15
+            if damage == "network":
+                raise urllib.error.URLError("fixture network unavailable")
+            return Response(payload)
+
+    def opener(*handlers):
+        redirect = next(item for item in handlers if isinstance(item, urllib.request.HTTPRedirectHandler))
+        assert redirect.redirect_request(None, None, 302, "", {}, "https://other.invalid") is None
+        assert any(isinstance(item, urllib.request.HTTPSHandler) for item in handlers)
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", opener)
+    if damage == "none":
+        with fetch_locked_pypi_wheel(wheel) as stream:
+            assert stream.read() == payload
+    else:
+        with pytest.raises(ValueError):
+            with fetch_locked_pypi_wheel(wheel):
+                pytest.fail("unqualified transport accepted")
+    assert calls == ([] if damage == "url" else [url])
+
+
+@pytest.mark.host_smoke
+def test_actual_gateway_locked_wheelhouse_two_offline_installations(tmp_path, capsys, request):
+    """Explicit executor qualification; never a network-dependent CI or unit test."""
+    if not any(arg.endswith("::test_actual_gateway_locked_wheelhouse_two_offline_installations")
+               for arg in request.config.invocation_params.args):
+        pytest.skip("explicit wheelhouse qualification node ID required")
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import time
+
+    from examples.mcp_server.verifier_wheelhouse import (
+        fetch_locked_pypi_wheel,
+        stage_project_wheelhouse,
+    )
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("actual uv executable required")
+    project = Path(__file__).resolve().parents[1]
+    before = {name: (project / name).read_bytes() for name in ("pyproject.toml", "uv.lock")}
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="gateway-wheelhouse-", dir=tmp_path) as raw:
+        scratch = Path(raw)
+        home = scratch / "home"
+        home.mkdir(mode=0o700)
+        cache = scratch / "cache"
+        env = {
+            "PATH": os.defpath, "HOME": str(home), "XDG_CACHE_HOME": str(home),
+            "UV_CACHE_DIR": str(cache), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+            "NO_COLOR": "1", "UV_NO_PROGRESS": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        with stage_project_wheelhouse(
+            project=project, uv=Path(uv), scratch=scratch, fetch=fetch_locked_pypi_wheel,
+        ) as staged:
+            artifact = staged.artifact
+            stage_ms = int((time.monotonic() - started) * 1000)
+            identity = replace(
+                _identity(),
+                effective_inputs_sha256=staged.effective_inputs_sha256,
+                requirements_sha256=_sha(artifact.requirements),
+                wheel_index_sha256=artifact.wheel_index_sha256,
+                installer_sha256=_sha(Path(uv).read_bytes()),
+                python_runtime_sha256=_sha(Path(sys.executable).read_bytes()),
+            )
+            # This is the actual graph on this executor, not an OCI base-image
+            # attestation. _identity() deliberately supplies a fixture base ID.
+            wheel_count = len(list(artifact.root.iterdir()))
+            wheel_bytes = sum(p.stat().st_size for p in artifact.root.iterdir())
+            wheel_blocks = sum(p.stat().st_blocks * 512 for p in artifact.root.iterdir())
+            durations = []
+            expected = sorted(line.split(b" --hash=", 1)[0].decode()
+                              for line in artifact.requirements.splitlines())
+            for index in range(2):
+                start = time.monotonic()
+                destination = scratch / f"venv-{index}"
+                plan = build_offline_install_plan(
+                    uv=Path(uv), python=Path(sys.executable), wheelhouse=artifact.root,
+                    destination=destination, content=artifact.requirements, identity=identity,
+                    expected_key=identity.key(),
+                )
+                for argv, data in [(plan.create_argv, None), (plan.install_argv, plan.requirements)]:
+                    result = subprocess.run(argv, env=env, input=data, capture_output=True,
+                                            timeout=120, check=False)
+                    assert result.returncode == 0, result.stderr.decode(errors="replace")[-2000:]
+                for command in ("pytest", "ruff", "mypy"):
+                    result = subprocess.run(
+                        [str(destination / "bin" / command), "--version"], env=env,
+                        capture_output=True, timeout=30, check=False,
+                    )
+                    assert result.returncode == 0, result.stderr.decode(errors="replace")[-1000:]
+                result = subprocess.run(
+                    [str(destination / "bin/python3"), "-I", "-c",
+                     "import importlib.metadata as m,re;"
+                     "print('\\n'.join(sorted(re.sub(r'[-_.]+','-',d.metadata['Name']).lower()"
+                     "+'=='+d.version for d in m.distributions())))"],
+                    env=env, capture_output=True, timeout=30, check=False,
+                )
+                assert result.returncode == 0, result.stderr.decode(errors="replace")[-1000:]
+                assert result.stdout.decode().splitlines() == expected
+                result = subprocess.run(
+                    [uv, "pip", "check", "--offline", "--no-cache", "--no-config",
+                     "--python", str(destination / "bin/python3")], env=env,
+                    capture_output=True, timeout=30, check=False,
+                )
+                assert result.returncode == 0, result.stderr.decode(errors="replace")[-1000:]
+                durations.append(int((time.monotonic() - start) * 1000))
+                shutil.rmtree(destination)
+            assert not cache.exists()
+            with capsys.disabled():
+                print(f"FULL_GRAPH wheels={wheel_count} bytes={wheel_bytes} allocated={wheel_blocks} "
+                      f"stage_ms={stage_ms} two_offline_ms={durations} persistent_cache=absent "
+                      f"index={artifact.wheel_index_sha256}")
+        assert not list(scratch.glob("wheelhouse-*")) and not list(scratch.glob("locked-export-*"))
+    assert not list(tmp_path.iterdir())
+    assert all((project / name).read_bytes() == value for name, value in before.items())
+
 def _producer_fixture(payloads):
     import json
 
