@@ -358,6 +358,58 @@ publication/consumption and measure actual allocation under the existing
 Docker/SSH boundary before enabling it. Do not add a per-candidate
 wheelhouse, shared writable venv or additional persistent cache.
 
+## Separate immutable wheelhouse image qualification
+
+The new qualification image derives from an exact, previously admitted
+SSHD OCI digest (fixed internal repository). It is not the production
+SSHD image. Its Dockerfile-specific allowlist sends only pyproject,
+uv.lock and four producer/lifecycle modules, not the checkout or agent
+volumes. The builder bootstraps the pure-Python packaging module directly
+from its exact hash-verified lock wheel, then selects the full graph on
+the actual base runtime. The bootstrap bytes are reused by the producer,
+not downloaded twice. At most eight wheel acquisitions run concurrently;
+queued work is cancelled and running writers are joined before cleanup
+on an error. The owning build has a 30-minute acquisition deadline.
+
+The builder publishes once in a root-owned image directory by moving the
+already verified wheel directory (same filesystem) and atomically renaming
+the sealed receipt/manifest/wheel tree within a private trusted build
+parent. No additional producer venv, persistent staging cache or copied
+wheel set is retained. The receipt binds effective inputs, the exact
+lock, selected manifest and index, base OCI digest, observed Python
+executable/version/ABI/platform, uv executable and dev extra. The Python
+observation is deliberately narrower than complete runtime attestation;
+the base and independently observed final image identities are required.
+
+The separate Verifier wheelhouse qualification workflow is limited to
+relevant PR changes or explicit dispatch. It does not run on routine
+release pushes, use a registry credential in a PR, push a tag, deploy,
+or mount production state. It requires the exact base image already
+present on the approved runner. A different/missing base fails rather
+than pulling an unqualified mutable tag. It builds one image, records
+its exact local image ID and runs it as mcpuser, with network disabled,
+kernel read-only rootfs and bounded disposable tmpfs. The consumer checks
+the actual filesystem read-only flag, root-owned immutable file metadata,
+the receipt, full wheel index and runtime observations. Two fresh offline
+copy-mode installs must have identical exact distribution sets, uv pip
+check and real pytest/mypy outcomes using the project's config. Positive
+and negative checks, artifact payload/allocation, temporary environment
+allocation and absence of persistent uv cache are logged separately.
+A local image ID is not a registry-published OCI digest.
+
+This is a distinct image qualification gate, not the production consumer.
+The first approved base is the SSHD digest released by CI 31433;
+a manual dispatch can select a different already-admitted exact digest.
+A full graph build must pass this workflow before any runtime consumer
+is considered. No editable-project installation, application test-suite
+equivalence, cross-project reuse, registry promotion, shared writable
+venv, or automatic fallback on corrupted artifacts is enabled. The
+eventual production route must bind the trusted final registry digest,
+same effective graph and compatible runtime, and preserve the separate
+editable-project build/install semantics. Do not retain one artifact
+per candidate or per release: artifact reuse and retention must be
+keyed by stable effective graph and runtime, not release timestamps.
+
 ## Image-pinned lint-only fast path
 
 The primary SSH `run_ruff` path may now reuse the already installed,
