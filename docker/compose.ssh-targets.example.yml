@@ -7,6 +7,7 @@ services:
     environment:
       - MCP_SSH_TARGETS_FILE=/run/ssh-targets/targets.json
       - MCP_SSH_TARGET_KEY_DIR=/run/ssh-targets/keys
+      - MCP_OPERATOR_DEPLOYMENT_CONTRACTS=${MCP_OPERATOR_DEPLOYMENT_CONTRACTS:-}
     volumes:
       - ${MCP_SSH_TARGETS_CONFIG_SOURCE:?operator-owned JSON file required}:/run/ssh-targets/targets.json:ro
       - ${MCP_SSH_LXC103_KEY_SOURCE:?operator-owned file readable by container uid 1000 required}:/run/ssh-targets/keys/lxc103:ro
