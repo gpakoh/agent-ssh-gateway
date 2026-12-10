@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +68,10 @@ def test_receipt_observes_writer_without_changing_replay_fence(tmp_path, dispatc
                 "atomic_with_receipt": False,
             }
             _no_authority(view)
+            if dispatching:
+                assert "pre_dispatch_evidence" not in view
+            else:
+                assert view["pre_dispatch_evidence"]["state"] == "unavailable"
             with pytest.raises(journal.PushJournalError) as busy:
                 await journal.verified_push_with_receipt(**args)
             assert busy.value.code == "OPERATION_BUSY"
@@ -157,6 +164,7 @@ def test_unavailable_lock_does_not_repair_or_authorize(tmp_path, unsafe):
         view = await journal.verified_push_with_receipt(**{**args, "receipt_only": True})
         assert view["state"] == "started"
         assert view["operation_lock_observation"]["state"] == "unavailable"
+        assert view["pre_dispatch_evidence"]["state"] == "unavailable"
         _no_authority(view)
         assert receipt.read_bytes() == saved
         if unsafe == "missing":
@@ -177,6 +185,7 @@ def test_missing_receipt_does_not_create_lock_or_journal(tmp_path):
     view = asyncio.run(journal.verified_push_with_receipt(**_args(root, never_invoke, receipt_only=True)))
     assert view["state"] == "not_found"
     assert "operation_lock_observation" not in view
+    assert "pre_dispatch_evidence" not in view
     _no_authority(view)
     assert not root.exists()
 
@@ -271,3 +280,121 @@ def test_cancellation_receipt_persistence_failure_keeps_unknown_fence(tmp_path, 
         assert denied.value.code == "OPERATION_KEY_ALREADY_USED"
 
     asyncio.run(scenario())
+
+
+def _interrupted_receipt(tmp_path):
+    root = tmp_path / "journal"
+
+    async def interrupted(_before_dispatch):
+        raise SystemExit
+
+    args = _args(root, interrupted)
+    with pytest.raises(SystemExit):
+        asyncio.run(journal.verified_push_with_receipt(**args))
+    return args, root / (digest(KEY) + ".json"), root / (digest(KEY) + ".lock")
+
+
+def test_exact_started_snapshot_is_bound_read_only_and_lossless(tmp_path):
+    args, receipt, lock = _interrupted_receipt(tmp_path)
+    root = receipt.parent
+    before = [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock)]
+    view = asyncio.run(journal.verified_push_with_receipt(**{**args, "receipt_only": True}))
+    evidence = view["pre_dispatch_evidence"]
+    assert evidence == {
+        "state": "locked_started_snapshot",
+        "contract_sha256": digest(CONTRACT),
+        "expected_head_sha": HEAD,
+        "receipt_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        "receipt_inode": str(receipt.stat().st_ino),
+        "receipt_ctime_ns": str(receipt.stat().st_ctime_ns),
+        "lock_inode": str(lock.stat().st_ino),
+        "lock_ctime_ns": str(lock.stat().st_ctime_ns),
+        "journal_inode": str(root.stat().st_ino),
+        "journal_device": str(root.stat().st_dev),
+        "atomic_with_receipt": True,
+        "authorizes_mutation": False,
+        "replay_allowed": False,
+        "current_remote_state_verified": False,
+    }
+    assert ACTOR not in json.dumps(evidence)
+    _no_authority(view)
+    _no_authority(evidence)
+    assert [(p.stat().st_ino, p.read_bytes()) for p in (receipt, lock)] == before
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with pytest.raises(journal.PushJournalError) as replay:
+        asyncio.run(journal.verified_push_with_receipt(**args))
+    assert replay.value.code == "OPERATION_KEY_ALREADY_USED"
+
+
+@pytest.mark.parametrize("overrides,code", [
+    ({"actor": "d" * 64}, "AUTH_ERROR"),
+    ({"contract": ["different"]}, "OPERATION_KEY_CONFLICT"),
+])
+def test_started_snapshot_never_runs_for_wrong_binding(tmp_path, monkeypatch, overrides, code):
+    args, _, _ = _interrupted_receipt(tmp_path)
+
+    def never_observe(*_args):
+        pytest.fail("unauthorized caller reached private evidence reader")
+
+    monkeypatch.setattr(journal, "_pre_dispatch_snapshot", never_observe)
+    with pytest.raises(journal.PushJournalError) as denied:
+        asyncio.run(journal.verified_push_with_receipt(**{
+            **args, **overrides, "receipt_only": True,
+        }))
+    assert denied.value.code == code
+
+
+@pytest.mark.parametrize("damage", ["receipt", "lock", "directory", "phase", "bool_version"])
+def test_locked_snapshot_refuses_raced_evidence(tmp_path, monkeypatch, damage):
+    args, receipt, lock = _interrupted_receipt(tmp_path)
+    root = receipt.parent
+    original = fcntl.flock
+
+    def change_after_lock(fd, flags):
+        original(fd, flags)
+        if not flags & fcntl.LOCK_EX:
+            return
+        if damage == "receipt":
+            # Replace after the descriptor read, before its final identity check.
+            return
+        if damage == "lock":
+            lock.rename(lock.with_suffix(".old"))
+            lock.touch(mode=0o600)
+        elif damage == "directory":
+            root.rename(root.with_name("old"))
+            root.mkdir(mode=0o700)
+            for name in (receipt.name, lock.name):
+                target = root / name
+                target.write_bytes((root.with_name("old") / name).read_bytes())
+                target.chmod(0o600)
+        else:
+            record = json.loads(receipt.read_bytes())
+            if damage == "phase":
+                record.update(phase="dispatching", audit_intent_id="c" * 32)
+            else:
+                record["version"] = True
+            receipt.write_text(json.dumps(record))
+
+    monkeypatch.setattr(fcntl, "flock", change_after_lock)
+    if damage == "receipt":
+        original_read = journal.os.read
+        changed = False
+
+        def replace_after_read(fd, size):
+            nonlocal changed
+            data = original_read(fd, size)
+            if data and not changed:
+                changed = True
+                saved = receipt.read_bytes()
+                receipt.rename(receipt.with_suffix(".old"))
+                receipt.write_bytes(saved)
+                receipt.chmod(0o600)
+            return data
+
+        monkeypatch.setattr(journal.os, "read", replace_after_read)
+    view = asyncio.run(journal.verified_push_with_receipt(**{**args, "receipt_only": True}))
+    assert view["pre_dispatch_evidence"] == {
+        "state": "unavailable", "authorizes_mutation": False, "replay_allowed": False,
+    }
+    _no_authority(view)

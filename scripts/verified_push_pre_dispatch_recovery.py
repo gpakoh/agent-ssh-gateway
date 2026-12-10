@@ -24,6 +24,7 @@ from typing import Any
 # 1e8c4ed2 through ba5ea7e4: cooperative pre-callback cancellation records a
 # terminal observation; the dispatch barrier and receipt format are unchanged.
 # 436a32e7: adapter changes confined to branch-deletion preflight/audit.
+# #973: caller-bound locked snapshot added to receipt_only; writer and dispatch unchanged.
 _WRITER_PROTOCOLS = (
     {
         "app/gitea_verified_push_journal.py": "885b97c1a77e993a4b39e65f0ae1704ef1de271d",
@@ -37,6 +38,11 @@ _WRITER_PROTOCOLS = (
     },
     {
         "app/gitea_verified_push_journal.py": "ffe624cd0e5911c53a7ebdb607e55525f043d483",
+        "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
+        "examples/mcp_server/mcp_infra/adapters/remote.py": "5e1c27a5683118bd00f6ef20e83117801e077de7",
+    },
+    {
+        "app/gitea_verified_push_journal.py": "07cbd6b879104e0efcb2f2c192d9eded1d7273e6",
         "app/gitea_workflow_dispatch.py": "f94238eb8b8fa72531441308a9e75ee9d1074246",
         "examples/mcp_server/mcp_infra/adapters/remote.py": "5e1c27a5683118bd00f6ef20e83117801e077de7",
     },
@@ -130,6 +136,34 @@ def _verify_reflog(raw: bytes, previous: str, head: str) -> int:
     return len(updates)
 
 
+def _observe_authoritative_ref(
+    repo: Path, branch: str, previous: str, head: str,
+    *, expected_reflog_sha256: str | None,
+) -> tuple[str, int]:
+    """Qualify the current authoritative Git state; never write refs."""
+    ref = "refs/heads/" + branch
+    _require(_git(repo, ["rev-parse", "--verify", ref]) == previous.encode(), "remote_ref_changed")
+    reflog_root = repo / "logs" / "refs" / "heads"
+    reflog = reflog_root / branch
+    _require(reflog.resolve(strict=True) == reflog, "reflog_path_not_canonical")
+    rfd = os.open(reflog_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        log, li = _read(rfd, branch, 65536)
+        sha = hashlib.sha256(log).hexdigest()
+        if expected_reflog_sha256 is not None:
+            _require(sha == expected_reflog_sha256, "reflog_changed")
+        count = _verify_reflog(log, previous, head)
+        _require(_git(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                      (head + "\n").encode()) == (head + " missing").encode(),
+                 "expected_object_present_or_unverifiable")
+        _require(_git(repo, ["rev-parse", "--verify", ref]) == previous.encode(), "remote_ref_changed")
+        _require(_identity(os.stat(branch, dir_fd=rfd, follow_symlinks=False)) == li
+                 and _identity(reflog.lstat()) == li, "reflog_changed")
+        return sha, count
+    finally:
+        os.close(rfd)
+
+
 def observe(*, journal_root: Path, repo: Path, operation_key: str, head: str,
             contract_json: str, receipt_sha256: str, previous: str, branch: str,
             reflog_sha256: str, writer_build: str, observed_build: str,
@@ -194,20 +228,9 @@ def observe(*, journal_root: Path, repo: Path, operation_key: str, head: str,
             _require(record["phase"] == "started" and record["audit_intent_id"] is None and
                      record["terminal"] is None, "not_pre_dispatch")
             ref = "refs/heads/" + branch
-            _require(_git(repo, ["rev-parse", "--verify", ref]) == previous.encode(), "remote_ref_changed")
-            rfd = os.open(repo / "logs" / "refs" / "heads", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                log, li = _read(rfd, branch, 65536)
-                _require(hashlib.sha256(log).hexdigest() == reflog_sha256, "reflog_changed")
-                count = _verify_reflog(log, previous, head)
-                _require(_git(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-                              (head + "\n").encode()) == (head + " missing").encode(),
-                         "expected_object_present_or_unverifiable")
-                _require(_git(repo, ["rev-parse", "--verify", ref]) == previous.encode(), "remote_ref_changed")
-                _require(_identity(os.stat(branch, dir_fd=rfd, follow_symlinks=False)) == li,
-                         "reflog_changed")
-            finally:
-                os.close(rfd)
+            _, count = _observe_authoritative_ref(
+                repo, branch, previous, head, expected_reflog_sha256=reflog_sha256,
+            )
             _require(_identity(os.stat(name + ".json", dir_fd=dfd, follow_symlinks=False)) == ri and
                      _identity(os.stat(name + ".lock", dir_fd=dfd, follow_symlinks=False)) == _identity(ls),
                      "journal_changed")
@@ -232,17 +255,181 @@ def observe(*, journal_root: Path, repo: Path, operation_key: str, head: str,
         os.close(dfd)
 
 
+def _validate_operator_target(
+    *, repo: Path, operation_key: str, head: str, contract_json: str,
+    previous: str, branch: str, writer_build: str, observed_build: str,
+    writer_repo: Path | None, attest_continuity: bool,
+) -> tuple[Path, tuple[int, int], tuple[int, int], str]:
+    _require(attest_continuity is True, "operator_continuity_attestation_required")
+    _require(bool(_KEY.fullmatch(operation_key)), "invalid_operation_key")
+    _require(all(_SHA.fullmatch(x) for x in (head, previous, writer_build, observed_build)),
+             "invalid_commit_identity")
+    _require(head != previous, "ambiguous_head_identity")
+    _require(bool(_BRANCH.fullmatch(branch)) and ".." not in branch and
+             all(part and not part.startswith(".") and not part.endswith(".lock")
+                 for part in branch.split("/")), "invalid_branch")
+    _require(len(contract_json.encode()) <= 65536, "contract_budget_exhausted")
+    contract = json.loads(contract_json)
+    _require(isinstance(contract, list) and len(contract) == 8 and
+             all(isinstance(x, str) and x for x in contract[:6]) and
+             all(isinstance(x, list) and all(isinstance(y, str) for y in x)
+                 for x in contract[6:]), "invalid_contract")
+    _require(contract[1] == repo.parent.name and contract[2] + ".git" == repo.name and
+             contract[3:6] == [branch, previous, head], "contract_target_mismatch")
+    # Prove canonical storage and writer tuple before touching the record.
+    writer = repo if writer_repo is None else writer_repo
+    _require(writer.name == "agent-ssh-gateway.git" and writer.parent == repo.parent,
+             "writer_repository_mismatch")
+    target_identity = _reference_identity(repo)
+    writer_identity = _reference_identity(writer)
+    _require(writer == repo or target_identity != writer_identity, "writer_reference_alias")
+    _verify_bare_reference(repo)
+    _verify_writer(writer, writer_build, observed_build)
+
+    contract_sha = hashlib.sha256(
+        json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+    return writer, target_identity, writer_identity, contract_sha
+
+
+def observe_remote_only(
+    *, repo: Path, operation_key: str, head: str, contract_json: str,
+    previous: str, branch: str, writer_build: str, observed_build: str,
+    writer_repo: Path | None = None, attest_continuity: bool = False,
+) -> dict[str, Any]:
+    """Independent Git-side evidence; requires no private journal access."""
+    writer, target_identity, writer_identity, contract_sha = _validate_operator_target(
+        repo=repo, operation_key=operation_key, head=head, contract_json=contract_json,
+        previous=previous, branch=branch, writer_build=writer_build, observed_build=observed_build,
+        writer_repo=writer_repo, attest_continuity=attest_continuity,
+    )
+    sha, count = _observe_authoritative_ref(
+        repo, branch, previous, head, expected_reflog_sha256=None,
+    )
+    _require(_reference_identity(repo) == target_identity and
+             _reference_identity(writer) == writer_identity, "reference_identity_changed")
+    return {
+        "state": "remote_pre_dispatch_evidence_verified",
+        "operation_key": operation_key, "contract_sha256": contract_sha,
+        "expected_head_sha": head, "observed_remote_sha": previous,
+        "destination_ref": "refs/heads/" + branch,
+        "reflog_sha256": sha, "ref_updates": count,
+        "writer_build": writer_build, "observed_build": observed_build,
+        "writer_reference_separate": writer != repo, "expected_object_absent": True,
+        "operator_continuity_attested": True, "journal_evidence_verified": False,
+        "authorizes_mutation": False, "replay_allowed": False,
+    }
+
+
+def collect_and_observe(
+    *, journal_root: Path, repo: Path, operation_key: str, head: str,
+    contract_json: str, previous: str, branch: str, writer_build: str,
+    observed_build: str, writer_repo: Path | None = None,
+    attest_continuity: bool = False,
+) -> dict[str, Any]:
+    """Collect exact pins on the authorized host, then revalidate them.
+
+    Only the operator's existing OS permissions are used. The existing
+    exclusive lock, private record and authoritative reflog must exist;
+    there is no creation, raw evidence output or recovery authorization.
+    """
+    writer, target_identity, writer_identity, _ = _validate_operator_target(
+        repo=repo, operation_key=operation_key, head=head, contract_json=contract_json,
+        previous=previous, branch=branch, writer_build=writer_build, observed_build=observed_build,
+        writer_repo=writer_repo, attest_continuity=attest_continuity,
+    )
+
+    name = hashlib.sha256(json.dumps(operation_key, separators=(",", ":")).encode()).hexdigest()
+    dfd = os.open(journal_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        directory = os.fstat(dfd)
+        _require(not directory.st_mode & 0o077, "unsafe_journal_root")
+        lock = os.open(name + ".lock", _FLAGS, dir_fd=dfd)
+        try:
+            ls = os.fstat(lock)
+            _require(stat.S_ISREG(ls.st_mode) and ls.st_nlink == 1 and
+                     ls.st_uid == directory.st_uid and not ls.st_mode & 0o077,
+                     "unsafe_operation_lock")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raw, ri = _read(dfd, name + ".json", 8192, private_uid=directory.st_uid)
+            rfd = os.open(repo / "logs" / "refs" / "heads",
+                          os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                log, _ = _read(rfd, branch, 65536)
+            finally:
+                os.close(rfd)
+            _require(_identity(os.stat(name + ".lock", dir_fd=dfd, follow_symlinks=False))
+                     == _identity(ls), "journal_changed")
+            _require(_identity(journal_root.lstat()) == _identity(directory), "journal_changed")
+        finally:
+            os.close(lock)
+    finally:
+        os.close(dfd)
+
+    # Reacquire the same lock through the existing strict observer and
+    # compare the collected pins. An intervening change is a denial.
+    result = observe(
+        journal_root=journal_root, repo=repo, operation_key=operation_key, head=head,
+        contract_json=contract_json, receipt_sha256=hashlib.sha256(raw).hexdigest(),
+        previous=previous, branch=branch, reflog_sha256=hashlib.sha256(log).hexdigest(),
+        writer_build=writer_build, observed_build=observed_build, lock_inode=ls.st_ino,
+        receipt_inode=ri[1], receipt_ctime_ns=ri[4], writer_repo=writer_repo,
+    )
+    _require(_reference_identity(repo) == target_identity and
+             _reference_identity(writer) == writer_identity and
+             _identity(journal_root.lstat()) == _identity(directory), "reference_identity_changed")
+    return {
+        **result,
+        "pin_source": "operator_local_collection",
+        "operator_continuity_attested": True,
+        "receipt_inode": str(ri[1]),
+        "receipt_ctime_ns": str(ri[4]),
+        "lock_inode": str(ls.st_ino),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("journal-root", "repo", "operation-key", "head", "contract-json", "receipt-sha256",
-                 "previous", "branch", "reflog-sha256", "writer-build", "observed-build"):
-        parser.add_argument("--" + name, required=True, type=Path if name in {"journal-root", "repo"} else str)
+    parser.add_argument("--journal-root", type=Path)
+    for name in ("repo", "operation-key", "head", "contract-json",
+                 "previous", "branch", "writer-build", "observed-build"):
+        parser.add_argument("--" + name, required=True, type=Path if name == "repo" else str)
     parser.add_argument("--writer-repo", type=Path,
                         help="Canonical Gateway bare repository for cross-project evidence")
+    for name in ("receipt-sha256", "reflog-sha256"):
+        parser.add_argument("--" + name)
     for name in ("lock-inode", "receipt-inode", "receipt-ctime-ns"):
-        parser.add_argument("--" + name, required=True, type=int)
+        parser.add_argument("--" + name, type=int)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--collect-pins", action="store_true",
+                       help="Collect and recheck pins using the authorized host's existing access")
+    modes.add_argument("--remote-only", action="store_true",
+                       help="Observe authoritative Git state without reading the private journal")
+    parser.add_argument("--attest-continuity", action="store_true",
+                        help="Operator independently established writer and storage continuity")
+    args = vars(parser.parse_args())
+    collect = args.pop("collect_pins")
+    remote_only = args.pop("remote_only")
+    attest = args.pop("attest_continuity")
+    pins = ("receipt_sha256", "reflog_sha256", "lock_inode", "receipt_inode", "receipt_ctime_ns")
     try:
-        result = observe(**vars(parser.parse_args()))
+        if remote_only:
+            _require(args.pop("journal_root") is None, "remote_only_disallows_journal_root")
+            _require(all(args[name] is None for name in pins), "mixed_pin_modes")
+            for name in pins:
+                args.pop(name)
+            result = observe_remote_only(**args, attest_continuity=attest)
+        elif collect:
+            _require(args["journal_root"] is not None, "journal_root_required")
+            _require(all(args[name] is None for name in pins), "mixed_pin_modes")
+            for name in pins:
+                args.pop(name)
+            result = collect_and_observe(**args, attest_continuity=attest)
+        else:
+            _require(args["journal_root"] is not None, "journal_root_required")
+            _require(all(args[name] is not None for name in pins), "explicit_pins_required")
+            _require(not attest, "continuity_flag_requires_collection")
+            result = observe(**args)
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
         # Never print raw Git stderr, journal contents or host paths.
         reason = str(exc) if isinstance(exc, RecoveryRefused) else "evidence_unavailable_or_contended"
