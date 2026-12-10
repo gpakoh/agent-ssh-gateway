@@ -92,18 +92,112 @@ def test_manifest_rejects_unresolved_or_ambiguous_content(content):
         validate_pinned_manifest(content, _sha(content))
 
 
-def test_install_plan_binds_exact_manifest_and_never_uses_persistent_cache():
+def test_observed_index_binds_actual_wheel_bytes_and_names(tmp_path):
+    from examples.mcp_server.verifier_wheelhouse import observe_wheel_index
+
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture-wheel")
+    content = f"demo==1.0 --hash=sha256:{_sha(wheel.read_bytes())}\n".encode()
+    observed = observe_wheel_index(tmp_path, content, _sha(content))
+    assert observed == observe_wheel_index(tmp_path, content, _sha(content))
+    assert len(observed) == 64
+    renamed = tmp_path / "demo-1.0-py2-none-any.whl"
+    wheel.rename(renamed)
+    assert observe_wheel_index(tmp_path, content, _sha(content)) != observed
+    renamed.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        observe_wheel_index(tmp_path, content, _sha(content))
+
+
+@pytest.mark.parametrize("damage", ["extra", "missing", "symlink", "hardlink", "fifo",
+                                   "wrong_name", "wrong_version", "directory", "root_alias"])
+def test_wheel_index_refuses_unqualified_staging(tmp_path, damage):
+    import os
+
+    from examples.mcp_server.verifier_wheelhouse import observe_wheel_index
+
+    root = tmp_path / "wheels"
+    root.mkdir()
+    wheel = root / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture-wheel")
+    content = f"demo==1.0 --hash=sha256:{_sha(wheel.read_bytes())}\n".encode()
+    if damage == "extra":
+        (root / "unexpected.txt").write_text("unknown")
+    elif damage == "missing":
+        wheel.unlink()
+    elif damage in {"symlink", "hardlink"}:
+        other = tmp_path / "outside"
+        wheel.rename(other)
+        if damage == "symlink":
+            wheel.symlink_to(other)
+        else:
+            os.link(other, wheel)
+    elif damage == "fifo":
+        wheel.unlink()
+        os.mkfifo(wheel)
+    elif damage == "wrong_name":
+        wheel.rename(root / "other-1.0-py3-none-any.whl")
+    elif damage == "wrong_version":
+        wheel.rename(root / "demo-2.0-py3-none-any.whl")
+    elif damage == "directory":
+        wheel.unlink()
+        wheel.mkdir()
+    elif damage == "root_alias":
+        root = tmp_path / "alias"
+        root.symlink_to(wheel.parent, target_is_directory=True)
+    with pytest.raises(ValueError):
+        observe_wheel_index(root, content, _sha(content))
+
+
+def test_wheel_index_rejects_replaced_file_during_read(tmp_path, monkeypatch):
+    import os
+
+    from examples.mcp_server import verifier_wheelhouse as module
+
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture-wheel")
+    content = f"demo==1.0 --hash=sha256:{_sha(wheel.read_bytes())}\n".encode()
+    original = os.read
+    replaced = False
+
+    def replace_after_read(fd, size):
+        nonlocal replaced
+        data = original(fd, size)
+        if not replaced:
+            replaced = True
+            wheel.rename(tmp_path / "old")
+            wheel.write_bytes(b"fixture-wheel")
+        return data
+
+    monkeypatch.setattr(module.os, "read", replace_after_read)
+    with pytest.raises(ValueError):
+        module.observe_wheel_index(tmp_path, content, _sha(content))
+    assert replaced
+
+
+def test_install_plan_binds_exact_manifest_and_never_uses_persistent_cache(tmp_path):
+    from examples.mcp_server.verifier_wheelhouse import observe_wheel_index
+
+    root = tmp_path / "wheels"
+    root.mkdir()
+    wheel = root / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture-wheel")
+    content = f"demo==1.0 --hash=sha256:{_sha(wheel.read_bytes())}\n".encode()
+    identity = replace(
+        _identity(), requirements_sha256=_sha(content),
+        wheel_index_sha256=observe_wheel_index(root, content, _sha(content)),
+    )
     args = {
         "uv": Path("/trusted/bin/uv"),
         "python": Path("/trusted/bin/python3"),
-        "wheelhouse": Path("/trusted/wheels"),
-        "destination": Path("/private/venv"),
-        "content": _PIN,
-        "identity": _identity(),
-        "expected_key": _identity().key(),
+        "wheelhouse": root,
+        "destination": tmp_path / "venv",
+        "content": content,
+        "identity": identity,
+        "expected_key": identity.key(),
     }
     plan = build_offline_install_plan(**args)
-    assert plan.requirements == _PIN
+    assert plan.requirements == content
     assert plan.install_argv[-2:] == ("-r", "-")
     for flag in ("--no-cache", "--no-config", "--offline"):
         assert flag in plan.create_argv
@@ -112,10 +206,28 @@ def test_install_plan_binds_exact_manifest_and_never_uses_persistent_cache():
     assert "--require-hashes" in plan.install_argv
     assert plan.install_argv[plan.install_argv.index("--link-mode") + 1] == "copy"
     with pytest.raises(ValueError, match="identity mismatch"):
-        build_offline_install_plan(**{**args, "identity": replace(_identity(), trust_domain="other")})
+        build_offline_install_plan(**{**args, "identity": replace(identity, trust_domain="other")})
     with pytest.raises(ValueError, match="digest mismatch"):
-        build_offline_install_plan(**{**args, "content": _PIN.replace(b"1.0", b"1.1")})
+        build_offline_install_plan(**{**args, "content": content.replace(b"1.0", b"1.1")})
     with pytest.raises(ValueError, match="overlap"):
-        build_offline_install_plan(**{**args, "destination": Path("/trusted/wheels/venv")})
+        build_offline_install_plan(**{**args, "destination": root / "venv"})
     with pytest.raises(ValueError, match="path"):
         build_offline_install_plan(**{**args, "wheelhouse": Path("../wheels")})
+    wrong = replace(identity, wheel_index_sha256="9" * 64)
+    with pytest.raises(ValueError, match="index digest mismatch"):
+        build_offline_install_plan(**{**args, "identity": wrong, "expected_key": wrong.key()})
+    wheel.rename(root / "demo-1.0-py2-none-any.whl")
+    with pytest.raises(ValueError, match="index digest mismatch"):
+        build_offline_install_plan(**args)
+
+
+@pytest.mark.parametrize("budget", ["_MAX_WHEELS", "_MAX_WHEEL_BYTES"])
+def test_wheel_index_refuses_exhausted_budget(tmp_path, monkeypatch, budget):
+    from examples.mcp_server import verifier_wheelhouse as module
+
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"fixture-wheel")
+    content = f"demo==1.0 --hash=sha256:{_sha(wheel.read_bytes())}\n".encode()
+    monkeypatch.setattr(module, budget, 0)
+    with pytest.raises(ValueError, match="budget exhausted"):
+        module.observe_wheel_index(tmp_path, content, _sha(content))

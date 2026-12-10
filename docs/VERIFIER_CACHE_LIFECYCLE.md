@@ -221,10 +221,42 @@ image, installer and selected groups/extras were tested independently.
 The fixture uses a synthetic base-image identity; it is not an OCI
 attestation or a controlled performance comparison.
 
-Remaining gates: a trusted lock-to-wheel producer with effective input
-and wheel index verification, image publication/admission and actual
-runtime/trust verification; editable project installation remains a
-separate operation. No automatic fallback from a corrupted matched
+The staging index is now derived from actual observed wheel files rather
+than an arbitrary caller-provided digest. Keep the approved requirements
+manifest outside the flat wheel directory. The index is SHA-256 over
+canonical JSON (schema wheel-index-v1; sorted filename, size, SHA-256
+records). Every wheel must match an exact normalized package name,
+textual pinned version and one approved hash; each pinned package must
+have at least one wheel. Extra entries, symlinks, multiply-linked files,
+special files, foreign-device files, missing pins and observed identity
+changes fail closed. No more than 8,192 wheels or 2 GiB of wheel content
+are read in one observation, using no-follow directory descriptors and
+bounded streaming reads. The install plan independently recomputes the
+index before issuing either uv command. A changed filename or tag also
+changes the index even if the bytes match. Exact textual version matching
+is deliberately conservative; semantic version normalization and
+platform/ABI compatibility must be established by the trusted producer.
+
+Native observation on 2026-12-10, job
+9e0be8aa-2c73-4af4-87c7-7cfd252a9521: 44 contract and real uv tests
+passed, ten private installations, 667,648 allocated wheel-directory
+bytes (manifest now outside that directory), empty persistent cache
+unchanged at 4,096 bytes, install elapsed 263–374 ms including index
+preflight. Missing transitive pin and altered valid wheel refused before
+creation; actual uv also rejected a wheel altered after preflight.
+These are tiny fixture observations, not a production performance
+or disk-reduction estimate.
+
+The index is not an atomic snapshot, ZIP validator, lock resolver, proof
+of dependency closure or proof of artifact authenticity. Quiesce staging
+writers and attest the immutable artifact before consumption. Rehashing
+large wheelhouses adds I/O; no production consumer is enabled, and a
+real immutable boundary may permit a separately qualified admission
+cache. Never treat a successful observation as a lifetime write fence.
+
+Remaining gates: a trusted lock-to-wheel producer with complete effective
+input resolution, image publication/admission and actual runtime/trust
+verification; editable project installation remains a separate operation. No automatic fallback from a corrupted matched
 artifact to an unverified online install. Qualify real isolated container
 consumption, concurrent publication and restart, production dependency
 graphs, and full registered-candidate terminal cycles before enabling
