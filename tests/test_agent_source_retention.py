@@ -54,6 +54,82 @@ def task(folder, name, data):
     return path
 
 
+@pytest.mark.parametrize("scenario", [
+    "complete", "staging", "contended", "wrong_build", "unknown_project", "coordination_only",
+])
+def test_operator_inventory_cli(roots, monkeypatch, scenario):
+    import subprocess
+    import sys
+    from contextlib import nullcontext
+
+    from examples.mcp_server.agent_source_lifecycle import source_directory_admission
+
+    source = roots / "workspace" / "source"
+    source.mkdir()
+    (roots / "config" / "projects.yaml").write_text(
+        f"version: 1\nregistry_root: {roots / 'workspace'}\nprojects:\n"
+        f"  {PROJECT}:\n    root: source\n    type: service\n"
+        "  coord-fixture:\n    type: coordination-only\n    gitea_repo: gpakoh/coord-fixture\n"
+    )
+    monkeypatch.setenv("MCP_COORD_GITEA_OWNER", "gpakoh")
+    monkeypatch.delenv("MCP_RUNTIME_PROJECTS_PATH", raising=False)
+    monkeypatch.delenv("MCP_SUPERVISOR_JOURNAL_ROOT", raising=False)
+    monkeypatch.setenv("BUILD_SHA", A)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    path = bundle(B, 1)
+    task(task_tasks_dir(PROJECT), "cli-task-001", {"base_ref": B})
+    if scenario == "staging":
+        (roots / "workspace" / ".mcp-candidate-clones" / ".registered-source-1234abcd").mkdir()
+    project = {
+        "unknown_project": "unregistered-fixture",
+        "coordination_only": "coord-fixture",
+    }.get(scenario, PROJECT)
+    before = path.stat()
+    with source_directory_admission(PROJECT) if scenario == "contended" else nullcontext():
+        completed = subprocess.run(
+            [sys.executable, "-B", "-m", "examples.mcp_server.agent_source_retention",
+             "--project", project, "--expected-build-sha", C if scenario == "wrong_build" else A],
+            capture_output=True, text=True, timeout=15,
+            cwd=Path(__file__).resolve().parents[1],
+        )
+    result = json.loads(completed.stdout)
+    assert result["deletion_authorized"] is False
+    assert result["observation_atomic"] is False
+    assert str(roots) not in completed.stdout
+    assert B not in completed.stdout
+    assert "cli-task-001" not in completed.stdout
+    assert path.read_bytes() == b"fixture"
+    after = path.stat()
+    assert (before.st_ino, before.st_size, before.st_mtime_ns) == (
+        after.st_ino, after.st_size, after.st_mtime_ns,
+    )
+    if scenario in {"wrong_build", "unknown_project", "coordination_only"}:
+        assert completed.returncode == 2
+        assert result["scan_started"] is False
+        assert result["incomplete_reason"] == (
+            "build_mismatch" if scenario == "wrong_build" else "project_unavailable"
+        )
+        return
+    assert result["scan_started"] is True
+    assert result["build_sha"] == A
+    assert result["project"] == PROJECT
+    assert result["scan_complete"] is (scenario == "complete")
+    assert completed.returncode == (0 if scenario == "complete" else 2)
+    if scenario == "contended":
+        assert result["incomplete_reason"] == "source_lifecycle_contended"
+        assert not result["bundle_inventory_complete"]
+        return
+    assert result["bundle_inventory_complete"]
+    assert result["total_bundles"] == 1
+    assert result["allocated_bytes"] == before.st_blocks * 512
+    assert result["protected_ref_count"] == 1
+    assert result["review_candidate_count"] == 0
+    assert result["candidate_scan_complete"] is True
+    assert result["candidate_blockers"] == (
+        {"registered_source_staging_entry": 1} if scenario == "staging" else {}
+    )
+
+
 def test_active_and_archive_pin_exact_source_refs(roots):
     bundle(A)
     bundle(B)
