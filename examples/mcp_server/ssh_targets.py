@@ -160,6 +160,7 @@ def execute_target(
     stdin: str = "",
     timeout_s: int = 30,
     client_factory: Callable[..., GatewayClient] = GatewayClient,
+    expected_target: Target | None = None,
 ) -> dict[str, Any]:
     """Run argv through the existing Gateway policy, never an unguarded SSH subprocess.
 
@@ -180,6 +181,8 @@ def execute_target(
     profile = targets.get(target)
     if profile is None:
         raise TargetConfigError("Unknown or unconfigured SSH target")
+    if expected_target is not None and profile != expected_target:
+        raise TargetConfigError("SSH target changed after operator preflight")
 
     client = client_factory(
         session_id="",

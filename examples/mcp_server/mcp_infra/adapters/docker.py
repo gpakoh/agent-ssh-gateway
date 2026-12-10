@@ -40,6 +40,7 @@ from examples.mcp_client_remote.fleet.docker_client import (
 )
 from examples.mcp_server.docker_confirm import ConfirmAction, ConfirmStatus
 from examples.mcp_server.mcp_audit import McpAuditEvent
+from examples.mcp_server.mcp_infra import operator_deployment
 from examples.mcp_server.mcp_infra._server_ref import server_attr
 from examples.mcp_server.mcp_infra.compose_one_shot_policy import (
     OneShotContractError,
@@ -4798,6 +4799,18 @@ async def _verify_xloud_recovery(
 # executable or container path. Adding a service means registering its typed
 # inputs and its reviewed prepare/execute handlers, not adding a new MCP tool.
 _DEPLOYMENT_RECOVERY_CONTRACTS: dict[str, dict[str, Any]] = {
+    operator_deployment.CONTRACT: {
+        "description": "Execute a locally registered, versioned host deployment contract",
+        "parameters": ("contract_id", "operation"),
+        "pins": ("binding", "plan_token"),
+        "label_parameter": "contract_id",
+        "evidence_parameter": "plan_token",
+        "scope": "mcp:docker:admin",
+        "confirmation": "high",
+        "mode": "operator-deployment",
+        "requires_operator_configuration": True,
+        "operations": ("apply", "rollback", "status"),
+    },
     "static-site-legacy-v1": {
         "description": "Recover a pending two-service website rollout after restoring the previous web container",
         "parameters": (
@@ -4842,16 +4855,43 @@ def _recovery_contract_parameters(
 def _recovery_contract_handlers() -> dict[str, tuple[Any, Any]]:
     # Registration is deliberately bound to reviewed functions, not strings,
     # shell fragments, or paths. A new service registers only here and above.
-    return {"static-site-legacy-v1": (_prepare_xloud_recovery, _docker_recover_xloud_impl)}
+    return {
+        "static-site-legacy-v1": (_prepare_xloud_recovery, _docker_recover_xloud_impl),
+        operator_deployment.CONTRACT: (operator_deployment.prepare, _execute_operator_deployment),
+    }
+
+
+async def _execute_operator_deployment(**kwargs: Any) -> dict[str, Any]:
+    try:
+        receipt = await operator_deployment.execute(**kwargs)
+    except ValueError as exc:
+        return tool_error(
+            tool="docker_recover_deployment", code="DEPLOY_CONTRACT_PRECONDITION_FAILED",
+            message=str(exc), source="docker", retryable=False,
+        )
+    except RuntimeError as exc:
+        return tool_error(
+            tool="docker_recover_deployment", code="DEPLOY_CONTRACT_OUTCOME_AMBIGUOUS",
+            message=str(exc), source="docker", retryable=False, redacted=True,
+            hint="Read the same registered contract with operation=status; do not replay mutation.",
+        )
+    return tool_success("docker_recover_deployment", result=receipt, source="docker",
+                        dangerous=True, redacted=True)
 
 
 async def docker_recovery_catalog() -> dict[str, Any]:
     """Describe available governed recovery contracts without touching Docker."""
+    try:
+        configured = operator_deployment.registered_ids()
+    except ValueError:
+        configured = []
     return tool_success(
         "docker_recovery_catalog",
         result={
             "contracts": [
-                {"id": contract, **details}
+                {"id": contract, **details, **(
+                    {"configured_contracts": configured} if contract == operator_deployment.CONTRACT else {}
+                )}
                 for contract, details in sorted(_DEPLOYMENT_RECOVERY_CONTRACTS.items())
             ]
         },
@@ -4866,6 +4906,10 @@ async def docker_recover_deployment(
     timeout = max(120, min(timeout, 480))
     try:
         params = _recovery_contract_parameters(contract, parameters)
+        if contract == operator_deployment.CONTRACT and params["operation"] == "status":
+            receipt = await operator_deployment.status(params["contract_id"])
+            return tool_success("docker_recover_deployment", result=receipt, source="docker",
+                                read_only=True, redacted=True)
         prepare, _execute = _recovery_contract_handlers()[contract]
         plan = await prepare(**params)
     except ValueError as exc:
