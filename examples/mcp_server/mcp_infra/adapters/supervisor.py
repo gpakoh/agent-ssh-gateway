@@ -955,6 +955,75 @@ async def _require_candidate_pr_supersession(
     }
 
 
+async def _require_delivered_bundle_pr(
+    *, token: str, owner: str, repo: str, expected_branch: str, expected_head_sha: str,
+) -> None:
+    """Prove exact delivered bundle history against the current trusted default."""
+    from examples.mcp_server.mcp_infra.adapters.remote import (
+        _same_gitea_repo_from_pr_head,
+        _server_gitea_client,
+        _valid_commit_sha,
+    )
+
+    evidence = await _require_merged_candidate_pr_delivery(
+        token=token, owner=owner, repo=repo,
+        expected_branch=expected_branch, expected_head_sha=expected_head_sha,
+    )
+    number = evidence.get("pull_number")
+    merge = _valid_commit_sha(evidence.get("merge_commit_sha"))
+    if type(number) is not int or number <= 0 or merge is None:
+        raise CandidateCloneError("CHECK_FAILED", "bundle delivery receipt is incomplete")
+    try:
+        async with _server_gitea_client()(token) as client:
+            pr = await client.get_pull_request(owner, repo, number)
+            metadata = await client.get_repo(owner, repo)
+            default = metadata.get("default_branch") if isinstance(metadata, dict) else None
+            head = pr.get("head") if isinstance(pr, dict) else None
+            base = pr.get("base") if isinstance(pr, dict) else None
+            if (
+                not isinstance(head, dict) or not isinstance(base, dict)
+                or pr.get("number") != number or pr.get("state") != "closed"
+                or pr.get("merged") is not True
+                or _valid_commit_sha(pr.get("merge_commit_sha")) != merge
+                or _valid_commit_sha(head.get("sha")) != expected_head_sha
+                or _same_gitea_repo_from_pr_head(head, owner=owner, repo=repo) is not True
+                or not _candidate_pr_delivery_ref_matches(
+                    head.get("ref", ""), number, expected_branch=expected_branch,
+                )
+                or (head.get("ref") != expected_branch and head.get("label") not in
+                    (expected_branch, f"{owner}:{expected_branch}"))
+                or default not in {"main", "master"} or base.get("ref") != default
+            ):
+                raise CandidateCloneError("CHECK_FAILED", "bundle PR identity or default delivery is unproven")
+
+            async def default_head() -> str:
+                branch = await client.get_branch(owner, repo, default)
+                commit = branch.get("commit") if isinstance(branch, dict) else None
+                current = _valid_commit_sha(commit.get("id")) if isinstance(commit, dict) else None
+                if current is None:
+                    raise CandidateCloneError("CHECK_FAILED", "bundle default head is unavailable")
+                return current
+
+            current = await default_head()
+            for ancestor in {expected_head_sha, merge}:
+                if ancestor == current:
+                    continue
+                forward = await client.compare_commits(owner, repo, base=ancestor, head=current)
+                reverse = await client.compare_commits(owner, repo, base=current, head=ancestor)
+                ahead = forward.get("total_commits") if isinstance(forward, dict) else None
+                behind = reverse.get("total_commits") if isinstance(reverse, dict) else None
+                if type(ahead) is not int or ahead < 1 or type(behind) is not int or behind != 0:
+                    raise CandidateCloneError("CHECK_FAILED", "bundle delivery ancestry is unproven")
+            if await default_head() != current:
+                raise CandidateCloneError("CHECK_FAILED", "bundle default head changed", retryable=True)
+    except CandidateCloneError:
+        raise
+    except Exception as exc:
+        raise CandidateCloneError(
+            "CHECK_FAILED", "bundle delivery could not be verified", retryable=True,
+        ) from exc
+
+
 async def candidate_adopt(
     project_id: str,
     expected_head_sha: str,
@@ -965,7 +1034,7 @@ async def candidate_adopt(
 
     async def _run() -> dict[str, Any]:
         try:
-            source_project, _source_root = _resolve_project(expected_source_project)
+            source_project, source_root = _resolve_project(expected_source_project)
             config_dir = _resolve_registry_config_dir()
             journal_root = _journal_root_for_project("workspace-registry", config_dir)
         except _ProjectResolutionError:
@@ -990,6 +1059,19 @@ async def candidate_adopt(
             # and any existing cleanup tombstone before writing metadata.
             return None
 
+        def _bundle_delivery_guard() -> None:
+            try:
+                _username, clone_url, token = _resolve_trusted_remote(source_root)
+                _host, owner, repo = _parse_gitea_remote(clone_url)
+            except (ManagedSourceBundleError, RuntimeError, ValueError) as exc:
+                raise CandidateCloneError(
+                    "CHECK_FAILED", "trusted bundle source identity is unproven", retryable=True,
+                ) from exc
+            asyncio.run(_require_delivered_bundle_pr(
+                token=token, owner=owner, repo=repo,
+                expected_branch=expected_branch, expected_head_sha=expected_head_sha,
+            ))
+
         try:
             receipt = await asyncio.to_thread(
                 _adopt_candidate_lineage,
@@ -1000,6 +1082,7 @@ async def candidate_adopt(
                 config_dir=config_dir,
                 journal_root=journal_root,
                 reference_guard=_reference_guard,
+                bundle_delivery_guard=_bundle_delivery_guard,
             )
         except CandidateCloneError as exc:
             return tool_error(

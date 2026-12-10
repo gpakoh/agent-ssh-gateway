@@ -179,6 +179,113 @@ def test_adopt_candidate_lineage_rejects_wrong_head_and_dirty_candidate(
     assert not (candidate / ".git" / "mcp-candidate-clone.json").exists()
 
 
+@pytest.mark.parametrize("damage", [
+    "none", "wrong_origin", "wrong_registry", "missing_delivery",
+    "foreign_remote", "dirty", "extra_ref", "ignored", "unreachable", "moved_during_proof",
+])
+def test_adopt_delivered_managed_bundle_without_creation_record(
+    lineage_fixture, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    from examples.mcp_server.agent_paths import managed_source_bundle_path
+    from examples.mcp_server.agent_sources import ManagedSourceBundleError
+
+    workspace, source, config_dir, journal_root, base = lineage_fixture
+    branch = "fix/managed-bundle"
+    project = "source-project"
+    project_id = module._project_id(project, branch, base)
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(workspace.parent / "bundles"))
+    bundle = Path(managed_source_bundle_path(project, base))
+    bundle.parent.mkdir(parents=True)
+    _git(source, "bundle", "create", str(bundle), "--all")
+    candidate = _legacy_clone(workspace, bundle, project_id, branch)
+    (candidate / "README.md").write_text("delivered change\n", encoding="utf-8")
+    _git(candidate, "add", "README.md")
+    _git(candidate, "commit", "-qm", "delivered")
+    head = _git(candidate, "rev-parse", "HEAD")
+    registry = config_dir / "projects.yaml"
+    registry.write_text(
+        registry.read_text(encoding="utf-8")
+        + f"  {project_id}:\n"
+        + f"    root: .mcp-candidate-clones/{project_id}\n"
+        + ("    type: git-source\n" if damage == "wrong_registry" else "    type: candidate-clone\n"),
+        encoding="utf-8",
+    )
+    reset_registry()
+
+    def resolve(root: Path) -> tuple[str, str, str]:
+        if root == source:
+            return "fixture-user", "https://trusted.invalid/source.git", "unused"
+        if damage == "foreign_remote":
+            return "fixture-user", "https://trusted.invalid/foreign.git", "unused"
+        raise ManagedSourceBundleError("not a remote repository")
+
+    monkeypatch.setattr(module, "_resolve_trusted_remote", resolve)
+    if damage == "wrong_origin":
+        _git(candidate, "remote", "set-url", "origin", str(bundle) + ".other")
+    elif damage == "dirty":
+        (candidate / "README.md").write_text("uncommitted", encoding="utf-8")
+    elif damage == "extra_ref":
+        _git(candidate, "branch", "keep-local")
+    elif damage == "ignored":
+        (candidate / ".git" / "info" / "exclude").write_text("local.tmp\n")
+        (candidate / "local.tmp").write_text("preserve")
+    elif damage == "unreachable":
+        (candidate / "README.md").write_text("not delivered", encoding="utf-8")
+        _git(candidate, "add", "README.md")
+        _git(candidate, "commit", "-qm", "local only")
+        _git(candidate, "reset", "--hard", head)
+
+    observed = []
+
+    def delivery() -> None:
+        observed.append(head)
+        if damage == "missing_delivery":
+            raise CandidateCloneError("CHECK_FAILED", "no exact delivered PR")
+        if damage == "moved_during_proof":
+            _git(candidate, "checkout", "--detach", head)
+
+    args = dict(
+        config_dir=config_dir, journal_root=journal_root,
+        reference_guard=_idle_guard, bundle_delivery_guard=delivery,
+    )
+    metadata_path = candidate / ".git" / "mcp-candidate-clone.json"
+    before = registry.read_bytes()
+    if damage != "none":
+        with pytest.raises(CandidateCloneError):
+            adopt_candidate_lineage(project_id, head, branch, project, **args)
+        assert not metadata_path.exists()
+    else:
+        first = adopt_candidate_lineage(project_id, head, branch, project, **args)
+        assert first.lineage_reconstructed and not first.already_adopted
+        metadata = json.loads(metadata_path.read_text())
+        assert metadata["historical_provenance"] == {
+            "kind": "unknown", "base_ref": None, "base_sha": None,
+        }
+        assert metadata["recovery_mode"] == "delivered_managed_bundle"
+        repeated = adopt_candidate_lineage(project_id, head, branch, project, **args)
+        assert repeated.already_adopted
+        assert observed == [head, head]
+        _git(candidate, "branch", "new-local")
+        monkeypatch.setenv("MCP_VERIFIER_ROOT", str(workspace.parent / "absent-verifier"))
+        cleanup_args = dict(
+            config_dir=config_dir, journal_root=journal_root,
+            reference_guard=_idle_guard, delivery_guard=delivery,
+        )
+        with pytest.raises(CandidateCloneError):
+            module.candidate_cleanup(project_id, head, branch, project, None, **cleanup_args)
+        assert registry.read_bytes() == before
+        assert candidate.exists()
+        _git(candidate, "branch", "-D", "new-local")
+        result = module.candidate_cleanup(project_id, head, branch, project, None, **cleanup_args)
+        assert result.registry_removed and result.directory_removed
+        assert not candidate.exists()
+        assert not module._registry_has_candidate(config_dir, project_id)
+        assert bundle.is_file() and source.is_dir()
+        return
+    assert registry.read_bytes() == before
+    assert _git(candidate, "rev-parse", "HEAD") == head
+
+
 def test_abort_legacy_prepared_cleanup_archives_only_journal(
     lineage_fixture,
 ) -> None:
