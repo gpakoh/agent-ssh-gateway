@@ -251,6 +251,57 @@ def test_info_candidate_resume_damaged_identity_is_partial(tmp_path, monkeypatch
     assert direct["workspace"]["git_state"]["dirty"] is True
 
 
+@pytest.mark.parametrize("damage", [None, "base", "provenance", "head", "mode", "reconstructed", "source"])
+def test_info_candidate_resume_reconstructed_lineage(tmp_path, monkeypatch, damage):
+    import json
+
+    _, add, activate = _resume_fixture(tmp_path, monkeypatch)
+    project_id, path = add("example", "fix/recovered")
+    record = json.loads(path.read_text())
+    record.pop("base_sha")
+    record.update(
+        version=2, head="c" * 40, lineage_reconstructed=True,
+        historical_provenance={"kind": "unknown", "base_ref": None, "base_sha": None},
+        recovery_mode="delivered_managed_bundle",
+    )
+    if damage == "base":
+        record["base_sha"] = "a" * 40
+    elif damage == "provenance":
+        record["historical_provenance"]["base_sha"] = "a" * 40
+    elif damage == "head":
+        record["head"] = "HEAD"
+    elif damage == "mode":
+        record["recovery_mode"] = "unsupported"
+    elif damage == "reconstructed":
+        record["lineage_reconstructed"] = 1
+    elif damage == "source":
+        record["source_project"] = "missing-source"
+    path.write_text(json.dumps(record))
+    activate()
+
+    direct = gateway.gateway_info(project_id)["result"]
+    source = gateway.gateway_info("example")["result"]["candidate_resume"]
+    assert direct["workspace"]["git_state"]["head"] == "b" * 40
+    resume = direct["candidate_resume"]
+    assert resume["authorizes_mutation"] is False
+    if damage is None:
+        assert resume["state"] == "observed"
+        assert resume["lineage"] == {
+            "project_id": project_id, "source_project": "example",
+            "recorded_branch": "fix/recovered", "creation_base_sha": None,
+            "lineage_reconstructed": True, "adoption_head_sha": "c" * 40,
+            "historical_provenance": "unknown",
+        }
+        assert source["registered_candidates"] == [resume["lineage"]]
+        assert source["state"] == "partial"
+        assert source["count_exact"] is False
+    else:
+        assert resume["state"] == "unavailable"
+        assert resume["lineage"] is None
+        assert source["count_exact"] is False
+        assert source["registered_candidates"] == []
+
+
 def test_info_candidate_resume_scan_and_display_caps(tmp_path, monkeypatch):
     clone, add, activate = _resume_fixture(tmp_path, monkeypatch)
     for i in range(4):

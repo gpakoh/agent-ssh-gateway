@@ -400,6 +400,140 @@ def stage_locked_wheelhouse(
             yield StagedWheelhouse(root, selection.requirements, index)
 
 
+@dataclass(frozen=True)
+class ProjectWheelhouse:
+    artifact: StagedWheelhouse
+    effective_inputs_sha256: str
+    lock_sha256: str
+
+
+@contextmanager
+def stage_project_wheelhouse(
+    *, project: Path, uv: Path, scratch: Path,
+    fetch: Callable[[LockedWheel], AbstractContextManager[BinaryIO]],
+) -> Iterator[ProjectWheelhouse]:
+    """Run the actual locked exporter on a private, minimal single-project graph.
+
+    The input checkout must be a trusted producer source, not a candidate.
+    This deliberately excludes uv configuration, workspaces, source overrides,
+    dynamic metadata and dependency groups. The only supported selection is
+    all extras plus uv's standard default group selection. No network or
+    caller-provided environment is used by the export itself.
+    """
+    import subprocess
+    import tomllib
+
+    _absolute(uv)
+    with open_directory(project) as source_fd:
+        inputs: dict[str, bytes] = {}
+        for name, limit in (("pyproject.toml", 1024 * 1024), ("uv.lock", 16 * 1024**2)):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=source_fd)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+                    raise ValueError("invalid project dependency input")
+                with os.fdopen(os.dup(fd), "rb") as stream:
+                    content = stream.read(limit + 1)
+                if (len(content) != before.st_size
+                        or _stat_identity(before) != _stat_identity(os.fstat(fd))
+                        or _stat_identity(before) != _stat_identity(os.stat(
+                            name, dir_fd=source_fd, follow_symlinks=False,
+                        ))):
+                    raise ValueError("unstable project dependency input")
+                inputs[name] = content
+            finally:
+                os.close(fd)
+        try:
+            os.stat("uv.toml", dir_fd=source_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("project uv configuration is unsupported")
+    metadata = tomllib.loads(inputs["pyproject.toml"].decode("utf-8"))
+    project_data = metadata.get("project")
+    if (not isinstance(project_data, dict) or project_data.get("dynamic")
+            or "dependency-groups" in metadata
+            or "uv" in metadata.get("tool", {})):
+        raise ValueError("unsupported effective dependency graph")
+    digests = {name: hashlib.sha256(content).hexdigest() for name, content in inputs.items()}
+    encoded = json.dumps(
+        {"schema": "uv-single-project-all-extras-v1", "inputs": digests},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("ascii")
+    effective = hashlib.sha256(encoded).hexdigest()
+    with open_directory(scratch) as fd:
+        value = os.fstat(fd)
+        if value.st_uid != os.geteuid() or value.st_mode & 0o077:
+            raise ValueError("producer scratch is not private")
+        with tempfile.TemporaryDirectory(prefix="locked-export-", dir=scratch) as temporary:
+            root = Path(temporary)
+            for name, content in inputs.items():
+                (root / name).write_bytes(content)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            env = {
+                "PATH": os.defpath, "HOME": str(home), "XDG_CACHE_HOME": str(home),
+                "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+                "UV_NO_PROGRESS": "1", "NO_COLOR": "1",
+            }
+            result = subprocess.run(
+                (_absolute(uv), "export", "--locked", "--offline", "--no-cache",
+                 "--no-config", "--no-emit-project", "--no-header", "--no-annotate",
+                 "--all-extras", "--format", "requirements-txt"),
+                cwd=root, env=env, capture_output=True, timeout=60, check=False,
+            )
+            if result.returncode or not 0 < len(result.stdout) <= 8 * 1024**2:
+                raise ValueError("trusted locked export failed")
+            for name, content in inputs.items():
+                if (root / name).read_bytes() != content:
+                    raise ValueError("locked exporter changed dependency inputs")
+            with stage_locked_wheelhouse(
+                result.stdout, inputs["uv.lock"], expected_lock_sha256=digests["uv.lock"],
+                scratch=scratch, fetch=fetch,
+            ) as staged:
+                yield ProjectWheelhouse(staged, effective, digests["uv.lock"])
+
+
+@contextmanager
+def fetch_locked_pypi_wheel(wheel: LockedWheel) -> Iterator[BinaryIO]:
+    """Trusted build transport: HTTPS only, exact lock URL, no redirects.
+
+    Use normal certificate verification. The staging caller verifies the
+    byte length and digest. A supervising build must enforce its own total
+    deadline; the per-socket timeout is not a whole-publication deadline.
+    """
+    import ssl
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    parsed = urlsplit(wheel.url)
+    if (parsed.scheme != "https" or parsed.netloc != "files.pythonhosted.org"
+            or parsed.query or parsed.fragment or not parsed.path.startswith("/packages/")):
+        raise ValueError("unapproved wheel origin")
+    opener = urllib.request.build_opener(
+        NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    try:
+        with opener.open(
+            urllib.request.Request(wheel.url, headers={"Accept-Encoding": "identity"}),
+            timeout=15,
+        ) as response:
+            if response.status != 200 or response.geturl() != wheel.url:
+                raise ValueError("locked wheel transport identity mismatch")
+            length = response.headers.get("Content-Length")
+            if length != str(wheel.size) or response.headers.get("Content-Encoding", "identity") != "identity":
+                raise ValueError("locked wheel transport length or encoding mismatch")
+            yield response
+    except (OSError, urllib.error.URLError) as exc:
+        raise ValueError("locked wheel HTTPS transport unavailable") from exc
+
+
 def _stat_identity(value: os.stat_result) -> tuple[int, ...]:
     return (
         value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
