@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 PRIVATE_NETWORKS = tuple(
@@ -53,13 +55,19 @@ def private_address(value: str) -> ipaddress.IPv4Address:
 def validate_network(
     network: dict[str, Any], name: str, server: ipaddress.IPv4Address, peers: set[ipaddress.IPv4Address],
     *, shared: bool = False,
+    endpoint_probe: Callable[
+        [dict[str, Any], str, dict[str, Any], ipaddress.IPv4Interface], None
+    ] | None = None,
 ) -> str:
     if network.get("Name") != name or network.get("Driver") != "macvlan":
         raise ValueError("configured network is not the exact existing macvlan")
     if shared and network.get("Internal") is not True:
         raise ValueError("elevated private MCP requires a dedicated internal macvlan")
     subnets = []
-    for item in network.get("IPAM", {}).get("Config", []):
+    ipam = network.get("IPAM", {})
+    configurations = ipam.get("Config", [])
+    reserved_gateway = False
+    for item in configurations:
         subnet = ipaddress.ip_network(item["Subnet"])
         if subnet.version == 4 and server in subnet:
             if server in {subnet.network_address, subnet.broadcast_address}:
@@ -72,7 +80,19 @@ def validate_network(
                 raise ValueError("network gateway cannot be a trusted client")
             if shared:
                 if item.get("Gateway"):
-                    raise ValueError("elevated private MCP network must have no gateway")
+                    # Older Docker default IPAM allocates the first host even
+                    # for internal macvlan. Only qualify that exact reservation,
+                    # never an arbitrary configured router or a new attachment.
+                    if (
+                        ipam.get("Driver") != "default"
+                        or ipam.get("Options") not in ({}, None)
+                        or len(configurations) != 1
+                        or network.get("EnableIPv6") is not False
+                        or ipaddress.ip_address(item["Gateway"]) != subnet.network_address + 1
+                        or not (network.get("Options") or {}).get("parent")
+                    ):
+                        raise ValueError("elevated private MCP network has an unsupported IPAM gateway")
+                    reserved_gateway = True
                 reserved = {
                     ipaddress.ip_address(value)
                     for value in (item.get("AuxiliaryAddresses") or {}).values()
@@ -83,7 +103,9 @@ def validate_network(
     if len(subnets) != 1:
         raise ValueError("MCP address must match exactly one macvlan IPv4 subnet")
     owner = "none"
-    for endpoint in (network.get("Containers") or {}).values():
+    owner_id = ""
+    owner_endpoint: dict[str, Any] = {}
+    for container_id, endpoint in (network.get("Containers") or {}).items():
         raw = endpoint.get("IPv4Address")
         endpoint_name = endpoint.get("Name")
         if not raw:
@@ -97,9 +119,79 @@ def validate_network(
             if endpoint_name not in {"mcp-server", "mcp-oauth"} or owner != "none":
                 raise ValueError("MCP address is already assigned to another container")
             owner = endpoint_name
+            owner_id, owner_endpoint = container_id, endpoint
         elif shared:
             raise ValueError("unexpected endpoint in dedicated private MCP network")
+    if reserved_gateway:
+        if owner != "mcp-oauth" or endpoint_probe is None:
+            raise ValueError("elevated private MCP IPAM reservation requires existing endpoint route proof")
+        interface = ipaddress.IPv4Interface(owner_endpoint["IPv4Address"])
+        if interface.network != subnets[0] or owner_endpoint.get("IPv6Address") != "":
+            raise ValueError("private MCP endpoint subnet or IPv6 mismatch")
+        endpoint_probe(network, owner_id, owner_endpoint, interface)
     return owner
+
+
+def _docker_output(argv: list[str], *, source: str | None = None) -> str:
+    result = subprocess.run(
+        argv, input=source, capture_output=True, text=True, check=True, timeout=15,
+    )
+    if len(result.stdout) > 262144:
+        raise ValueError("private MCP Docker observation exceeds budget")
+    return result.stdout
+
+
+def _verify_existing_endpoint_route(
+    network: dict[str, Any], container_id: str, endpoint: dict[str, Any],
+    interface: ipaddress.IPv4Interface,
+) -> None:
+    """Confirm the existing internal endpoint, not merely IPAM metadata.
+
+    No Docker mutation, new container or elevated capability. Re-observe
+    the exact container/network after the in-container read-only witness.
+    """
+    network_id = network.get("Id", "")
+    endpoint_id = endpoint.get("EndpointID", "")
+    mac = endpoint.get("MacAddress", "")
+    if not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        for value in (network_id, container_id, endpoint_id)
+    ) or not isinstance(mac, str) or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+        raise ValueError("private MCP endpoint identity is invalid")
+    template = (
+        '[{{json .Id}},{{json .Name}},{{json .State.Running}},'
+        '{{json .State.StartedAt}},{{json .NetworkSettings.Networks}}]'
+    )
+    inspect_args = ["docker", "container", "inspect", "--format", template, container_id]
+    observed = json.loads(_docker_output(inspect_args))
+    if (
+        not isinstance(observed, list) or len(observed) != 5
+        or observed[:2] != [container_id, "/mcp-oauth"] or observed[2] is not True
+        or not isinstance(observed[3], str) or not observed[3]
+        or not isinstance(observed[4], dict)
+    ):
+        raise ValueError("private MCP existing container identity mismatch")
+    attachment = observed[4].get(network["Name"])
+    if not isinstance(attachment, dict) or any(
+        attachment.get(key) != value
+        for key, value in {
+            "NetworkID": network_id, "EndpointID": endpoint_id,
+            "IPAddress": str(interface.ip), "IPPrefixLen": interface.network.prefixlen,
+            "MacAddress": mac, "Gateway": "", "IPv6Gateway": "", "GlobalIPv6Address": "",
+        }.items()
+    ):
+        raise ValueError("private MCP endpoint has a gateway or changed attachment identity")
+    source = Path(__file__).with_name("private_mcp_route_probe.py").read_text(encoding="utf-8")
+    if _docker_output(
+        ["docker", "exec", "-i", container_id, "python3", "-", str(interface), mac],
+        source=source,
+    ).strip() != "private MCP endpoint route proof: OK":
+        raise ValueError("private MCP endpoint route proof did not complete")
+    if (
+        json.loads(_docker_output(inspect_args)) != observed
+        or json.loads(_docker_output(["docker", "network", "inspect", network["Name"]])) != [network]
+    ):
+        raise ValueError("private MCP network or container changed during route observation")
 
 
 def main() -> int:
@@ -132,17 +224,13 @@ def main() -> int:
         profile, _ = resolve_private_client_profile(
             len(peers), origins, os.environ.get("MCP_GATEWAY_TOOL_MODE", "mcp_client").strip().lower()
         )
-        result = subprocess.run(
-            ["docker", "network", "inspect", name],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        networks = json.loads(result.stdout)
+        networks = json.loads(_docker_output(["docker", "network", "inspect", name]))
         if len(networks) != 1:
             raise ValueError("expected exactly one network")
-        owner = validate_network(networks[0], name, server, peers, shared=profile != "readonly")
+        owner = validate_network(
+            networks[0], name, server, peers, shared=profile != "readonly",
+            endpoint_probe=_verify_existing_endpoint_route,
+        )
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError, OSError) as exc:
         # Docker stderr/config payloads may contain unrelated internal details.
         if isinstance(exc, ValueError) and not isinstance(exc, (json.JSONDecodeError, ipaddress.AddressValueError)):
