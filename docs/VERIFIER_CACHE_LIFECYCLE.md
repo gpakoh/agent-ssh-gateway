@@ -83,6 +83,36 @@ terminal-cycle retention, including changed dependency inputs and
 interrupted/concurrent publication. This fixture is a prerequisite,
 not closure of the #1133 storage reduction gate.
 
+## Primary runner copy admission
+
+The primary locked Python runner now requests `uv sync --link-mode copy`
+explicitly (also in the read-only/no-install-project branch). Under the
+existing inherited FD 9 lease it observes the actual generated .venv
+before sync and again before clearing the existing .sync-incomplete-v1
+journal. A bounded owned-tree scan (at most 200,000 entries per scan)
+detects multiply-linked regular files; do not infer isolation from a
+previous stamp, filesystem type, or link mode alone.
+
+If a recognized existing venv has such files, the existing interrupted-sync
+inode-bound recovery lease removes only that generated tree before uv
+installs it again. An already unlinked environment is retained. The scan
+does not follow symlinks, and foreign ownership/device, special files,
+unrecognized environment, unexpected mounts or a changed identity fail
+closed. If a sync still produces a hardlinked regular file, no check
+executes and the incomplete journal remains for the next explicitly
+requested verification. No extra persistent policy marker, global cache
+prune, source deletion or automatic check replay is introduced.
+
+This is protection against regular-file aliasing for cooperating primary
+runner invocations, not a proof of artifact authenticity, absence of all
+symlink targets, or isolation from arbitrary same-UID processes. It does
+not repair an already poisoned uv cache; no trust domains are combined.
+Readonly fallback and other installers retain their existing policy and
+require separate qualification. The added scans spend metadata I/O; a
+linked legacy environment can require one reinstall and additional private
+allocated bytes. Drain older writers before rollout and measure the
+actual overhead; never claim this safety migration as reclaimed storage.
+
 ## Rollout and existing history
 
 Before enabling the new lifecycle on the real shared volume, drain prior

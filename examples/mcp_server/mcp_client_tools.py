@@ -681,9 +681,9 @@ def _build_primary_script(
                 'echo "VERIFIER_CHECK_PHASE: sync" >&2',
                 sync_transaction_command("begin"),
                 'if [ -n "$UV_RUN_SYNC_FLAG" ]; then',
-                '  verifier_uv uv sync --frozen --all-extras --no-install-project --directory "$PROJECT_DIR" 2>&1',
+                '  verifier_uv uv sync --frozen --all-extras --no-install-project --directory "$PROJECT_DIR" --link-mode copy 2>&1',
                 'else',
-                '  verifier_uv uv sync --frozen --all-extras --directory "$PROJECT_DIR" 2>&1',
+                '  verifier_uv uv sync --frozen --all-extras --directory "$PROJECT_DIR" --link-mode copy 2>&1',
                 'fi',
                 sync_transaction_command("finish"),
             ]
