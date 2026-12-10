@@ -461,6 +461,59 @@ def test_locked_producer_cleans_failed_staging(tmp_path, damage):
     assert len(visited) == (0 if damage == "public_scratch" else 1)
 
 
+
+@pytest.mark.parametrize("workers", [0, 9, True])
+def test_locked_producer_rejects_unbounded_parallelism(tmp_path, workers):
+    from examples.mcp_server.verifier_wheelhouse import stage_locked_wheelhouse
+
+    exported, lock = _producer_fixture({"demo": {"demo-1.0-py3-none-any.whl": b"demo"}})
+    with pytest.raises(ValueError, match="concurrency"):
+        with stage_locked_wheelhouse(exported, lock, expected_lock_sha256=_sha(lock),
+                                    scratch=tmp_path, fetch=lambda _: None, workers=workers):
+            pytest.fail("unbounded producer admitted")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_parallel_acquisition_joins_writers_before_scratch_cleanup(tmp_path, failed):
+    import io
+    import threading
+    from contextlib import contextmanager
+
+    from examples.mcp_server.verifier_wheelhouse import stage_locked_wheelhouse
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    payloads = {f"demo{i}": {f"demo{i}-1.0-py3-none-any.whl": bytes([i]) * 32}
+                for i in range(4)}
+    exported, lock = _producer_fixture(payloads)
+    barrier = threading.Barrier(4, timeout=5)
+    lock_guard = threading.Lock()
+    finished = set()
+
+    @contextmanager
+    def fetch(wheel):
+        try:
+            barrier.wait()
+            payload = next(iter(payloads[wheel.filename.split("-", 1)[0]].values()))
+            yield io.BytesIO(b"x" * len(payload) if failed and wheel.filename.startswith("demo0-") else payload)
+        finally:
+            with lock_guard:
+                finished.add(wheel.filename)
+
+    def perform():
+        with stage_locked_wheelhouse(exported, lock, expected_lock_sha256=_sha(lock),
+                                    scratch=scratch, fetch=fetch, workers=4) as staged:
+            assert len(list(staged.root.iterdir())) == 4
+
+    if failed:
+        with pytest.raises(ValueError, match="digest mismatch"):
+            perform()
+    else:
+        perform()
+    assert len(finished) == 4
+    assert not list(scratch.iterdir())
+
+
 def test_staged_locked_wheelhouse_real_uv_install(tmp_path):
     import io
     import os

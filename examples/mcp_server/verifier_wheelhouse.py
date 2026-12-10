@@ -360,6 +360,7 @@ def stage_locked_wheelhouse(
     expected_lock_sha256: str,
     scratch: Path,
     fetch: Callable[[LockedWheel], AbstractContextManager[BinaryIO]],
+    workers: int = 1,
 ) -> Iterator[StagedWheelhouse]:
     """Acquire exact selected wheels into one private, disposable build input.
 
@@ -372,6 +373,8 @@ def stage_locked_wheelhouse(
     Normal exit and exceptions remove this test/build-owned staging tree;
     process death requires separate executor scratch lifecycle admission.
     """
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("invalid wheel acquisition concurrency")
     selection = select_locked_wheels(exported, lock, expected_lock_sha256=expected_lock_sha256)
     with open_directory(scratch) as fd:
         value = os.fstat(fd)
@@ -379,7 +382,7 @@ def stage_locked_wheelhouse(
             raise ValueError("producer scratch is not private")
         with tempfile.TemporaryDirectory(prefix="wheelhouse-", dir=scratch) as temporary:
             root = Path(temporary)
-            for wheel in selection.wheels:
+            def acquire(wheel: LockedWheel) -> None:
                 digest = hashlib.sha256()
                 left = wheel.size
                 with fetch(wheel) as source, (root / wheel.filename).open("xb") as output:
@@ -394,6 +397,27 @@ def stage_locked_wheelhouse(
                         raise ValueError("locked wheel size mismatch")
                 if digest.hexdigest() != wheel.sha256:
                     raise ValueError("locked wheel digest mismatch")
+
+            if workers == 1:
+                for wheel in selection.wheels:
+                    acquire(wheel)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+
+                # The build caller owns a total deadline. On failure cancel
+                # queued acquisitions and join running writers BEFORE the
+                # private scratch context removes its directory.
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(acquire, wheel) for wheel in selection.wheels]
+                    try:
+                        from concurrent.futures import as_completed
+
+                        for future in as_completed(futures):
+                            future.result()
+                    except BaseException:
+                        for future in futures:
+                            future.cancel()
+                        raise
             index = observe_wheel_index(
                 root, selection.requirements, hashlib.sha256(selection.requirements).hexdigest(),
             )
@@ -411,6 +435,7 @@ class ProjectWheelhouse:
 def stage_project_wheelhouse(
     *, project: Path, uv: Path, scratch: Path,
     fetch: Callable[[LockedWheel], AbstractContextManager[BinaryIO]],
+    workers: int = 1,
 ) -> Iterator[ProjectWheelhouse]:
     """Run the actual locked exporter on a private, minimal single-project graph.
 
@@ -490,7 +515,7 @@ def stage_project_wheelhouse(
                     raise ValueError("locked exporter changed dependency inputs")
             with stage_locked_wheelhouse(
                 result.stdout, inputs["uv.lock"], expected_lock_sha256=digests["uv.lock"],
-                scratch=scratch, fetch=fetch,
+                scratch=scratch, fetch=fetch, workers=workers,
             ) as staged:
                 yield ProjectWheelhouse(staged, effective, digests["uv.lock"])
 
