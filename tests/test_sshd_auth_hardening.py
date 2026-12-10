@@ -54,6 +54,9 @@ def test_standalone_verifier_ruff_matches_gateway_lock_and_wheel_hashes() -> Non
     assert "install -m 0444 /tmp/verifier-requirements.txt" in dockerfile
     assert "sha256sum /usr/bin/ruff" in dockerfile
     assert "COPY --chmod=0444 locked-ruff-admission.py" in dockerfile
+    assert "install -d -m 0755 /usr/local/share/mcp-verifier" in dockerfile
+    assert "su -s /bin/sh mcpuser -c" in dockerfile
+    assert "locked-ruff-admission.py --verify-image" in dockerfile
     script = SMOKE.read_text(encoding="utf-8")
     assert "ssh_executor ruff --version" in script
     assert "ssh_executor ruff check --isolated --no-cache" in script
@@ -157,7 +160,8 @@ def test_sshd_smoke_checks_sdk_in_docker_host_namespace(
         assert "--mount" not in verifier
         assert "-i" in verifier and "--tmpfs" in verifier
         assert verifier[verifier.index("--tmpfs") + 1] == "/tmp:rw,nosuid,nodev,size=32m,mode=1777"
-        assert "locked-ruff-admission.py" in calls[1]
+        assert "locked-ruff-admission.py --verify-image" in calls[1]
+        assert "type=%F uid=%u mode=%a links=%h" in calls[1]
         assert "test ! -e .venv" in calls[1]
         assert image in verifier
         assert "ruff --version" in calls[1]

@@ -178,6 +178,17 @@ docker run --rm --network none -i \
   tar -xf - -C "$fixture"
   cd "$fixture"
   inputs="$(sha256sum pyproject.toml uv.lock)"
+  # Metadata of fixed public image artifacts only; never read secrets or
+  # dump caller environment on failure. Distinguish image admission from
+  # source-lock admission before running the lint.
+  stat -c "%n type=%F uid=%u mode=%a links=%h" \
+    / /usr /usr/bin /usr/bin/uv /usr/bin/ruff \
+    /usr/local /usr/local/share /usr/local/share/mcp-verifier \
+    /usr/local/share/mcp-verifier/ruff \
+    /usr/local/share/mcp-verifier/ruff/requirements.txt \
+    /usr/local/share/mcp-verifier/ruff/binary.sha256 \
+    /usr/local/libexec/mcp-verifier/locked-ruff-admission.py
+  /usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py --verify-image
   /usr/bin/python3 -I -S -B /usr/local/libexec/mcp-verifier/locked-ruff-admission.py "$fixture"
   printf "%s\n" "answer = 42" > sample.py
   /usr/bin/ruff check --no-cache sample.py

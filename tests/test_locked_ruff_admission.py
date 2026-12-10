@@ -193,6 +193,81 @@ def test_native_primary_two_cold_lints_and_no_replay(tmp_path, monkeypatch, nati
         print(f"LOCKED_RUFF cold_checks_ms={elapsed} verifier_allocated_bytes={sizes} venvs=0")
 
 
+
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("ancestor_type", "image_ancestor_type"),
+    ("ancestor_owner", "image_ancestor_owner"),
+    ("ancestor_mode", "image_ancestor_mode"),
+    ("file_type", "image_file_type"),
+    ("file_owner", "image_file_owner"),
+    ("file_mode", "image_file_mode"),
+    ("file_links", "image_file_links"),
+    ("none", None),
+])
+def test_image_trust_predicates_are_distinct_and_fail_closed(policy, monkeypatch, damage, reason):
+    import stat
+    from types import SimpleNamespace
+
+    trusted = Path("/fixed/image/ruff")
+
+    def observation(path):
+        value = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_nlink=1)
+        if path == trusted:
+            value.st_mode = stat.S_IFREG | 0o755
+            if damage == "file_type":
+                value.st_mode = stat.S_IFLNK | 0o777
+            elif damage == "file_owner":
+                value.st_uid = 1000
+            elif damage == "file_mode":
+                value.st_mode |= 0o020
+            elif damage == "file_links":
+                value.st_nlink = 2
+        elif path == trusted.parent:
+            if damage == "ancestor_type":
+                value.st_mode = stat.S_IFLNK | 0o777
+            elif damage == "ancestor_owner":
+                value.st_uid = 1000
+            elif damage == "ancestor_mode":
+                value.st_mode |= 0o002
+        return value
+
+    monkeypatch.setattr(Path, "lstat", observation)
+    if reason is None:
+        policy._trusted(trusted)
+    else:
+        with pytest.raises(policy.ArtifactError, match=f"^{reason}$"):
+            policy._trusted(trusted)
+
+
+def test_image_only_preflight_and_safe_diagnostic(policy, monkeypatch, native_image_fixture, capsys):
+    _, _, receipt = native_image_fixture
+    monkeypatch.setattr(sys, "argv", ["locked-ruff-admission.py", "--verify-image"])
+    assert policy.main() == 0
+    assert capsys.readouterr().out == "LOCKED_RUFF_IMAGE_RECEIPT: verified\n"
+
+    def denied(path):
+        if path == receipt / "binary.sha256":
+            raise policy.ArtifactError("image_file_mode")
+
+    monkeypatch.setattr(policy, "_trusted", denied)
+    assert policy.main() == 90
+    output = capsys.readouterr()
+    assert "digest:image_file_mode" in output.err
+    assert str(receipt) not in output.err
+    assert output.out == ""
+
+
+def test_native_root_owned_binary_paths(policy):
+    # This additional check does not substitute ownership or link metadata.
+    # It runs on the actual Alpine executor, not generic developer systems.
+    if not Path("/etc/alpine-release").is_file() or not all(
+        path.is_file() for path in (policy.RUFF, policy.UV)
+    ):
+        pytest.skip("native Alpine executor binaries required")
+    policy._trusted(policy.RUFF)
+    policy._trusted(policy.UV)
+
+
 def test_only_ruff_primary_has_image_admission_before_sync():
     script = tools._build_primary_script("ruff", "/safe/project", ["src"])
     assert script.index("flock -n 9") < script.index("locked-ruff-admission.py")

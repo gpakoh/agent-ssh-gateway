@@ -41,12 +41,21 @@ def _trusted(path: Path) -> None:
     """Reject writable, aliased or non-root-owned image paths."""
     for parent in path.parents:
         st = parent.lstat()
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-            raise ArtifactError("unsafe image ancestor")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ArtifactError("image_ancestor_type")
+        if st.st_uid != 0:
+            raise ArtifactError("image_ancestor_owner")
+        if st.st_mode & 0o022:
+            raise ArtifactError("image_ancestor_mode")
     st = path.lstat()
-    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022
-            or st.st_nlink != 1):
-        raise ArtifactError("unsafe image file")
+    if not stat.S_ISREG(st.st_mode):
+        raise ArtifactError("image_file_type")
+    if st.st_uid != 0:
+        raise ArtifactError("image_file_owner")
+    if st.st_mode & 0o022:
+        raise ArtifactError("image_file_mode")
+    if st.st_nlink != 1:
+        raise ArtifactError("image_file_links")
 
 
 def _read_at(directory: int, name: str, limit: int) -> bytes:
@@ -67,8 +76,15 @@ def _image_pin() -> tuple[str, set[str]]:
     requirements = RECEIPT / "requirements.txt"
     digest_file = RECEIPT / "binary.sha256"
     try:
-        for path in (requirements, digest_file, RUFF, UV):
-            _trusted(path)
+        for role, path in (("requirements", requirements), ("digest", digest_file),
+                           ("ruff", RUFF), ("uv", UV)):
+            try:
+                _trusted(path)
+            except ArtifactError as exc:
+                # The role and predicate are fixed internal identifiers.
+                raise ArtifactError(f"{role}:{exc}") from exc
+            except OSError as exc:
+                raise ArtifactError(f"{role}:image_stat_unavailable") from exc
         # All paths above are from the immutable trusted image namespace,
         # not writable verifier/candidate directories.
         with requirements.open("rb") as stream:
@@ -203,6 +219,27 @@ def _export_matches(content: bytes, version: str, hashes: set[str]) -> bool:
                 and hashes <= set(re.findall(r"sha256:([0-9a-f]{64})", match.group(2))))
 
 
+def _verify_version(version: str) -> None:
+    try:
+        # Keep the version probe independent of project configuration and
+        # of the caller's mutable interpreter or executable search path.
+        with tempfile.TemporaryDirectory(prefix="mcp-ruff-version-") as name:
+            env = {"PATH": os.defpath, "HOME": name, "XDG_CACHE_HOME": name,
+                   "NO_COLOR": "1"}
+            probe = subprocess.run(
+                [str(RUFF), "--version"], env=env, cwd=name,
+                capture_output=True, timeout=10, check=False,
+            )
+    except subprocess.TimeoutExpired as exc:
+        raise ArtifactError("image_version_timeout") from exc
+    except OSError as exc:
+        raise ArtifactError("image_version_unavailable") from exc
+    if probe.returncode:
+        raise ArtifactError("image_version_exit")
+    if probe.stdout != f"ruff {version}\n".encode("ascii"):
+        raise ArtifactError("image_version_mismatch")
+
+
 def admit(project: Path) -> bool:
     version, hashes = _image_pin()
     try:
@@ -233,12 +270,7 @@ def admit(project: Path) -> bool:
                     or (root / "pyproject.toml").read_bytes() != metadata
                     or (root / "uv.lock").read_bytes() != lock):
                 return False
-            probe = subprocess.run(
-                [str(RUFF), "--version"], env=env, cwd=root,
-                capture_output=True, timeout=10, check=False,
-            )
-            if probe.returncode or probe.stdout != f"ruff {version}\n".encode("ascii"):
-                raise ArtifactError("image binary version mismatch")
+        _verify_version(version)
         return _snapshot(project) == (metadata, lock)
     except ArtifactError:
         raise
@@ -250,9 +282,17 @@ def admit(project: Path) -> bool:
 
 def main() -> int:
     try:
+        if len(sys.argv) == 2 and sys.argv[1] == "--verify-image":
+            version, _ = _image_pin()
+            _verify_version(version)
+            print("LOCKED_RUFF_IMAGE_RECEIPT: verified")
+            return 0
         return 0 if len(sys.argv) == 2 and admit(Path(sys.argv[1])) else 3
-    except ArtifactError:
-        print("VERIFIER_BOOTSTRAP_FAILED: locked Ruff image admission failed", file=sys.stderr)
+    except ArtifactError as exc:
+        # All ArtifactError values are created from fixed internal reasons.
+        # Never return subprocess output, project metadata or arbitrary paths.
+        print(f"VERIFIER_BOOTSTRAP_FAILED: locked Ruff image admission failed ({exc})",
+              file=sys.stderr)
         return 90
 
 

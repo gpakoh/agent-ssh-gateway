@@ -384,6 +384,16 @@ The persistent lock remains held until the owned execution completes.
 No existing .venv is removed by lint. This is a lint result, not a
 successful application dependency installation or CI equivalence proof.
 
+The image build verifies the receipt and actual version independently as
+mcpuser, with explicitly provisioned receipt directory modes. Artifact
+failures expose fixed role/predicate diagnostics, never raw subprocess
+output or caller paths. The pre-push smoke repeats receipt verification
+and reports metadata of the fixed public image files before graph admission.
+CI 31427 rejected the original implementation at the immutable image
+admission gate; native mock-authority tests did not reproduce that error.
+This follow-up preserves every trust predicate and adds earlier qualification;
+only a green exact-image smoke proves the production boundary.
+
 The pre-push SSHD smoke transfers only the exact root pyproject/lock by
 stdin into disposable tmpfs on the exact built image, with networking
 disabled, non-root user and read-only image root. It tests positive
