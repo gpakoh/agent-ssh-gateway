@@ -81,10 +81,14 @@ def _matches(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def _valid_predecessor(value: Any, name: str) -> bool:
+def _valid_predecessor(value: Any, name: str, version: int) -> bool:
+    fields = {"contract", "registration_sha256", "plan_token", "journal_sha256"}
+    if version == 3:
+        fields.add("status")
     return (
         isinstance(value, dict)
-        and set(value) == {"contract", "registration_sha256", "plan_token", "journal_sha256"}
+        and set(value) == fields
+        and (version == 2 or (version == 3 and value["status"] == "verified"))
         and _matches(NAME, value["contract"])
         and value["contract"] != name
         and all(_matches(SHA256, value[key]) for key in
@@ -229,10 +233,11 @@ class OperatorContracts:
                     raise ContractError("registration_changed")
                 spec = _object(raw, "invalid_registration")
                 if (
-                    type(spec.get("version")) is not int or spec["version"] not in (1, 2)
+                    type(spec.get("version")) is not int or spec["version"] not in (1, 2, 3)
                     or set(spec) != ({"version", "project", "revision", "phases", "timeout_seconds"}
-                                     | ({"predecessor"} if spec["version"] == 2 else set()))
-                    or (spec["version"] == 2 and not _valid_predecessor(spec["predecessor"], name))
+                                     | ({"predecessor"} if spec["version"] >= 2 else set()))
+                    or (spec["version"] >= 2 and not _valid_predecessor(
+                        spec["predecessor"], name, spec["version"]))
                     or not _matches(NAME, spec["project"])
                     or not _matches(SHA1, spec["revision"])
                     or type(spec["timeout_seconds"]) is not int
@@ -277,7 +282,8 @@ class OperatorContracts:
                        predecessor: dict[str, Any] | None = None) -> Iterator[None]:
         # A successor is not a replay or a journal reset. Under the same
         # project lock, admit only a complete exact chain of immutable
-        # uncertain predecessors pinned by the operator's registration.
+        # predecessors pinned by the operator's registration. Legacy v2
+        # links require uncertain; explicit v3 links require verified.
         # Old contracts and sibling successors cannot cross the new journal.
         lock = os.open(
             ".project-" + project + ".lock",
@@ -304,7 +310,8 @@ class OperatorContracts:
                     raise ContractError("predecessor_journal_missing")
                 journal, digest = record
                 if (
-                    journal["project"] != project or journal["status"] != "uncertain"
+                    journal["project"] != project
+                    or journal["status"] != link.get("status", "uncertain")
                     or journal["registration_sha256"] != link["registration_sha256"]
                     or journal["plan_token"] != link["plan_token"]
                     or digest != link["journal_sha256"]
@@ -333,11 +340,12 @@ class OperatorContracts:
         except FileNotFoundError:
             return None
         if (
-            type(value.get("version")) is not int or value["version"] not in (1, 2)
+            type(value.get("version")) is not int or value["version"] not in (1, 2, 3)
             or set(value) != ({"version", "contract", "project", "registration_sha256", "plan_sha256",
                               "plan_token", "status"}
-                             | ({"predecessor"} if value["version"] == 2 else set()))
-            or (value["version"] == 2 and not _valid_predecessor(value["predecessor"], name))
+                             | ({"predecessor"} if value["version"] >= 2 else set()))
+            or (value["version"] >= 2 and not _valid_predecessor(
+                value["predecessor"], name, value["version"]))
             or value["contract"] != name or not _matches(NAME, value["project"])
             or not isinstance(value["status"], str) or value["status"] not in JOURNAL_STATES
             or any(not _matches(SHA256, value[key]) for key in
@@ -449,7 +457,7 @@ class OperatorContracts:
             journal = {"version": spec["version"], "contract": name, "project": spec["project"],
                        "registration_sha256": reg,
                        "plan_sha256": plan, "plan_token": token, "status": "started"}
-            if spec["version"] == 2:
+            if spec["version"] >= 2:
                 journal["predecessor"] = spec["predecessor"]
             self._persist(state_fd, name, journal)
             try:

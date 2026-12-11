@@ -132,7 +132,7 @@ reclassified. This does not implement recurring release archival.
 Under the existing per-project lock the executor checks the predecessor's
 exact bytes, registration digest, token and project. A successor journal
 records that immutable link before apply. A bounded linear chain of up to
-32 uncertain ancestors is supported, checking every ancestor on prepare,
+32 predecessors is supported, checking every ancestor on prepare,
 apply and rollback. Any missing, changed, cyclic or unrelated journal
 refuses the action. Once a successor has recorded its own journal, neither
 the old contract nor a sibling successor may execute or roll back across
@@ -140,6 +140,26 @@ it. A lost response is still reconciled via status, not by replay.
 The wire request/receipt and MCP allowlist remain version 1; the manifest
 SHA-256 binds the successor specification. Historical status remains
 readable and never claims live health or LKG acceptance.
+
+## Explicit successor of a verified journal
+
+A distinct protected-dependency operation after a completed operation must
+not reuse its contract or clear its journal. A version 3 host registration
+has the version 2 fields and requires the additional predecessor field
+`"status": "verified"`. The recorded predecessor must actually be
+`verified`, and its exact bytes, token, registration and project must
+match under the same exclusive project lock. Version 2 links continue to
+require `uncertain` and cannot contain the new status field.
+
+Mixed v2/v3 linear histories are checked in full. An unresolved, rolled-back
+or merely started journal cannot be admitted as a verified predecessor.
+The old record stays byte-identical; old and sibling contracts cannot apply
+or roll back across the new record. A verified predecessor is historical
+evidence, not a live health attestation or permission to mutate a different
+dependency. The new independently reviewed phase bundle must establish
+its own actual current service, protected identities, maintenance fence,
+rollback eligibility and approval. The existing public receipt stays v1.
+No new MCP operation, privilege, or caller-controlled path is introduced.
 
 ## Existing MCP interface
 

@@ -231,10 +231,10 @@ def predecessor(registration, name):
     }
 
 
-def successor(registration, name, link):
+def successor(registration, name, link, *, version=2):
     directory = registration[0] / name
     shutil.copytree(registration[2], directory)
-    spec = {**registration[3], "version": 2, "predecessor": link}
+    spec = {**registration[3], "version": version, "predecessor": link}
     manifest = directory / "contract.json"
     manifest.chmod(0o600)
     manifest.write_text(json.dumps(spec))
@@ -346,6 +346,84 @@ def test_successor_chain_requires_every_exact_ancestor(registration, uncertain):
     (registration[1] / "storage-v1.json").write_bytes(original)
     assert api.apply("storage-v3", token)["status"] == "verified"
     assert api.status("storage-v2")["status"] == "uncertain"
+
+
+def test_verified_successor_continues_mixed_chain_and_blocks_prior_rollback(
+    registration, uncertain,
+):
+    api, fake, first = uncertain
+    old = registration[1] / "storage-v1.json"
+    original = old.read_bytes()
+    successor(registration, "storage-v2", first)
+    token = api.prepare("storage-v2")["plan_token"]
+    assert api.apply("storage-v2", token)["status"] == "verified"
+    previous = registration[1] / "storage-v2.json"
+    previous_bytes = previous.read_bytes()
+    link = {**predecessor(registration, "storage-v2"), "status": "verified"}
+    successor(registration, "dependency-v1", link, version=3)
+    successor(registration, "dependency-sibling", link, version=3)
+    next_token = api.prepare("dependency-v1")["plan_token"]
+    sibling_token = api.prepare("dependency-sibling")["plan_token"]
+    assert api.apply("dependency-v1", next_token)["status"] == "verified"
+    record = json.loads((registration[1] / "dependency-v1.json").read_bytes())
+    assert record["version"] == 3 and record["predecessor"] == link
+    assert api.status("dependency-v1")["version"] == 1
+    assert api.status("storage-v2")["status"] == "verified"
+    before = list(fake.calls)
+    with pytest.raises(ops.ContractError, match="project_operation_already_recorded"):
+        api.rollback("storage-v2", token)
+    with pytest.raises(ops.ContractError, match="project_operation_already_recorded"):
+        api.apply("dependency-sibling", sibling_token)
+    assert fake.calls == before
+    assert old.read_bytes() == original
+    assert previous.read_bytes() == previous_bytes
+
+
+@pytest.mark.parametrize("status", ["uncertain", "started", "rolled_back", "rollback_uncertain"])
+def test_verified_successor_requires_actual_verified_predecessor(
+    registration, uncertain, status,
+):
+    api, fake, _ = uncertain
+    old = registration[1] / "storage-v1.json"
+    record = json.loads(old.read_bytes())
+    record["status"] = status
+    old.write_text(json.dumps(record))
+    link = {**predecessor(registration, "storage-v1"), "status": "verified"}
+    successor(registration, "dependency-v1", link, version=3)
+    before = list(fake.calls)
+    with pytest.raises(ops.ContractError, match="predecessor_journal_mismatch"):
+        api.prepare("dependency-v1")
+    assert fake.calls == before
+
+
+@pytest.mark.parametrize("version,status", [(2, "verified"), (3, None), (3, "uncertain")])
+def test_successor_version_requires_explicit_compatible_state(
+    registration, uncertain, version, status,
+):
+    api, fake, link = uncertain
+    if status is not None:
+        link = {**link, "status": status}
+    successor(registration, "dependency-v1", link, version=version)
+    before = list(fake.calls)
+    with pytest.raises(ops.ContractError, match="invalid_registration"):
+        api.prepare("dependency-v1")
+    assert fake.calls == before
+
+
+def test_verified_successor_rechecks_exact_predecessor_at_apply(registration):
+    fake = Phases()
+    api = runner(registration, fake)
+    token = api.prepare("storage-v1")["plan_token"]
+    api.apply("storage-v1", token)
+    api.run_phase = ChainPhases()
+    link = {**predecessor(registration, "storage-v1"), "status": "verified"}
+    successor(registration, "dependency-v1", link, version=3)
+    next_token = api.prepare("dependency-v1")["plan_token"]
+    old = registration[1] / "storage-v1.json"
+    old.write_bytes(old.read_bytes() + b"\n")
+    with pytest.raises(ops.ContractError, match="predecessor_journal_mismatch"):
+        api.apply("dependency-v1", next_token)
+    assert not (registration[1] / "dependency-v1.json").exists()
 
 
 def test_v2_journal_descriptor_must_match_registration(registration, uncertain):
