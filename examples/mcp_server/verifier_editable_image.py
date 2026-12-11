@@ -19,6 +19,8 @@ import tarfile
 import tempfile
 import time
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
@@ -34,7 +36,7 @@ BUILD_CONTRACT = {"requires": ["setuptools>=68.0"], "build-backend": "setuptools
 PROJECT = "agent-ssh-gateway"
 TESTS = ("tests/test_build_info.py", "tests/test_circuit_breaker.py")
 TYPE_TARGETS = ("app/build_info.py", "app/circuit_breaker.py")
-_FILES = {"pyproject.toml", "uv.lock", "README.md", "tests/conftest.py", *TESTS}
+_FILES = {"pyproject.toml", "uv.lock", "README.md", "tests/__init__.py", "tests/conftest.py", *TESTS}
 _MAX_SOURCE_BYTES = 64 * 1024**2
 _MAX_SOURCE_ENTRIES = 10000
 
@@ -72,14 +74,18 @@ def editable_key(graph_key: str, build_index: str) -> str:
     }))
 
 
-def _build_metadata(project: Path) -> str:
-    metadata = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
-    if metadata.get("build-system") != BUILD_CONTRACT:
-        raise ValueError("unsupported editable build-system contract")
+def _require_no_source_overrides(project: Path) -> None:
     for name in ("uv.toml", "setup.py", "setup.cfg"):
         path = project / name
         if path.exists() or path.is_symlink():
             raise ValueError("unsupported editable build override")
+
+
+def _build_metadata(project: Path) -> str:
+    _require_no_source_overrides(project)
+    metadata = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+    if metadata.get("build-system") != BUILD_CONTRACT:
+        raise ValueError("unsupported editable build-system contract")
     data = metadata.get("project")
     if (not isinstance(data, dict) or data.get("name") != PROJECT
             or data.get("dynamic") or not isinstance(data.get("version"), str)):
@@ -171,19 +177,21 @@ def _verify_editable(python: Path, project: Path, env: dict[str, str], cwd: Path
     )
 
 
-def install_editable(
+def install_project_environment(
     project: Path, destination: Path, scratch: Path, *,
-    base: str, root: Path = image.ROOT, build_root: Path = BUILD_ROOT,
+    base: str, install_project: bool, root: Path = image.ROOT, build_root: Path = BUILD_ROOT,
 ) -> tuple[str, dict[str, str]]:
-    """Install exactly the admitted graph and one local editable distribution.
+    """Install the exact admitted graph, optionally with the local editable project.
 
-    Caller owns the private project and scratch; must dispatch inside the
-    same kernel read-only isolated image. There is no network fallback.
+    Both modes require the immutable runtime artifact. Only editable mode
+    admits or uses the separate build backend. The caller owns private
+    scratch; neither mode authorizes a network fallback.
     """
     if os.geteuid() == 0:
-        raise ValueError("editable install requires nonroot")
-    if not all(os.statvfs(path).f_flag & os.ST_RDONLY for path in (root, build_root)):
-        raise ValueError("editable install requires read-only artifact mounts")
+        raise ValueError("project environment install requires nonroot")
+    artifacts = (root, build_root) if install_project else (root,)
+    if not all(os.statvfs(path).f_flag & os.ST_RDONLY for path in artifacts):
+        raise ValueError("project environment install requires read-only artifact mounts")
     if (not project.is_absolute() or not scratch.is_absolute() or not destination.is_absolute()
             or project.parent != scratch or destination.parent != scratch
             or project == destination or destination.exists() or destination.is_symlink()
@@ -197,16 +205,19 @@ def install_editable(
     if (project / ".venv").exists() or (project / ".venv").is_symlink():
         raise ValueError("editable source must not contain a project venv")
 
+    # The locked graph alone does not bind source-local uv configuration.
+    # Refuse overrides in both modes, even when no build backend is needed.
+    _require_no_source_overrides(project)
     identity, key, content = image.load_image(root, base)
     inputs, lock = image._inputs(project)
     receipt = json.loads((root / "receipt.json").read_bytes())
     if (inputs, lock) != (identity.effective_inputs_sha256, receipt["lock_sha256"]):
         raise ValueError("editable graph mismatch")
-    version = _build_metadata(project)
-    contract = editable_key(key, read_build_artifact(build_root))
-    home = scratch / "home"
+    version = _build_metadata(project) if install_project else None
+    contract = editable_key(key, read_build_artifact(build_root)) if install_project else key
+    home = scratch / f"{destination.name}-home"
     home.mkdir(mode=0o700)
-    cache = scratch / "cache"
+    cache = scratch / f"{destination.name}-cache"
     env = {
         "PATH": os.defpath, "HOME": str(home), "XDG_CACHE_HOME": str(home),
         "UV_CACHE_DIR": str(cache), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
@@ -223,18 +234,19 @@ def install_editable(
     expected = sorted(line.split(b" --hash=", 1)[0].decode("ascii") for line in content.splitlines())
     if _distribution_set(python, env, scratch) != expected:
         raise ValueError("editable runtime graph mismatch before installation")
-    # Keep PEP 517 build isolation. The only possible backend wheel is the
-    # independently verified hash-pinned local artifact. --no-deps avoids
-    # re-resolving the already installed runtime graph.
-    subprocess.run(
-        [str(image.UV), "pip", "install", "--offline", "--no-cache", "--no-config",
-         "--no-index", "--no-deps", "--link-mode", "copy", "--find-links",
-         str(build_root / "wheels"), "--python", str(python), "--editable", str(project)],
-        cwd=scratch, env=env, check=True, timeout=120,
-    )
-    if _distribution_set(python, env, scratch) != sorted([*expected, f"{PROJECT}=={version}"]):
-        raise ValueError("editable install altered the locked runtime graph")
-    _verify_editable(python, project, env, scratch)
+    if install_project:
+        # Keep PEP 517 build isolation. The only possible backend wheel is the
+        # independently verified hash-pinned local artifact. --no-deps avoids
+        # re-resolving the already installed runtime graph.
+        subprocess.run(
+            [str(image.UV), "pip", "install", "--offline", "--no-cache", "--no-config",
+             "--no-index", "--no-deps", "--link-mode", "copy", "--find-links",
+             str(build_root / "wheels"), "--python", str(python), "--editable", str(project)],
+            cwd=scratch, env=env, check=True, timeout=120,
+        )
+        if _distribution_set(python, env, scratch) != sorted([*expected, f"{PROJECT}=={version}"]):
+            raise ValueError("editable install altered the locked runtime graph")
+        _verify_editable(python, project, env, scratch)
     subprocess.run([str(image.UV), "pip", "check", "--offline", "--no-cache", "--no-config",
                     "--python", str(python)], cwd=scratch, env=env, check=True, timeout=30)
     if cache.exists():
@@ -242,32 +254,93 @@ def install_editable(
     return contract, env
 
 
-def qualify_editable(stream: BinaryIO, base: str) -> None:
+@contextmanager
+def _read_only_checkout(project: Path) -> Iterator[None]:
+    """Exercise a nonwritable checkout using only the private archived source.
+
+    This is a permission-mode qualification, not an adversarial mount
+    boundary. The outer image and wheel artifacts remain kernel read-only.
+    Restore modes so the same source can exercise editable mode without a copy.
+    """
+    paths = [project, *project.rglob("*")]
+    original = []
+    for path in paths:
+        metadata = path.lstat()
+        if not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
+            raise ValueError("unexpected source entry during read-only qualification")
+        original.append((path, stat.S_IMODE(metadata.st_mode)))
+    try:
+        for path, mode in reversed(original):
+            path.chmod(mode & ~0o222)
+        if os.access(project, os.W_OK):
+            raise ValueError("source is writable during dependency-only qualification")
+        yield
+        if set(project.rglob("*")) != set(paths[1:]) or any(
+            path.lstat().st_mode & 0o222 for path in paths
+        ):
+            raise ValueError("dependency-only mode changed source entries or permissions")
+    finally:
+        for path, mode in original:
+            path.chmod(mode, follow_symlinks=False)
+
+
+def _qualify_mode(
+    project: Path, scratch: Path, before: dict[str, str], base: str, *, install_project: bool,
+) -> None:
     started = time.monotonic()
+    destination = scratch / ("editable-env" if install_project else "dependency-env")
+    key, env = install_project_environment(
+        project, destination, scratch, base=base, install_project=install_project,
+    )
+    install_ms = int((time.monotonic() - started) * 1000)
+    # Match the primary verifier's all-extras/no-sync invocation. The
+    # archive includes tests/__init__.py for real source import semantics.
+    run = [str(image.UV), "run", "--frozen", "--all-extras", "--no-sync",
+           "--offline", "--no-config", "--no-cache", "--directory", str(project), "--"]
+    subprocess.run([*run, "pytest", "-q", "-p", "no:cacheprovider", *TESTS],
+                   cwd=project, env=env, check=True, timeout=120)
+    mypy_cache = scratch / f"{destination.name}-mypy-cache"
+    subprocess.run([*run, "mypy", "--no-incremental", "--cache-dir", str(mypy_cache), *TYPE_TARGETS],
+                   cwd=project, env=env, check=True, timeout=120)
+    _source_unchanged(project, before)
+    if install_project:
+        _verify_editable(destination / "bin/python3", project, env, scratch)
+    else:
+        if os.access(project, os.W_OK) or any(
+            row.startswith(PROJECT + "==")
+            for row in _distribution_set(destination / "bin/python3", env, scratch)
+        ):
+            raise ValueError("dependency-only mode installed project or changed source permissions")
+        after = {
+            path.relative_to(project).as_posix()
+            for path in project.rglob("*") if not path.is_dir()
+        }
+        if after != set(before):
+            raise ValueError("dependency-only mode created source files")
+    if Path(env["UV_CACHE_DIR"]).exists() or (project / ".venv").exists():
+        raise ValueError("unexpected persistent cache or project venv")
+    allocated = sum(p.lstat().st_blocks * 512 for p in (destination, *destination.rglob("*")))
+    shutil.rmtree(destination)
+    shutil.rmtree(env["HOME"])
+    if mypy_cache.exists():
+        shutil.rmtree(mypy_cache)
+    marker = "WHEELHOUSE_EDITABLE_QUALIFIED" if install_project else "WHEELHOUSE_DEPENDENCY_ONLY_QUALIFIED"
+    mode = "editable_import=verified" if install_project else "project_not_installed=true source_nonwritable=true"
+    print(f"{marker} key={key} files={len(before)} "
+          f"install_ms={install_ms} env_allocated_bytes={allocated} "
+          f"runtime_graph=exact {mode} persistent_cache=absent")
+
+
+def qualify_editable(stream: BinaryIO, base: str) -> None:
     with tempfile.TemporaryDirectory(prefix="image-editable-qualify-") as raw:
         scratch = Path(raw)
         project = scratch / "project"
         before = extract_source(stream, project)
-        destination = scratch / "venv"
-        key, env = install_editable(project, destination, scratch, base=base)
-        install_ms = int((time.monotonic() - started) * 1000)
-        # Match the existing uv run tool semantics after a successful sync,
-        # without asking uv to resolve or sync the installed environment again.
-        run = [str(image.UV), "run", "--frozen", "--extra", "dev", "--no-sync",
-               "--offline", "--no-config", "--no-cache", "--directory", str(project), "--"]
-        subprocess.run([*run, "pytest", "-q", "-p", "no:cacheprovider", *TESTS],
-                       cwd=project, env=env, check=True, timeout=120)
-        subprocess.run([*run, "mypy", "--no-incremental", *TYPE_TARGETS],
-                       cwd=project, env=env, check=True, timeout=120)
-        _source_unchanged(project, before)
-        _verify_editable(destination / "bin/python3", project, env, scratch)
-        if (scratch / "cache").exists() or (project / ".venv").exists():
-            raise ValueError("unexpected editable cache or project venv")
-        allocated = sum(p.lstat().st_blocks * 512 for p in (destination, *destination.rglob("*")))
-        shutil.rmtree(destination)
-        print(f"WHEELHOUSE_EDITABLE_QUALIFIED key={key} files={len(before)} "
-              f"install_ms={install_ms} env_allocated_bytes={allocated} "
-              "runtime_graph=exact editable_import=verified persistent_cache=absent")
+        # One archive, one immutable artifact, sequential isolated envs.
+        # Release the dependency-only environment before editable install.
+        with _read_only_checkout(project):
+            _qualify_mode(project, scratch, before, base, install_project=False)
+        _qualify_mode(project, scratch, before, base, install_project=True)
 
 
 if __name__ == "__main__":
