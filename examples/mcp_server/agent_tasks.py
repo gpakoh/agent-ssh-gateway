@@ -11,6 +11,7 @@ import shlex
 import stat
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -1153,19 +1154,31 @@ def list_agent_tasks(run_cmd, *, project: str) -> dict[str, Any]:
     return result
 
 
-def archive_agent_task(run_script, *, project: str, task_id: str) -> dict[str, Any]:
-    """Move a task into the configured archive; never physically delete it."""
+def archive_agent_task(
+    run_script, *, project: str, task_id: str,
+    require_remote_exit: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Archive state, optionally requiring durable bound-job evidence.
+
+    The managed public adapter supplies the guard. Exclusive source
+    admission fences cooperating task creation/attempt reservation across
+    preflight, receipt publication and rename; this is not a worker lease.
+    The legacy internal transport primitive has no such terminal proof.
+    """
     validate_task_id(task_id)
     src = task_dir(project, task_id)
     archive_dir = task_archive_dir(project)
     dst = task_archive_path(project, task_id)
     guard_lines = _symlink_guard_lines([src, archive_dir, dst])
+    prefix = [
+        f"src={shlex.quote(src)}",
+        f"archive_dir={shlex.quote(archive_dir)}",
+        f"dst={shlex.quote(dst)}",
+        *guard_lines,
+    ]
     script = "\n".join(
         [
-            f"src={shlex.quote(src)}",
-            f"archive_dir={shlex.quote(archive_dir)}",
-            f"dst={shlex.quote(dst)}",
-            *guard_lines,
+            *prefix,
             # A repeated archive is idempotent only when the source is gone
             # and the destination is an existing directory. Any other partial
             # state fails closed instead of guessing which copy is canonical.
@@ -1184,9 +1197,33 @@ def archive_agent_task(run_script, *, project: str, task_id: str) -> dict[str, A
             'mv -T -- "$src" "$dst" || exit 47',
         ]
     )
+    terminal_observation = None
     try:
-        with source_directory_admission(project, create=True):
-            result = run_script(project, script)
+        with source_directory_admission(
+            project, exclusive=require_remote_exit is not None,
+            create=require_remote_exit is None,
+        ):
+            if require_remote_exit is not None:
+                # Read-only classification. An already archived task never
+                # crosses the mutation boundary even if the old job expired.
+                probe = run_script(project, "\n".join([
+                    *prefix,
+                    'if [ ! -e "$src" ]; then',
+                    '  if [ -d "$dst" ]; then exit 45; fi',
+                    '  if [ -e "$dst" ]; then exit 46; fi',
+                    '  exit 44',
+                    'fi',
+                    'if [ ! -d "$src" ]; then exit 46; fi',
+                    'if [ -e "$dst" ]; then exit 48; fi',
+                    'exit 0',
+                ]))
+                if probe.get("exit_code") != 0:
+                    result = probe
+                else:
+                    terminal_observation = require_remote_exit()
+                    result = run_script(project, script)
+            else:
+                result = run_script(project, script)
     except SourceLifecycleError as exc:
         return {"stdout": "", "stderr": str(exc), "exit_code": 1, "code": "WORKSPACE_CONTENDED"}
     exit_code = result.get("exit_code")
@@ -1198,7 +1235,10 @@ def archive_agent_task(run_script, *, project: str, task_id: str) -> dict[str, A
         return {"stdout": "", "stderr": f"archive already contains task {task_id}", "exit_code": 1}
     if exit_code != 0:
         return {"stdout": "", "stderr": f"failed to archive task {task_id}", "exit_code": 1}
-    return {"stdout": f"archived {task_id}", "stderr": "", "exit_code": 0}
+    response: dict[str, Any] = {"stdout": f"archived {task_id}", "stderr": "", "exit_code": 0}
+    if terminal_observation is not None:
+        response["terminal_observation"] = terminal_observation
+    return response
 
 
 def read_agent_task_file(run_cmd, *, project: str, task_id: str, filename: str) -> dict[str, Any]:

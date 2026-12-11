@@ -78,6 +78,49 @@ locks and reference checks. A task starting after the last observation
 is outside this proof; do not infer general writer-lifetime fencing or
 safe archival of a still-running job from this guard.
 
+## Managed archive terminal observation (#1175, #945)
+
+The historical AO-022 task workspaces retain exact patches and worker
+attempt-state records, but their Gateway job results have expired and
+no trusted preclaim is present. Their archived status is not a worker
+lifetime proof. Keep those existing workspaces, task evidence and
+preserved Git ref until a separately reviewed historical retirement
+contract supplies the missing lifecycle and content-preservation proof.
+The old age-only runtime GC must stay disabled.
+
+For newly archived managed tasks, the public archive_agent_task adapter
+uses the existing source-directory admission inode exclusively while it
+classifies the exact task directory, records a trusted job observation,
+and performs the existing archive rename. The read-only classification
+refuses conflicting/unsafe or absent task state. Already archived replay
+does not query an expired job or cross the rename boundary.
+
+The trusted task-candidate store's immutable attempt binding must name
+the exact accepted job. The authoritative Gateway job-result plane
+must return that same job ID, completed with exit 0 or failed with a
+factual nonnegative nonzero exit, and valid creation/completion times.
+Locally interrupted, ambiguous, cancelled, pending, missing, expired
+or unbound jobs do not qualify. No worker-authored status or heartbeat
+is sufficient. Persist only the small terminal-observation.json record
+using the existing control-plane journal writer (fsync before rename),
+bound to project, task, attempt, job and canonical binding digest. Never
+copy the full job command, log or source tree. Refuse mismatched existing
+receipts; an identical receipt after a failed archive rename can be
+reused without replacing its inode, after a fresh authoritative read.
+A missing receipt is not repaired from worker-authored evidence.
+
+The observation records a remote command exit, not the lifetime of
+arbitrary detached descendants. It explicitly sets
+worker_termination_proven=false and deletion_authorized=false. Exclusive
+admission protects only participating source/task reservation writers;
+it is not a general task writer lock. Legacy unconfigured local
+transport retains its old behavior without producing a trusted receipt.
+No runtime workspace, archive contents, object, verifier cache or source
+bundle is deleted by this feature. A subsequent cleanup contract must
+independently bind terminal execution/lifetime evidence, exact preserved
+content, remote reachability, task and verifier leases, mount boundaries,
+bounded inventory and durable cleanup intent/outcome.
+
 ## Dependency artifact reuse qualification (#1133)
 
 A shared wheel cache is not equivalent to a shared virtual environment.

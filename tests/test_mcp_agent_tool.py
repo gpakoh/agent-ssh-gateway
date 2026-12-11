@@ -1883,6 +1883,8 @@ class TestSplitCsvOrLines:
 
 class TestGatewayArchiveAgentTaskScriptTransport:
     def test_routes_archive_through_generated_script(self, monkeypatch):
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
+        monkeypatch.delenv("MCP_AGENT_SOURCE_ROOT", raising=False)
         import examples.mcp_server.server as server_mod
         from examples.mcp_server.mcp_infra.adapters.agent import gateway_archive_agent_task
 
