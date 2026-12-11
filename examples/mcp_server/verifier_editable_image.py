@@ -269,6 +269,57 @@ class GraphNotAdmitted(ValueError):
     """The candidate graph is not supported; no environment was installed."""
 
 
+_BOOTSTRAP_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError,
+    subprocess.SubprocessError, RecursionError,
+)
+_BOOTSTRAP_STAGES = {"image_inputs", "artifact_receipt", "offline_install", "unknown"}
+# Only exact, reviewed constant messages can refine CI diagnostics. Never
+# render arbitrary exceptions, paths, command arguments or installer output.
+_BOOTSTRAP_REASONS = {
+    "candidate bootstrap requires nonroot": "nonroot_required",
+    "candidate bootstrap requires read-only image inputs": "image_not_readonly",
+    "untrusted image input path": "input_path",
+    "untrusted image input metadata": "input_metadata",
+    "invalid image dependency input": "input_file",
+    "unstable image dependency input": "input_drift",
+    "not the supported Gateway dependency selection": "input_selection",
+    "untrusted image artifact ancestry": "artifact_ancestry",
+    "untrusted image artifact metadata": "artifact_metadata",
+    "untrusted image artifact links": "artifact_links",
+    "invalid candidate artifact receipt": "receipt_size",
+    "invalid image receipt schema": "receipt_schema",
+    "image wheelhouse identity mismatch": "artifact_identity",
+    "image wheelhouse index mismatch": "artifact_index",
+    "invalid private editable install paths": "private_paths",
+    "editable install scratch must be private": "private_modes",
+    "editable source must not contain a project venv": "existing_venv",
+    "project environment install requires read-only artifact mounts": "artifact_not_readonly",
+    "editable graph mismatch": "graph_mismatch",
+    "unsupported editable build-system contract": "build_contract",
+    "unsupported editable project metadata": "project_metadata",
+    "editable backend manifest mismatch": "backend_manifest",
+    "unexpected editable backend wheel": "backend_wheel",
+    "wheelhouse index digest mismatch": "install_index",
+}
+
+
+class CandidateBootstrapFailure(ValueError):
+    """Carry a closed diagnostic vocabulary without exposing cause text."""
+
+    def __init__(self, stage: str) -> None:
+        self.stage = stage if stage in _BOOTSTRAP_STAGES else "unknown"
+        super().__init__(self.stage)
+
+
+@contextmanager
+def _bootstrap_stage(stage: str) -> Iterator[None]:
+    try:
+        yield
+    except _BOOTSTRAP_ERRORS as exc:
+        raise CandidateBootstrapFailure(stage) from exc
+
+
 def _baked_image_inputs(qualifier: Path) -> tuple[str, str]:
     if not os.statvfs(qualifier).f_flag & os.ST_RDONLY:
         raise ValueError("candidate bootstrap requires read-only image inputs")
@@ -292,9 +343,10 @@ def bootstrap_candidate_environment(
     receipt are not authority for selecting an image. No mutable shared venv,
     network retry or source-copy creation happens here.
     """
-    if os.geteuid() == 0:
-        raise ValueError("candidate bootstrap requires nonroot")
-    baked = _baked_image_inputs(qualifier)
+    with _bootstrap_stage("image_inputs"):
+        if os.geteuid() == 0:
+            raise ValueError("candidate bootstrap requires nonroot")
+        baked = _baked_image_inputs(qualifier)
     # Never ignore caller-selected uv configuration. No mutation before
     # classifying a graph or configuration mismatch.
     if any(name.startswith("UV_") for name in os.environ):
@@ -319,16 +371,18 @@ def bootstrap_candidate_environment(
         raise GraphNotAdmitted("candidate dependency graph not admitted") from exc
     # The source matches the baked graph. From here on every failure is
     # terminal; only a pre-install graph non-match permits normal uv sync.
-    receipt = root / "receipt.json"
-    image._trusted(receipt)
-    if not 0 < receipt.stat().st_size <= 16 * 1024:
-        raise ValueError("invalid candidate artifact receipt")
-    record = json.loads(receipt.read_bytes())
-    base = "192.168.1.103:3005/gpakoh/ssh-gateway-sshd@sha256:" + record["identity"]["base_image_sha256"]
-    key, env = install_project_environment(
-        project, project / ".venv", project.parent, base=base, install_project=True,
-        root=root, build_root=build_root,
-    )
+    with _bootstrap_stage("artifact_receipt"):
+        receipt = root / "receipt.json"
+        image._trusted(receipt)
+        if not 0 < receipt.stat().st_size <= 16 * 1024:
+            raise ValueError("invalid candidate artifact receipt")
+        record = json.loads(receipt.read_bytes())
+        base = "192.168.1.103:3005/gpakoh/ssh-gateway-sshd@sha256:" + record["identity"]["base_image_sha256"]
+    with _bootstrap_stage("offline_install"):
+        key, env = install_project_environment(
+            project, project / ".venv", project.parent, base=base, install_project=True,
+            root=root, build_root=build_root,
+        )
     env.update(UV_NO_SYNC="1", UV_OFFLINE="1", UV_NO_CACHE="1", UV_NO_CONFIG="1")
     return key, env
 
@@ -340,7 +394,13 @@ def candidate_bootstrap_main(argv: list[str]) -> int:
         key, _env = bootstrap_candidate_environment(Path(argv[0]))
     except GraphNotAdmitted:
         return 3
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError, RecursionError):
+    except CandidateBootstrapFailure as exc:
+        cause = exc.__cause__
+        reason = _BOOTSTRAP_REASONS.get(str(cause), "unknown") if type(cause) is ValueError else "unknown"
+        print(f"WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage={exc.stage} reason={reason}", file=sys.stderr)
+        return 90
+    except _BOOTSTRAP_ERRORS:
+        print("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown", file=sys.stderr)
         return 90
     print(f"WHEELHOUSE_CANDIDATE_BOOTSTRAP key={key}")
     return 0

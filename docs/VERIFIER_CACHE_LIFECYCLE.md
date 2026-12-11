@@ -623,6 +623,17 @@ layers or acquisition inputs are changed. This does not publish an image
 or enable the option in production; an independently approved immutable
 final registry digest and real delivery smoke are still required.
 
+PR #1181's first image CI (#31514) reproduced an image metadata denial
+before offline installation: read-only host stat of the exact observed
+image's baked inputs showed both pyproject.toml and uv.lock owned by
+root with mode 0606, with bytes matching the candidate. The consumer
+correctly rejects group/other-writable metadata even on the read-only
+mount. Normalize only unsafe input mode bits in a late build layer
+after both expensive wheel acquisition stages; do not rebuild or
+relax the producer/consumer trust contract. The launcher reports a
+closed stage/reason vocabulary on stderr, never raw exception text.
+The old exact image remains unqualified until the fixed image passes.
+
 ## Image-pinned lint-only fast path
 
 The primary SSH `run_ruff` path may now reuse the already installed,

@@ -24,4 +24,12 @@ RUN install -d -m 0755 /opt/mcp-verifier/editable-build/wheels && \
         -r /opt/mcp-verifier/editable-build/requirements.txt && \
     chmod 0444 /opt/mcp-verifier/editable-build/requirements.txt /opt/mcp-verifier/editable-build/wheels/*.whl && \
     chmod 0555 /opt/mcp-verifier/editable-build /opt/mcp-verifier/editable-build/wheels
+# Git checkout modes depend on the CI runner umask. The consumer requires
+# root-owned inputs without group/other write bits. Normalize only unsafe
+# modes in this late layer, leaving expensive acquisition layers reusable.
+RUN for input in pyproject.toml uv.lock; do \
+        test -f "$input" && test ! -L "$input" && test "$(stat -c %u "$input")" = 0 || exit 1; \
+        mode="$(stat -c %a "$input")"; \
+        if [ "$((0$mode & 022))" -ne 0 ]; then chmod go-w "$input" || exit 1; fi; \
+    done
 COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py ./examples/mcp_server/
