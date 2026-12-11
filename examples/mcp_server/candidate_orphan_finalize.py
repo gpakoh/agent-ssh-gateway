@@ -493,14 +493,16 @@ def _require_no_registered_descendants(config_dir: Path, candidate_root: Path) -
                 )
 
 
-def _prove_delivered_subset(
+@contextlib.contextmanager
+def _open_delivered_subset_proof(
     *,
     source_project: str,
     source_root: Path,
     candidate_root: Path,
     base_sha: str,
     expected_branch: str,
-) -> tuple[str, str, int]:
+) -> Iterator[Callable[[], tuple[str, str, int]]]:
+    """Use one private Git object snapshot for both live subset checks."""
     default = _probe_remote_default_head(source_root)
     if default.status is not RemoteRefStatus.FOUND or default.branch is None or default.sha is None:
         raise _fail("CHECK_FAILED", "trusted remote default state could not be verified", retryable=True)
@@ -518,7 +520,7 @@ def _prove_delivered_subset(
             repo = scratch / "source"
             try:
                 result = subprocess.run(
-                    ["git", "clone", "--quiet", "--no-hardlinks", publication.path, str(repo)],
+                    ["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", publication.path, str(repo)],
                     capture_output=True,
                     check=False,
                     timeout=120,
@@ -527,30 +529,43 @@ def _prove_delivered_subset(
                 raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True) from exc
             if result.returncode != 0:
                 raise _fail("CHECK_FAILED", "trusted remote default source could not be inspected", retryable=True)
-            resolved = (
-                _git_bytes(repo, ["rev-parse", f"{default.sha}^{{commit}}"])
-                .decode()
-                .strip()
-                .lower()
-            )
-            if resolved != default.sha:
-                raise _fail("CHECK_FAILED", "managed source default head did not match trusted remote")
-            if not _git_is_ancestor(repo, base_sha, default.sha):
-                raise _fail(
-                    "CHECK_FAILED",
-                    "candidate base commit is not contained in the trusted remote default history",
-                    retryable=False,
+            def prove() -> tuple[str, str, int]:
+                # Re-observe the live remote and branch for each check; an
+                # advanced default must not trigger a second materialization.
+                if _probe_remote_default_head(source_root) != default:
+                    raise _fail(
+                        "WORKSPACE_CONTENDED",
+                        "trusted remote default changed during orphan finalization",
+                        retryable=True,
+                    )
+                _require_delivery_branch_absent(source_root, expected_branch, context="orphan finalization")
+                resolved = (
+                    _git_bytes(repo, ["rev-parse", f"{default.sha}^{{commit}}"])
+                    .decode()
+                    .strip()
+                    .lower()
                 )
-            entries = _verify_subset(
-                candidate_root,
-                repo,
-                base_sha,
-                allow_empty_site_audit_staging=(source_project == "site-audit-platform"),
-            )
-    return default.branch, default.sha, entries
+                if resolved != default.sha:
+                    raise _fail("CHECK_FAILED", "managed source default head did not match trusted remote")
+                if not _git_is_ancestor(repo, base_sha, default.sha):
+                    raise _fail(
+                        "CHECK_FAILED",
+                        "candidate base commit is not contained in the trusted remote default history",
+                        retryable=False,
+                    )
+                entries = _verify_subset(
+                    candidate_root,
+                    repo,
+                    base_sha,
+                    allow_empty_site_audit_staging=(source_project == "site-audit-platform"),
+                )
+                assert default.branch is not None and default.sha is not None
+                return default.branch, default.sha, entries
+
+            yield prove
 
 
-def _require_orphan_removal_permissions(candidate_root: Path) -> None:
+def _require_orphan_removal_permissions(candidate_root: Path, *, root_only: bool = False) -> None:
     """Fail before journaling when the current identity cannot remove the tree.
 
     POSIX rmdir/unlink requires write+search permission on each *nonempty*
@@ -569,6 +584,22 @@ def _require_orphan_removal_permissions(candidate_root: Path) -> None:
             )
 
     _require_writable(candidate_root.parent, "..")
+
+    if root_only:
+        # Cheap refusal for a nonempty root before any source publication.
+        # Empty roots only require write permission on the parent.
+        try:
+            with os.scandir(candidate_root) as children:
+                nonempty = next(children, None) is not None
+        except OSError as exc:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate orphan removal permissions could not be inspected",
+                retryable=True,
+            ) from exc
+        if nonempty:
+            _require_writable(candidate_root, ".")
+        return
 
     def _walk(directory: Path, relative: str) -> None:
         try:
@@ -643,7 +674,7 @@ def candidate_orphan_finalize(
     }
 
     with _lineage_lock(workspace_root, expected_source_project, expected_branch):
-        with project_registry_mutation_lock(journal_root):
+        with project_registry_mutation_lock(journal_root), contextlib.ExitStack() as proof_stack:
             tombstone = _read_orphan_tombstone(tombstone_path)
             if tombstone is not None:
                 for key, value in identity.items():
@@ -695,14 +726,16 @@ def candidate_orphan_finalize(
                 raise _fail("WORKSPACE_CONTENDED", "candidate orphan directory identity changed during recovery")
             _require_no_registered_descendants(config_dir, candidate_root)
 
+            _require_orphan_removal_permissions(candidate_root, root_only=True)
             reference_guard()
-            default_branch, default_head, entries_verified = _prove_delivered_subset(
+            prove = proof_stack.enter_context(_open_delivered_subset_proof(
                 source_project=expected_source_project,
                 source_root=source_root,
                 candidate_root=candidate_root,
                 base_sha=expected_base_sha,
                 expected_branch=expected_branch,
-            )
+            ))
+            default_branch, default_head, entries_verified = prove()
             # A root-owned historical directory can pass byte/Git proof yet
             # be undeletable by the Gateway identity. Refuse BEFORE recording
             # a prepared journal that would otherwise invite futile retries.
@@ -726,13 +759,7 @@ def candidate_orphan_finalize(
                 raise _fail("WORKSPACE_CONTENDED", "candidate orphan reappeared in the workspace registry")
             _require_no_registered_descendants(config_dir, candidate_root)
             reference_guard()
-            final_default_branch, final_default_head, final_entries = _prove_delivered_subset(
-                source_project=expected_source_project,
-                source_root=source_root,
-                candidate_root=candidate_root,
-                base_sha=expected_base_sha,
-                expected_branch=expected_branch,
-            )
+            final_default_branch, final_default_head, final_entries = prove()
             if final_default_branch != default_branch or final_default_head != default_head:
                 raise _fail("WORKSPACE_CONTENDED", "trusted remote default changed during orphan finalization", retryable=True)
             _require_orphan_removal_permissions(candidate_root)

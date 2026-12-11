@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 from pathlib import Path
 
@@ -44,8 +45,8 @@ def _orphanize(registry_fixture, *, branch: str):
 def _mock_delivery(monkeypatch: pytest.MonkeyPatch, *, entries: int = 1) -> None:
     monkeypatch.setattr(
         module,
-        "_prove_delivered_subset",
-        lambda **_kwargs: ("main", "f" * 40, entries),
+        "_open_delivered_subset_proof",
+        lambda **_kwargs: contextlib.nullcontext(lambda: ("main", "f" * 40, entries)),
     )
 
 
@@ -519,6 +520,11 @@ def test_orphan_finalize_recovers_when_complete_tombstone_write_fails_after_dele
     assert completed is not None and completed["phase"] == "complete"
 
 
+def _prove_once(**kwargs):
+    with module._open_delivered_subset_proof(**kwargs) as prove:
+        return prove()
+
+
 def test_delivered_subset_proof_requires_base_in_remote_default_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -554,7 +560,7 @@ def test_delivered_subset_proof_requires_base_in_remote_default_history(
         else None,
     )
 
-    default_branch, proven_head, entries = module._prove_delivered_subset(
+    default_branch, proven_head, entries = _prove_once(
         source_project="source-project",
         source_root=source,
         candidate_root=orphan,
@@ -569,14 +575,14 @@ def test_delivered_subset_proof_requires_base_in_remote_default_history(
     (orphan / ".build-data/audit/artifact-staging").mkdir(parents=True)
     (orphan / ".build-data/audit/artifacts").mkdir()
     with pytest.raises(CandidateCloneError, match="content not present"):
-        module._prove_delivered_subset(
+        _prove_once(
             source_project="source-project",
             source_root=source,
             candidate_root=orphan,
             base_sha=base,
             expected_branch="candidate/orphan-proof",
         )
-    _branch, _head, site_audit_entries = module._prove_delivered_subset(
+    _branch, _head, site_audit_entries = _prove_once(
         source_project="site-audit-platform",
         source_root=source,
         candidate_root=orphan,
@@ -584,6 +590,115 @@ def test_delivered_subset_proof_requires_base_in_remote_default_history(
         expected_branch="candidate/orphan-proof",
     )
     assert site_audit_entries == 5
+
+
+@pytest.mark.parametrize("drift", ["none", "remote", "branch", "content"])
+def test_orphan_finalize_reuses_one_reference_and_rechecks(
+    registry_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drift: str
+) -> None:
+    from examples.mcp_server.agent_sources import ManagedSourcePublication
+    from examples.mcp_server.candidate_clone import RemoteDefaultHeadProbe, RemoteRefStatus
+    from tests.test_candidate_clone import _git
+
+    branch = "candidate/orphan-single-proof"
+    root, config_dir, journal_root, base, project_id = _orphanize(
+        registry_fixture, branch=branch
+    )
+    source = registry_fixture[1]
+    bundle = tmp_path / "reference.bundle"
+    _git(source, "bundle", "create", str(bundle), _git(source, "branch", "--show-current"))
+    publications: list[str] = []
+    clones: list[list[str]] = []
+    guards = 0
+
+    def observe(_root):
+        sha = "f" * 40 if guards == 2 and drift == "remote" else base
+        return RemoteDefaultHeadProbe(RemoteRefStatus.FOUND, branch="main", sha=sha)
+
+    def publication(_project, sha):
+        publications.append(sha)
+        return ManagedSourcePublication(str(bundle), "0" * 64)
+
+    def branch_absence(*_args, **_kwargs):
+        if guards == 2 and drift == "branch":
+            raise CandidateCloneError("CHECK_FAILED", "delivery branch reappeared")
+
+    def guard():
+        nonlocal guards
+        guards += 1
+        if guards == 2 and drift == "content":
+            (root / "README.md").write_text("new unique bytes\n", encoding="utf-8")
+
+    real_run = module.subprocess.run
+
+    def observe_run(argv, *args, **kwargs):
+        if argv[:2] == ["git", "clone"]:
+            clones.append(argv)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_probe_remote_default_head", observe)
+    monkeypatch.setattr(module, "_require_delivery_branch_absent", branch_absence)
+    monkeypatch.setattr(module, "ensure_managed_source_bundle", publication)
+    monkeypatch.setattr(module.subprocess, "run", observe_run)
+
+    def finalize():
+        return module.candidate_orphan_finalize(
+            project_id, base, branch, "source-project",
+            config_dir=config_dir, journal_root=journal_root, reference_guard=guard,
+        )
+
+    if drift == "none":
+        assert finalize().directory_removed
+        assert not root.exists()
+    else:
+        with pytest.raises(CandidateCloneError):
+            finalize()
+        assert root.exists()
+        if drift == "content":
+            assert (root / "README.md").read_text() == "new unique bytes\n"
+
+    assert guards == 2
+    assert publications == [base]
+    assert len(clones) == 1
+    assert "--no-checkout" in clones[0]
+
+
+def test_orphan_root_permission_denial_does_not_materialize_source(
+    registry_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    branch = "candidate/orphan-early-permission"
+    root, config_dir, journal_root, base, project_id = _orphanize(
+        registry_fixture, branch=branch
+    )
+    real_access = module.os.access
+
+    def deny_root(path, mode, *, effective_ids=False):
+        if Path(path) == root:
+            return False
+        return real_access(path, mode, effective_ids=effective_ids)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("permission-denied orphan must not materialize a source")
+
+    monkeypatch.setattr(module.os, "access", deny_root)
+    monkeypatch.setattr(module, "ensure_managed_source_bundle", forbidden)
+    from examples.mcp_server.candidate_clone import RemoteDefaultHeadProbe, RemoteRefStatus
+
+    monkeypatch.setattr(
+        module, "_probe_remote_default_head",
+        lambda _root: RemoteDefaultHeadProbe(RemoteRefStatus.FOUND, branch="main", sha=base),
+    )
+    monkeypatch.setattr(module, "_require_delivery_branch_absent", lambda *_a, **_kw: None)
+
+    with pytest.raises(CandidateCloneError, match="host operator filesystem permission") as caught:
+        module.candidate_orphan_finalize(
+            project_id, base, branch, "source-project",
+            config_dir=config_dir, journal_root=journal_root, reference_guard=_idle_guard,
+        )
+    assert caught.value.code == "POLICY_DENIED"
+    assert root.exists()
+    tombstone, _ = module._orphan_tombstone_path(journal_root, project_id)
+    assert module._read_orphan_tombstone(tombstone) is None
 
 
 def test_subset_proof_accepts_only_entries_from_exact_git_tree(tmp_path: Path) -> None:
