@@ -97,10 +97,49 @@ started journal before apply, writes verified only after independent verify,
 and refuses replay on a pending/uncertain result. A separately confirmed
 rollback has its own durable states and verification. No automatic rollback
 or automatic repeat after a lost response. The v1 journal intentionally
-allows only one recorded operation per project: other versions cannot
-bypass unresolved work or roll back across a newer operation. A future
-reviewed journal archival/transition mechanism is needed for recurring
-release workflows. Never remove state to force a retry.
+allows only one recorded operation per project: other v1 registrations
+cannot bypass unresolved work or roll back across a newer operation.
+Never remove state to force a retry.
+
+## Explicit successor of an uncertain journal
+
+A separately reviewed version 2 registration can continue a recorded
+uncertain operation. It uses a **new contract ID**, its own pinned phase
+programs and the same project ID. The manifest has the v1 fields, with
+`"version": 2` and the additional object:
+
+```json
+{
+  "predecessor": {
+    "contract": "<previous contract ID>",
+    "registration_sha256": "<previous exact manifest digest>",
+    "plan_token": "<previous recorded plan token>",
+    "journal_sha256": "<SHA256 of exact previous private journal file bytes>"
+  }
+}
+```
+
+The operator must review the actual application-specific evidence and
+recovery semantics before installation. The successor is not permission
+to replay the previous operation: its own prepare/apply/verify and
+rollback phases must qualify the observed state and perform the precise
+safe continuation. A manifest cannot select caller-provided commands.
+The predecessor's private journal is never edited, deleted or marked
+verified by a successor. Only state `uncertain` is eligible; a verified,
+rolled-back, merely started, or unresolved rollback record is not silently
+reclassified. This does not implement recurring release archival.
+
+Under the existing per-project lock the executor checks the predecessor's
+exact bytes, registration digest, token and project. A successor journal
+records that immutable link before apply. A bounded linear chain of up to
+32 uncertain ancestors is supported, checking every ancestor on prepare,
+apply and rollback. Any missing, changed, cyclic or unrelated journal
+refuses the action. Once a successor has recorded its own journal, neither
+the old contract nor a sibling successor may execute or roll back across
+it. A lost response is still reconciled via status, not by replay.
+The wire request/receipt and MCP allowlist remain version 1; the manifest
+SHA-256 binds the successor specification. Historical status remains
+readable and never claims live health or LKG acceptance.
 
 ## Existing MCP interface
 
