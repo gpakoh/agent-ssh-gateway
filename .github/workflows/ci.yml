@@ -5,6 +5,12 @@ on:
     branches: ["main", "master"]
   pull_request:
     branches: ["main", "master"]
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact current master commit to rebuild and deploy (40 lowercase hex)
+        type: string
+        required: true
 
 # MAJOR audit finding: this workflow's deploy job runs
 # scripts/deploy-from-registry.sh directly against the host's live
@@ -89,6 +95,11 @@ jobs:
           git clean -fdx
           test "$(git rev-parse HEAD)" = "$expected_sha"
           test -z "$(git status --porcelain)"
+      - name: Admit exact manual release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: python3 scripts/ci_manual_release_guard.py --tracking-only
       - name: Check scope and single-source backlog contract without application dependencies
         # Documentation-only PRs skip unit shards. The repo's TODO was retired;
         # prevent its accidental return and require the canonical Gitea link.
@@ -1429,7 +1440,7 @@ jobs:
     # deploy's container an explicit image (nod-ci-docker-e2e, the same
     # job image the Gitea runner's label already uses).
     needs: [scope]
-    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && github.event_name == 'push'))
+    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))))
     runs-on: docker-e2e-ci
     timeout-minutes: 20
     # The pinned runner image defaults to POSIX sh (dash), but image smoke
@@ -1458,11 +1469,20 @@ jobs:
       image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Recheck manual release master before registry access
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: python3 scripts/ci_manual_release_guard.py
       - name: Log in to the Gitea container registry
         # Only needed for the push steps below -- skipped entirely for a
         # PR run, which never pushes anything, so a PR run doesn't even
         # need the shared registry credential available to it.
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           bash scripts/ci-registry-token-stream.sh | bash scripts/ci-docker-login-retry.sh "$REGISTRY" gpakoh
@@ -1758,19 +1778,24 @@ jobs:
           if [ "$fail" = "true" ]; then
             exit 1
           fi
+      - name: Recheck manual release master before publishing images
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: python3 scripts/ci_manual_release_guard.py
       - name: Push web-ssh-gateway image
         # PRs build and smoke-test but never publish unmerged images.
         # The release SHA tag is repinned from the previously captured
         # immutable, smoke-tested image ID before any Docker push.
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
         run: |
           bash scripts/ci-docker-push-pinned.sh "$CI_SMOKE_GW_IMAGE_ID" "$REGISTRY/gpakoh/agent-ssh-gateway" "${{ github.sha }}"
       - name: Push mcp-server image
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
         run: |
           bash scripts/ci-docker-push-pinned.sh "$CI_SMOKE_MCP_IMAGE_ID" "$REGISTRY/gpakoh/mcp-server" "${{ github.sha }}"
       - name: Push sshd executor image
-        if: github.event_name == 'push'
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
         run: |
           bash scripts/ci-docker-push-pinned.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$REGISTRY/gpakoh/ssh-gateway-sshd" "${{ github.sha }}"
 
@@ -1790,7 +1815,7 @@ jobs:
     # config and why the smoke check can't curl "localhost" from inside
     # this job's container.
     needs: [build-and-push]
-    if: github.ref_name == 'master' && github.event_name == 'push' && github.server_url != 'https://github.com'
+    if: github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha)) && github.server_url != 'https://github.com'
     runs-on: docker-e2e-ci
     timeout-minutes: 15
     container:
@@ -1826,6 +1851,12 @@ jobs:
           # bundles later fail `git fsck --connectivity-only`). Full ancestry
           # is required so the bundle is a connected object graph.
           fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Recheck manual release master before registry access
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: python3 scripts/ci_manual_release_guard.py
       - name: Link runtime deployment inputs
         run: |
           test ! -e docker/.env
@@ -1839,6 +1870,8 @@ jobs:
         # helper failure can never be masked by a successful docker-login.
         # Without explicit shell, act runs this job step under POSIX sh.
         shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           bash scripts/ci-registry-token-stream.sh | bash scripts/ci-docker-login-retry.sh "$REGISTRY" gpakoh
@@ -1883,6 +1916,8 @@ jobs:
             < "$auth_config"
       - name: Provision approved Actions secret source volume
         shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           source_volume="${MCP_ACTIONS_SECRET_SOURCE_VOLUME:?MCP_ACTIONS_SECRET_SOURCE_VOLUME must be set}"
@@ -1927,6 +1962,11 @@ jobs:
         shell: bash
         run: |
           bash scripts/ci-bootstrap-deploy-state.sh
+      - name: Recheck manual release master before production deployment
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: python3 scripts/ci_manual_release_guard.py
       - name: Deploy, smoke-test, roll back on failure
         # DEPLOY_SHA pins deploy-from-registry.sh to the exact commit that
         # triggered this run (build-and-push already tagged images with
@@ -1965,7 +2005,7 @@ jobs:
     # Runs on the host-smoke-ci runner (real /media, nginx, Redis, and the
     # live Docker stack), not GitHub-hosted and not docker-in-docker.
     needs: [deploy]
-    if: github.ref_name == 'master' && github.event_name == 'push' && github.server_url != 'https://github.com'
+    if: github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha)) && github.server_url != 'https://github.com'
     runs-on: host-smoke-ci
     timeout-minutes: 20
     permissions:

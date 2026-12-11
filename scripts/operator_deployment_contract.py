@@ -39,6 +39,7 @@ SHA1 = re.compile(r"[0-9a-f]{40}\Z")
 MAX_MANIFEST = 16384
 MAX_PROGRAM = 8 * 1024 * 1024
 MAX_RECEIPT = 4096
+MAX_PREDECESSORS = 32
 JOURNAL_STATES = {
     "started", "uncertain", "verified", "rollback_started",
     "rollback_uncertain", "rolled_back",
@@ -78,6 +79,21 @@ def _object(raw: bytes, error: str) -> dict[str, Any]:
 
 def _matches(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _valid_predecessor(value: Any, name: str, version: int) -> bool:
+    fields = {"contract", "registration_sha256", "plan_token", "journal_sha256"}
+    if version == 3:
+        fields.add("status")
+    return (
+        isinstance(value, dict)
+        and set(value) == fields
+        and (version == 2 or (version == 3 and value["status"] == "verified"))
+        and _matches(NAME, value["contract"])
+        and value["contract"] != name
+        and all(_matches(SHA256, value[key]) for key in
+                ("registration_sha256", "plan_token", "journal_sha256"))
+    )
 
 
 def _check_name(name: str) -> None:
@@ -217,8 +233,11 @@ class OperatorContracts:
                     raise ContractError("registration_changed")
                 spec = _object(raw, "invalid_registration")
                 if (
-                    set(spec) != {"version", "project", "revision", "phases", "timeout_seconds"}
-                    or type(spec["version"]) is not int or spec["version"] != 1
+                    type(spec.get("version")) is not int or spec["version"] not in (1, 2, 3)
+                    or set(spec) != ({"version", "project", "revision", "phases", "timeout_seconds"}
+                                     | ({"predecessor"} if spec["version"] >= 2 else set()))
+                    or (spec["version"] >= 2 and not _valid_predecessor(
+                        spec["predecessor"], name, spec["version"]))
                     or not _matches(NAME, spec["project"])
                     or not _matches(SHA1, spec["revision"])
                     or type(spec["timeout_seconds"]) is not int
@@ -259,11 +278,13 @@ class OperatorContracts:
             raise ContractError("operator_state_unavailable") from None
 
     @contextlib.contextmanager
-    def _project_guard(self, state_fd: int, name: str, project: str) -> Iterator[None]:
-        # A second registered version must not bypass an unresolved operation
-        # or roll back across an unrelated, later deployment. Version 1
-        # deliberately admits a single recorded operation per project until
-        # a separately reviewed archival/transition mechanism exists.
+    def _project_guard(self, state_fd: int, name: str, project: str,
+                       predecessor: dict[str, Any] | None = None) -> Iterator[None]:
+        # A successor is not a replay or a journal reset. Under the same
+        # project lock, admit only a complete exact chain of immutable
+        # predecessors pinned by the operator's registration. Legacy v2
+        # links require uncertain; explicit v3 links require verified.
+        # Old contracts and sibling successors cannot cross the new journal.
         lock = os.open(
             ".project-" + project + ".lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -278,28 +299,53 @@ class OperatorContracts:
             entries = os.listdir(state_fd)
             if len(entries) > 1024:
                 raise ContractError("operator_journal_inventory_oversized")
+            ancestors: set[str] = set()
+            link = predecessor
+            while link is not None:
+                other = link["contract"]
+                if other == name or other in ancestors or len(ancestors) >= MAX_PREDECESSORS:
+                    raise ContractError("invalid_predecessor_chain")
+                record = self._journal_record(state_fd, other)
+                if record is None:
+                    raise ContractError("predecessor_journal_missing")
+                journal, digest = record
+                if (
+                    journal["project"] != project
+                    or journal["status"] != link.get("status", "uncertain")
+                    or journal["registration_sha256"] != link["registration_sha256"]
+                    or journal["plan_token"] != link["plan_token"]
+                    or digest != link["journal_sha256"]
+                ):
+                    raise ContractError("predecessor_journal_mismatch")
+                ancestors.add(other)
+                link = journal.get("predecessor")
             for entry in entries:
                 if not entry.endswith(".json") or entry == name + ".json":
                     continue
                 other = entry[:-5]
                 _check_name(other)
                 journal = self._journal(state_fd, other)
-                if journal is None or journal["project"] == project:
+                if journal is None or (journal["project"] == project and other not in ancestors):
                     raise ContractError("project_operation_already_recorded")
             yield
         finally:
             os.close(lock)
 
-    def _journal(self, state_fd: int, name: str) -> dict[str, Any] | None:
+    def _journal_record(self, state_fd: int, name: str) -> tuple[dict[str, Any], str] | None:
+        _check_name(name)
         try:
             with _regular(name + ".json", state_fd, self.owner, private=True) as fd:
-                value = _object(_read(fd, MAX_RECEIPT), "invalid_journal")
+                raw = _read(fd, MAX_RECEIPT)
+                value = _object(raw, "invalid_journal")
         except FileNotFoundError:
             return None
         if (
-            set(value) != {"version", "contract", "project", "registration_sha256", "plan_sha256",
-                           "plan_token", "status"}
-            or type(value["version"]) is not int or value["version"] != 1
+            type(value.get("version")) is not int or value["version"] not in (1, 2, 3)
+            or set(value) != ({"version", "contract", "project", "registration_sha256", "plan_sha256",
+                              "plan_token", "status"}
+                             | ({"predecessor"} if value["version"] >= 2 else set()))
+            or (value["version"] >= 2 and not _valid_predecessor(
+                value["predecessor"], name, value["version"]))
             or value["contract"] != name or not _matches(NAME, value["project"])
             or not isinstance(value["status"], str) or value["status"] not in JOURNAL_STATES
             or any(not _matches(SHA256, value[key]) for key in
@@ -307,7 +353,20 @@ class OperatorContracts:
             or value["plan_token"] != self._token(name, value["registration_sha256"], value["plan_sha256"])
         ):
             raise ContractError("invalid_journal")
-        return value
+        return value, _digest(raw)
+
+    def _journal(self, state_fd: int, name: str) -> dict[str, Any] | None:
+        record = self._journal_record(state_fd, name)
+        return record[0] if record is not None else None
+
+    @staticmethod
+    def _same_registration(journal: dict[str, Any], spec: dict[str, Any], registration: str) -> bool:
+        return (
+            journal["registration_sha256"] == registration
+            and journal["project"] == spec["project"]
+            and journal["version"] == spec["version"]
+            and journal.get("predecessor") == spec.get("predecessor")
+        )
 
     def _persist(self, state_fd: int, name: str, value: dict[str, Any]) -> None:
         temporary = "." + name + "." + secrets.token_hex(16)
@@ -351,13 +410,16 @@ class OperatorContracts:
 
     @staticmethod
     def _public(value: dict[str, Any]) -> dict[str, Any]:
-        return {**value, "authorizes_mutation": False, "accepted_lkg": False}
+        # The existing MCP wire receipt remains v1. The manifest digest
+        # binds the full successor spec; lineage stays in the private journal.
+        return {**{k: v for k, v in value.items() if k != "predecessor"},
+                "version": 1, "authorizes_mutation": False, "accepted_lkg": False}
 
     def prepare(self, name: str) -> dict[str, Any]:
         with (
             self._locked(name) as state_fd,
             self._registration(name) as (spec, reg, programs),
-            self._project_guard(state_fd, name, spec["project"]),
+            self._project_guard(state_fd, name, spec["project"], spec.get("predecessor")),
         ):
             if self._journal(state_fd, name) is not None:
                 raise ContractError("operation_already_recorded")
@@ -370,7 +432,7 @@ class OperatorContracts:
     def status(self, name: str) -> dict[str, Any]:
         with self._locked(name) as state_fd, self._registration(name) as (spec, reg, _):
             value = self._journal(state_fd, name)
-            if value is not None and (value["registration_sha256"] != reg or value["project"] != spec["project"]):
+            if value is not None and not self._same_registration(value, spec, reg):
                 raise ContractError("registration_changed")
             return self._public(value or {"version": 1, "contract": name, "project": spec["project"],
                                           "registration_sha256": reg, "status": "absent"})
@@ -381,21 +443,22 @@ class OperatorContracts:
         with (
             self._locked(name) as state_fd,
             self._registration(name) as (spec, reg, programs),
-            self._project_guard(state_fd, name, spec["project"]),
+            self._project_guard(state_fd, name, spec["project"], spec.get("predecessor")),
         ):
             previous = self._journal(state_fd, name)
             if previous is not None:
                 if (previous["status"] == "verified" and previous["plan_token"] == token
-                        and previous["registration_sha256"] == reg
-                        and previous["project"] == spec["project"]):
+                        and self._same_registration(previous, spec, reg)):
                     return self._public(previous)
                 raise ContractError("unresolved_operation")
             plan = self._phase(name, spec, programs, "prepare", None)
             if self._token(name, reg, plan) != token:
                 raise ContractError("plan_changed")
-            journal = {"version": 1, "contract": name, "project": spec["project"],
+            journal = {"version": spec["version"], "contract": name, "project": spec["project"],
                        "registration_sha256": reg,
                        "plan_sha256": plan, "plan_token": token, "status": "started"}
+            if spec["version"] >= 2:
+                journal["predecessor"] = spec["predecessor"]
             self._persist(state_fd, name, journal)
             try:
                 self._phase(name, spec, programs, "apply", plan)
@@ -414,11 +477,11 @@ class OperatorContracts:
         with (
             self._locked(name) as state_fd,
             self._registration(name) as (spec, reg, programs),
-            self._project_guard(state_fd, name, spec["project"]),
+            self._project_guard(state_fd, name, spec["project"], spec.get("predecessor")),
         ):
             journal = self._journal(state_fd, name)
             if (journal is None or journal["plan_token"] != token
-                    or journal["registration_sha256"] != reg or journal["project"] != spec["project"]):
+                    or not self._same_registration(journal, spec, reg)):
                 raise ContractError("rollback_identity_mismatch")
             if journal["status"] == "rolled_back":
                 return self._public(journal)

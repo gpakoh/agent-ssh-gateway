@@ -280,7 +280,7 @@ class TestSourceBundleConnectivityGate:
         deploy_job = wf["jobs"]["deploy"]
         steps = deploy_job["steps"]
         checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout"))
-        assert checkout["with"] == {"fetch-depth": 0}, (
+        assert checkout["with"] == {"fetch-depth": 0, "ref": "${{ github.sha }}"}, (
             "deploy job must checkout with fetch-depth: 0 so the source bundle "
             "has full ancestry (a shallow checkout publishes an un-clonable bundle)"
         )
@@ -1775,7 +1775,7 @@ class TestHostSmokeCheckoutIsGiteaLocal:
         job = self._job()
         assert job.get("needs") == ["deploy"]
         assert job["if"] == (
-            "github.ref_name == 'master' && github.event_name == 'push' && "
+            "github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha)) && "
             "github.server_url != 'https://github.com'"
         )
         assert job["runs-on"] == "host-smoke-ci"
@@ -2019,8 +2019,8 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         gated_names = {"Log in to the Gitea container registry", "Push web-ssh-gateway image", "Push mcp-server image"}
         for step in steps:
             if step.get("name") in gated_names:
-                assert step.get("if") == "github.event_name == 'push'", (
-                    f"{step['name']!r} must be gated to push events only"
+                assert step.get("if") == "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))", (
+                    f"{step['name']!r} must be gated to protected release events only"
                 )
 
     def test_registry_login_uses_shared_bounded_retry_helper(self):
@@ -2778,7 +2778,7 @@ class TestSshdVersionedArtifact:
         wf = _load_workflow(CI_WORKFLOW_PATH)
         steps = wf["jobs"]["build-and-push"]["steps"]
         push = next(s for s in steps if s.get("name") == "Push sshd executor image")
-        assert push.get("if") == "github.event_name == 'push'"
+        assert push.get("if") == "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))"
         assert "bash scripts/ci-docker-push-pinned.sh" in push["run"]
         assert '"$CI_SMOKE_SSHD_IMAGE_ID"' in push["run"]
         assert '"$REGISTRY/gpakoh/ssh-gateway-sshd"' in push["run"]
