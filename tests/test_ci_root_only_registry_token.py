@@ -110,7 +110,7 @@ def test_workflow_has_no_direct_registry_host_file_mount_into_pr_build():
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert f"{HOST_TOKEN}:/deploy/secrets/registry.token:ro" not in workflow
     assert "image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8" in workflow
-    assert "if: github.event_name == 'push'" in workflow
+    assert "if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))" in workflow
     assert workflow.count("bash scripts/ci-registry-token-stream.sh") >= 2
 
 
@@ -153,7 +153,7 @@ def test_registry_secret_wiring_is_typed_yaml_and_scoped_to_master_push():
         x for x in build["steps"]
         if x.get("name") == "Log in to the Gitea container registry"
     )
-    assert build_login["if"] == "github.event_name == 'push'"
+    assert build_login["if"] == "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))"
     # Previous successful deploy CI #24305 ran the login under POSIX sh.
     # The new secret-streamer pipefail must run under Bash on master push.
     deploy_login = next(
