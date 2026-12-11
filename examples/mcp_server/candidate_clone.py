@@ -30,6 +30,8 @@ from app.workspace.registry import (
     reset_registry,
     resolve_runtime_registry_path,
 )
+from examples.mcp_server.agent_paths import task_tasks_dir
+from examples.mcp_server.agent_source_lifecycle import open_directory
 from examples.mcp_server.agent_sources import (
     ManagedSourceBundleError,
     ManagedSourcePublicationStageError,
@@ -1316,6 +1318,73 @@ def _candidate_active_evidence_details(candidate_root: Path) -> dict[str, Any] |
     }
 
 
+def _managed_task_empty_snapshot(tasks: Path) -> tuple[tuple[int, ...], ...]:
+    """Observe only this candidate's configured task namespace, not all tasks.
+
+    The configured root must exist and be readable/searchable through a
+    no-follow descriptor chain. ENOENT is trusted only for its two direct
+    suffix components. Any task entry blocks, even a claimed terminal task:
+    its status text alone is not proof of worker termination or archival.
+    """
+    if not tasks.is_absolute() or tasks.name != "tasks" or ".." in tasks.parts:
+        raise ValueError("invalid managed task path")
+    root = tasks.parent.parent
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def identity(fd: int, *, content: bool = False) -> tuple[int, ...]:
+        item = os.fstat(fd)
+        result = (item.st_dev, item.st_ino)
+        return (*result, item.st_mtime_ns, item.st_ctime_ns) if content else result
+
+    with open_directory(root) as root_fd, contextlib.ExitStack() as stack:
+        # Opening a directory proves readability, but searchability is
+        # required as well to interpret an absent child.
+        os.stat(".", dir_fd=root_fd, follow_symlinks=False)
+        root_id = identity(root_fd)
+        fd = root_fd
+        observed = [root_id]
+        for name in (tasks.parent.name, tasks.name):
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                return (*observed, ())
+            stack.callback(os.close, child)
+            fd = child
+            os.stat(".", dir_fd=fd, follow_symlinks=False)
+            observed.append(identity(fd, content=True))
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise _fail(
+                    "WORKSPACE_CONTENDED", "candidate has unarchived managed task evidence",
+                    details={"reference_check": "managed_task_state", "state": "present"},
+                )
+        if identity(fd, content=True) != observed[-1]:
+            raise ValueError("managed tasks changed during scan")
+        return tuple(observed)
+
+
+def _require_no_managed_task_evidence(project_id: str) -> None:
+    """Additional fail-closed observation, not an atomic writer-lifetime fence.
+
+    Legacy unconfigured storage remains covered by the existing local
+    .ai-bridge guard. For configured storage, observe the exact namespace
+    twice to detect disappearance/replacement or entry churn. Do not follow
+    links, read status/log contents, or modify any coordination state.
+    """
+    try:
+        tasks = Path(task_tasks_dir(project_id))
+        if tasks == Path(".ai-bridge/tasks"):
+            return
+        before = _managed_task_empty_snapshot(tasks)
+        if before != _managed_task_empty_snapshot(tasks):
+            raise ValueError("managed task state changed")
+    except (OSError, ValueError) as exc:
+        raise _fail(
+            "WORKSPACE_CONTENDED", "candidate managed task state cannot be verified",
+            details={"reference_check": "managed_task_state", "state": "unverifiable"},
+        ) from exc
+
+
 def _candidate_has_active_evidence(candidate_root: Path) -> bool:
     return _candidate_active_evidence_details(candidate_root) is not None
 
@@ -1425,6 +1494,13 @@ def _verify_candidate_clean(
     }.items():
         if metadata.get(key) != value:
             raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata identity mismatch")
+    # Modern prepared lineage binds its creation base to the candidate ID.
+    # Adopted v2 lineage deliberately does not claim a recoverable base.
+    if metadata.get("version") == 1:
+        base = metadata.get("base_sha")
+        if (not isinstance(base, str) or re.fullmatch(r"[a-f0-9]{40}", base) is None
+                or _project_id(source_project, branch, base) != project_id):
+            raise _fail("WORKSPACE_CONTENDED", "candidate creation base identity mismatch")
     dirty, _status_sha, _status_entries = _status_state(candidate_root)
     current_branch = _run_git(
         candidate_root,
@@ -3903,6 +3979,14 @@ def _cleanup_candidate_locked(
     equivalent_merge: dict[str, str] | None,
 ) -> CandidateCleanupReceipt:
     discard = abandon_unmodified or equivalent_merge is not None
+
+    def check_references() -> None:
+        _require_no_managed_task_evidence(project_id)
+        _enforce_reference_guard(reference_guard)
+        # Reobserve after the potentially slow remote guard, including the
+        # final removal boundary and completed-tombstone cache retry.
+        _require_no_managed_task_evidence(project_id)
+
     tombstone = _read_cleanup_tombstone(tombstone_path)
     previous_completed: dict[str, Any] | None = None
     if tombstone is not None:
@@ -3979,7 +4063,7 @@ def _cleanup_candidate_locked(
             # A completed source transaction does not authorize a new cache
             # mutation. Refresh the reference and required audit guard before
             # retrying terminal verifier reclaim under the same locks.
-            _enforce_reference_guard(reference_guard)
+            check_references()
             return CandidateCleanupReceipt(
                 project_id=project_id,
                 source_project=expected_source_project,
@@ -3993,7 +4077,7 @@ def _cleanup_candidate_locked(
             )
         if tombstone is None and not registry_present:
             raise _fail("PROJECT_NOT_FOUND", "candidate clone does not exist")
-        _enforce_reference_guard(reference_guard)
+        check_references()
         if tombstone is None:
             tombstone = {
                 **expected_identity,
@@ -4062,7 +4146,7 @@ def _cleanup_candidate_locked(
     # An ignored root-owned build artifact can make shutil.rmtree fail AFTER
     # unregistering and deleting Git objects. Refuse before either mutation.
     _require_cleanup_tree_removable(candidate_root, expected_dev=root_dev)
-    _enforce_reference_guard(reference_guard)
+    check_references()
     if tombstone is None:
         tombstone = {
             **expected_identity,
@@ -4136,7 +4220,7 @@ def _cleanup_candidate_locked(
                     and not _registry_has_candidate(config_dir, project_id)
                 ),
             )
-        _enforce_reference_guard(reference_guard)
+        check_references()
         if not partial_cleanup_tail:
             _require_no_inbound_candidate_dependencies(candidates_root, candidate_root)
             if abandon_unmodified:

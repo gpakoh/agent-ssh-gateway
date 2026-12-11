@@ -64,6 +64,8 @@ def registry_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Synthetic registry transactions must not create markers in the shared
     # executor's real verifier volume. Lifecycle tests provision their own root.
     monkeypatch.setenv("MCP_VERIFIER_ROOT", str(tmp_path / "unused-verifier"))
+    # Never inspect the real executor's task-state namespace in unit tests.
+    monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = workspace / "source"
@@ -3147,6 +3149,195 @@ def test_candidate_cleanup_refuses_active_task_evidence(
         )
     assert exc_info.value.code == "WORKSPACE_CONTENDED"
     assert clone_root.exists()
+
+
+@pytest.mark.parametrize("layout", [
+    "unconfigured", "missing-project", "missing-tasks", "empty-tasks",
+    "missing-root", "relative-root", "symlink-root", "symlink-ancestor",
+    "symlink-project", "symlink-tasks", "file-project", "file-tasks",
+    "active", "terminal-text", "many", "unexpected-entry", "permission-error",
+])
+def test_managed_task_guard_exact_namespace(tmp_path, monkeypatch, layout):
+    from examples.mcp_server import candidate_clone as module
+    from examples.mcp_server.agent_paths import project_state_key
+
+    project = "candidate-example"
+    root = tmp_path / "state"
+    root.mkdir()
+    folder = root / project_state_key(project)
+    tasks = folder / "tasks"
+    monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(root))
+    allowed = layout in {"unconfigured", "missing-project", "missing-tasks", "empty-tasks"}
+    if layout == "unconfigured":
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT")
+    elif layout == "missing-root":
+        root.rmdir()
+    elif layout == "relative-root":
+        monkeypatch.setenv("MCP_AGENT_STATE_ROOT", "relative/state")
+    elif layout == "symlink-root":
+        root.rename(tmp_path / "target")
+        root.symlink_to(tmp_path / "target", target_is_directory=True)
+    elif layout == "symlink-ancestor":
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(alias / "state"))
+    elif layout == "symlink-project":
+        folder.symlink_to(tmp_path, target_is_directory=True)
+    elif layout == "file-project":
+        folder.write_text("not a directory")
+    elif layout != "missing-project":
+        folder.mkdir()
+        if layout == "symlink-tasks":
+            tasks.symlink_to(tmp_path, target_is_directory=True)
+        elif layout == "file-tasks":
+            tasks.write_text("not a directory")
+        elif layout == "permission-error":
+            original = os.open
+
+            def denied(path, flags, *args, **kwargs):
+                if path == "tasks" and kwargs.get("dir_fd") is not None:
+                    raise PermissionError("private path must not be surfaced")
+                return original(path, flags, *args, **kwargs)
+
+            monkeypatch.setattr(module.os, "open", denied)
+        elif layout != "missing-tasks":
+            tasks.mkdir()
+            if layout in {"active", "terminal-text"}:
+                task = tasks / "task-000000001"
+                task.mkdir()
+                (task / "agent-status.md").write_text(
+                    "Status: completed\n" if layout == "terminal-text" else "Status: running\n"
+                )
+            elif layout == "many":
+                for i in range(513):
+                    (tasks / f"task-{i:09d}").mkdir()
+            elif layout == "unexpected-entry":
+                (tasks / "private-invalid-name").symlink_to(tmp_path / "missing")
+    if allowed:
+        # A different project's tasks cannot poison this namespace.
+        unrelated = root / project_state_key("unrelated") / "tasks" / "active"
+        unrelated.mkdir(parents=True)
+        module._require_no_managed_task_evidence(project)
+    else:
+        with pytest.raises(CandidateCloneError) as error:
+            module._require_no_managed_task_evidence(project)
+        assert error.value.code == "WORKSPACE_CONTENDED"
+        assert error.value.details["reference_check"] == "managed_task_state"
+        assert str(tmp_path) not in str(error.value)
+        assert "private-invalid-name" not in str(error.value.details)
+
+
+def test_managed_task_guard_blocks_changed_namespace(tmp_path, monkeypatch):
+    from examples.mcp_server import candidate_clone as module
+    from examples.mcp_server.agent_paths import project_state_key
+
+    root = tmp_path / "state"
+    root.mkdir()
+    monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(root))
+    tasks = root / project_state_key("candidate-example") / "tasks"
+    snapshot = module._managed_task_empty_snapshot
+
+    def change(path):
+        result = snapshot(path)
+        if not tasks.exists():
+            tasks.mkdir(parents=True)
+        return result
+
+    monkeypatch.setattr(module, "_managed_task_empty_snapshot", change)
+    with pytest.raises(CandidateCloneError, match="cannot be verified"):
+        module._require_no_managed_task_evidence("candidate-example")
+
+
+@pytest.mark.parametrize("when", ["before", "after-remote", "after-unregister", "completed-retry"])
+def test_cleanup_external_task_evidence_preserves_candidate_or_cache(
+    registry_fixture, monkeypatch, tmp_path, when,
+):
+    from examples.mcp_server import candidate_clone as module
+    from examples.mcp_server.agent_paths import project_state_key
+
+    workspace, _source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/cleanup-external-state"
+    preserved = "archive/candidate-cleanup-external-state"
+    receipt = prepare_candidate_clone(
+        "source-project", branch, base, config_dir=config_dir, journal_root=journal_root,
+    )
+    clone = workspace / ".mcp-candidate-clones" / receipt.project_id
+    _mock_cleanup_remote_probe(monkeypatch, module, preserved_ref=preserved,
+                               head=base, delivery_branch=branch, delivery="absent")
+    root = tmp_path / "state"
+    root.mkdir()
+    monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(root))
+    task = root / project_state_key(receipt.project_id) / "tasks" / "task-000000001"
+    calls = []
+
+    def create_evidence():
+        task.mkdir(parents=True)
+        (task / "agent-status.md").write_text("Status: completed\n")
+
+    def guard():
+        calls.append(True)
+        if (when == "after-remote" and len(calls) == 1
+                or when == "after-unregister" and len(calls) == 2):
+            create_evidence()
+
+    def cleanup():
+        return candidate_cleanup(
+            receipt.project_id, base, branch, "source-project", preserved,
+            config_dir=config_dir, journal_root=journal_root, reference_guard=guard,
+        )
+
+    tombstone, _ = module._cleanup_tombstone_path(journal_root, receipt.project_id)
+    if when == "completed-retry":
+        assert cleanup().directory_removed
+        before = tombstone.read_bytes()
+        create_evidence()
+    elif when == "before":
+        create_evidence()
+    with pytest.raises(CandidateCloneError, match="unarchived managed task evidence"):
+        cleanup()
+    assert task.is_dir()
+    if when == "completed-retry":
+        assert not clone.exists()
+        assert tombstone.read_bytes() == before
+    else:
+        assert clone.is_dir()
+        assert _git(clone, "rev-parse", "HEAD") == base
+        if when == "after-unregister":
+            assert json.loads(tombstone.read_text())["phase"] == "registry_removed"
+        else:
+            assert not tombstone.exists()
+            assert receipt.project_id in (config_dir / "projects.yaml").read_text()
+        # Explicit fixture archival, not cleanup-driven task-state deletion.
+        archive = task.parent.parent / "archive"
+        archive.mkdir()
+        task.rename(archive / task.name)
+        assert cleanup().directory_removed
+        assert (archive / task.name / "agent-status.md").is_file()
+
+
+def test_cleanup_rejects_mismatched_modern_creation_base(registry_fixture, monkeypatch):
+    from examples.mcp_server import candidate_clone as module
+
+    workspace, _source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/cleanup-base-identity"
+    preserved = "archive/candidate-cleanup-base-identity"
+    receipt = prepare_candidate_clone(
+        "source-project", branch, base, config_dir=config_dir, journal_root=journal_root,
+    )
+    clone = workspace / ".mcp-candidate-clones" / receipt.project_id
+    metadata = clone / ".git" / "mcp-candidate-clone.json"
+    record = json.loads(metadata.read_text())
+    record["base_sha"] = "b" * 40
+    metadata.write_text(json.dumps(record))
+    _mock_cleanup_remote_probe(monkeypatch, module, preserved_ref=preserved,
+                               head=base, delivery_branch=branch, delivery="absent")
+    with pytest.raises(CandidateCloneError, match="creation base identity mismatch"):
+        candidate_cleanup(receipt.project_id, base, branch, "source-project", preserved,
+                          config_dir=config_dir, journal_root=journal_root, reference_guard=_idle_guard)
+    assert clone.is_dir()
+    assert receipt.project_id in (config_dir / "projects.yaml").read_text()
+    tombstone, _ = module._cleanup_tombstone_path(journal_root, receipt.project_id)
+    assert not tombstone.exists()
 
 
 def test_candidate_cleanup_refuses_registered_descendant(

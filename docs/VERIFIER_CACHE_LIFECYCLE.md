@@ -37,6 +37,47 @@ transaction for a deferred result, not a new candidate. Counts are not
 physical freed bytes. No global directory walk or automatic volume prune
 is introduced.
 
+## Managed task-state guard (AO-022 historical recovery, #1133)
+
+The old AO-022 archive contained an exhaustive shell-based active-task
+status scan and explicit creation-base identity checks. The current
+candidate cleanup already has stronger delivery, registry, verifier lease,
+local evidence and tombstone checks. Restore the missing managed-state
+observation without reintroducing the old shell parser or API signature.
+
+When MCP_AGENT_STATE_ROOT is configured, cleanup checks the exact
+candidate's hashed project namespace in that root. The root must be a
+readable/searchable absolute directory chain without symlinks. Only a
+missing project suffix or tasks directory below that observed root, or
+an empty tasks directory, can pass this additional check. Any entry in
+tasks blocks, even a claimed terminal task, until the existing task
+archival/reconciliation path preserves its evidence. Other projects'
+tasks are not scanned. Symlinks, invalid types, inaccessible roots and
+observed identity changes block without returning private paths, task
+names or contents. The check does not create, archive or delete task state.
+
+This intentionally conservative adaptation does not infer a stopped
+worker from agent-status.md or a failed shell ls. It uses no-follow
+directory descriptors and two matching empty observations, inspecting
+at most the first task entry. Existing local evidence checks remain
+unchanged when managed state is unconfigured and also remain required
+when configured. The managed observation runs before and after the
+existing reference guard at each cleanup boundary, including retries of
+completed source tombstones before generated-cache reclamation.
+
+For a modern prepared candidate (metadata v1), also recompute its
+project ID from the source project, branch and recorded creation base.
+An inconsistent base fails before the registry transaction. Adopted v2
+candidates do not claim a known creation base; retain their existing
+reconstruction and delivery checks. Cleanup mode remains in the current
+audit contract rather than reviving the old mandatory reason argument.
+
+These observations are not an atomic exclusion of task writers. They
+supplement, never replace, the existing lineage/registry/verification
+locks and reference checks. A task starting after the last observation
+is outside this proof; do not infer general writer-lifetime fencing or
+safe archival of a still-running job from this guard.
+
 ## Dependency artifact reuse qualification (#1133)
 
 A shared wheel cache is not equivalent to a shared virtual environment.
