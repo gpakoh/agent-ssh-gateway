@@ -74,7 +74,7 @@ _MCP_VERIFY_CHECK_RE = re.compile(r"^MCP_VERIFY_CHECK=(\d+)$", re.MULTILINE)
 _MCP_VERIFY_ENV_STAGE_RE = re.compile(r"^MCP_VERIFY_ENV_STAGE=([a-z_]+)$", re.MULTILINE)
 _BOOTSTRAP_STAGES = frozenset({
     "python_missing", "metadata_invalid", "uv_missing", "uv_sync", "venv_missing",
-    "requirements_invalid", "requirements_venv", "requirements_sync",
+    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse",
 })
 
 _MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX = "MCP_VERIFY_REQUIREMENTS_FAILURE="
@@ -925,6 +925,30 @@ def _structured_verifier_failure(
     )
 
 
+# Only an operator-selected immutable image may offer the optional fixed
+# helper. It is not selected by candidate code or a required-check command.
+_WHEELHOUSE_HELPER = "/opt/mcp-wheelhouse-qualifier/examples/mcp_server/verifier_editable_image.py"
+_WHEELHOUSE_ARTIFACT = "/opt/mcp-verifier/wheelhouse"
+_WHEELHOUSE_COMMAND = "/usr/bin/python3 -I -S -B -c " + shlex.quote(
+    "import sys; sys.path.insert(0, '/opt/mcp-wheelhouse-qualifier'); "
+    "from examples.mcp_server.verifier_editable_image import candidate_bootstrap_main; "
+    "raise SystemExit(candidate_bootstrap_main(sys.argv[1:]))"
+)
+_WHEELHOUSE_CHECK = re.compile(
+    r"(?:uv run (?:--frozen )?--extra dev )?(?:pytest|mypy|ruff check)"
+    r"(?: [A-Za-z0-9_./:=,+-]+)*\Z"
+)
+
+
+def _wheelhouse_checks_compatible(image: str, checks: list[str]) -> bool:
+    # Preserve the old sync for other extras, compound shell commands,
+    # arbitrary executables, and mutable image references.
+    return bool(
+        re.fullmatch(r"(?:[A-Za-z0-9_./:-]+@)?sha256:[0-9a-f]{64}", image)
+        and checks and all(_WHEELHOUSE_CHECK.fullmatch(check) for check in checks)
+    )
+
+
 def build_candidate_verifier_script(
     *,
     staging_root: Path,
@@ -949,6 +973,21 @@ def build_candidate_verifier_script(
     # Only the trusted external-workspace materializer selects bundle mode.
     # Direct candidate verification continues to clone the existing repository.
     source = _CONTAINER_SOURCE + "/source.bundle" if source_bundle else _CONTAINER_SOURCE
+    wheelhouse_bootstrap = []
+    if _wheelhouse_checks_compatible(verifier_image, required_checks):
+        wheelhouse_bootstrap = [
+            f'    if [ -f {_q(_WHEELHOUSE_HELPER)} ]; then',
+            f'      {_WHEELHOUSE_COMMAND} "$VERIFY_ROOT/repo" >/dev/null 2>&1',
+            '      WHEELHOUSE_RC=$?',
+            '      case "$WHEELHOUSE_RC" in',
+            '        0) WHEELHOUSE_USED=1; export UV_NO_SYNC=1 UV_OFFLINE=1 UV_NO_CACHE=1 UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never ;;',
+            '        3) ;;',
+            '        *) echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82 ;;',
+            '      esac',
+            f'    elif [ -e {_q(_WHEELHOUSE_ARTIFACT)} ] || [ -L {_q(_WHEELHOUSE_ARTIFACT)} ]; then',
+            '      echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82',
+            '    fi',
+        ]
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -987,7 +1026,14 @@ def build_candidate_verifier_script(
         "  DEV_EXTRA=$(cd \"$VERIFY_ROOT/repo\" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV python3 -c 'import tomllib; data=tomllib.load(open(\"pyproject.toml\", \"rb\")); print(\"1\" if \"dev\" in data.get(\"project\", {}).get(\"optional-dependencies\", {}) else \"0\")' 2>/dev/null) || { echo MCP_VERIFY_ENV_STAGE=metadata_invalid; exit 82; }",
         '  if [ "$DEV_EXTRA" = "1" ]; then',
         '    command -v uv >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_missing; exit 82; }',
-        '    (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv sync --frozen --extra dev) >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_sync; exit 82; }',
+        '    WHEELHOUSE_USED=0',
+        *wheelhouse_bootstrap,
+        '    if [ "$WHEELHOUSE_USED" = "0" ]; then',
+        '      (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv sync --frozen --extra dev) >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_sync; exit 82; }',
+        '    else',
+        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82; }',
+        '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=wheelhouse',
+        '    fi',
         '    [ -d "$VERIFY_ROOT/repo/.venv/bin" ] && [ ! -L "$VERIFY_ROOT/repo/.venv" ] && [ ! -L "$VERIFY_ROOT/repo/.venv/bin" ] || { echo MCP_VERIFY_ENV_STAGE=venv_missing; exit 82; }',
         '    MCP_CHECK_PATH="$VERIFY_ROOT/repo/.venv/bin:$MCP_TRUSTED_PATH"',
         "  fi",

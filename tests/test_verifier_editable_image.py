@@ -199,9 +199,9 @@ def test_install_modes_keep_exact_runtime_graph(tmp_path, monkeypatch, install_p
     def distribution(*_a):
         return observed.pop(0)
 
-    def verify(*_a):
+    def verify(*_a, import_package=True):
         calls.append("editable-verified")
-        assert install_project
+        assert install_project and not import_package
 
     monkeypatch.setattr(editable, "_build_metadata", metadata)
     monkeypatch.setattr(editable, "read_build_artifact", backend)
@@ -251,6 +251,81 @@ def test_read_only_checkout_restores_original_modes_on_failure(tmp_path):
     assert [stat.S_IMODE(path.stat().st_mode) for path in paths] == before
     assert content.read_bytes() == b"pass\n"
     assert not (nested / "new.py").exists()
+
+
+@pytest.mark.parametrize("damage", ["none", "graph", "uv_env", "python_version", "corrupt"])
+def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkeypatch, damage):
+    project = tmp_path / "source"
+    project.mkdir(mode=0o700)
+    for name in ("pyproject.toml", "uv.lock"):
+        (project / name).write_bytes((ROOT / name).read_bytes())
+    baked = image._inputs(project)
+    for name in tuple(os.environ):
+        if name.startswith("UV_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(editable, "_baked_image_inputs", lambda _path: baked)
+    root = tmp_path / "artifact"
+    root.mkdir()
+    (root / "receipt.json").write_text(
+        '{"identity":{"base_image_sha256":"' + "b" * 64 + '"}}'
+    )
+    monkeypatch.setattr(image, "_trusted", lambda _path: None)
+    if damage == "graph":
+        with (project / "pyproject.toml").open("a") as stream:
+            stream.write("\n# changed inputs\n")
+    elif damage == "uv_env":
+        monkeypatch.setenv("UV_PYTHON", "3.11")
+    elif damage == "python_version":
+        (project / ".python-version").write_text("3.11\n")
+    calls = []
+
+    def install(source, destination, scratch, **kwargs):
+        calls.append(destination)
+        assert source == project and destination == project / ".venv"
+        assert scratch == tmp_path and kwargs["install_project"]
+        assert kwargs["base"].endswith("@sha256:" + "b" * 64)
+        if damage == "corrupt":
+            raise ValueError("artifact failed integrity")
+        return "a" * 64, {}
+
+    monkeypatch.setattr(editable, "install_project_environment", install)
+    if damage in {"graph", "uv_env", "python_version"}:
+        with pytest.raises(editable.GraphNotAdmitted):
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert not calls
+    elif damage == "corrupt":
+        with pytest.raises(ValueError, match="artifact failed integrity") as caught:
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert not isinstance(caught.value, editable.GraphNotAdmitted)
+        assert calls == [project / ".venv"]
+    else:
+        key, env = editable.bootstrap_candidate_environment(project, root=root)
+        assert key == "a" * 64
+        assert env["UV_NO_SYNC"] == env["UV_OFFLINE"] == "1"
+        assert calls == [project / ".venv"]
+
+
+@pytest.mark.parametrize("outcome", ["match", "mismatch", "corrupt", "install_failure"])
+def test_candidate_bootstrap_exit_contract(monkeypatch, capsys, tmp_path, outcome):
+    import subprocess
+
+    def bootstrap(project):
+        assert project == tmp_path
+        if outcome == "mismatch":
+            raise editable.GraphNotAdmitted("different graph")
+        if outcome == "corrupt":
+            raise ValueError("broken artifact")
+        if outcome == "install_failure":
+            raise subprocess.CalledProcessError(3, ["uv", "pip", "install"])
+        return "a" * 64, {}
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", bootstrap)
+    rc = editable.candidate_bootstrap_main([str(tmp_path)])
+    assert rc == {"match": 0, "mismatch": 3, "corrupt": 90, "install_failure": 90}[outcome]
+    captured = capsys.readouterr()
+    assert captured.out == ("WHEELHOUSE_CANDIDATE_BOOTSTRAP key=" + "a" * 64 + "\n" if outcome == "match" else "")
+    assert not captured.err
 
 
 def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
