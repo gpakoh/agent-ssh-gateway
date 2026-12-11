@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import stat
 import tarfile
 from pathlib import Path
 
@@ -145,6 +147,7 @@ def test_editable_image_gate_is_offline_exact_source_and_isolated():
     assert 'git archive --format=tar "$GITHUB_SHA"' in script
     assert "--rm -i --network none --read-only --cap-drop ALL" in script
     assert '--entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image "$base"' in script
+    assert "tests/__init__.py tests/conftest.py" in script
     assert script.index("verifier_editable_image") < script.index("WHEELHOUSE_IMAGE_QUALIFICATION_PASS")
     dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
     assert "--no-cache-dir --no-deps --only-binary=:all: --require-hashes" in dockerfile
@@ -153,12 +156,109 @@ def test_editable_image_gate_is_offline_exact_source_and_isolated():
     assert "COPY tests" not in dockerfile
 
 
+@pytest.mark.parametrize("install_project", [True, False])
+def test_install_modes_keep_exact_runtime_graph(tmp_path, monkeypatch, install_project):
+    """Dependency-only mode must not open the editable backend or install source."""
+    from types import SimpleNamespace
+
+    project = tmp_path / "project"
+    project.mkdir(mode=0o700)
+    destination = tmp_path / "env"
+    root = tmp_path / "artifact"
+    root.mkdir()
+    build_root = tmp_path / "backend"
+    build_root.mkdir()
+    (root / "receipt.json").write_text('{"lock_sha256":"lock"}')
+    calls = []
+    observed = [["fastapi==1"], ["agent-ssh-gateway==2", "fastapi==1"]]
+    monkeypatch.setattr(editable.os, "geteuid", lambda: tmp_path.stat().st_uid)
+    def artifact_mount(path):
+        if not install_project:
+            assert path == root
+        return SimpleNamespace(f_flag=editable.os.ST_RDONLY)
+
+    monkeypatch.setattr(editable.os, "statvfs", artifact_mount)
+    identity = SimpleNamespace(effective_inputs_sha256="inputs")
+    monkeypatch.setattr(image, "load_image", lambda *_a: (identity, "a" * 64, b"fastapi==1 --hash=sha256:unused\n"))
+    monkeypatch.setattr(image, "_inputs", lambda _p: ("inputs", "lock"))
+
+    def backend(_path):
+        calls.append("backend")
+        assert install_project
+        return "b" * 64
+
+    def metadata(_path):
+        calls.append("metadata")
+        assert install_project
+        return "2"
+
+    def run(argv, **kwargs):
+        calls.append(tuple(argv))
+        assert kwargs["check"] is True
+
+    def distribution(*_a):
+        return observed.pop(0)
+
+    def verify(*_a):
+        calls.append("editable-verified")
+        assert install_project
+
+    monkeypatch.setattr(editable, "_build_metadata", metadata)
+    monkeypatch.setattr(editable, "read_build_artifact", backend)
+    monkeypatch.setattr(editable, "build_offline_install_plan", lambda **_kw: SimpleNamespace(
+        create_argv=("uv", "venv"), install_argv=("uv", "pip", "install", "--require-hashes"),
+        requirements=b"locked",
+    ))
+    monkeypatch.setattr(editable.subprocess, "run", run)
+    monkeypatch.setattr(editable, "_distribution_set", distribution)
+    monkeypatch.setattr(editable, "_verify_editable", verify)
+    key, env = editable.install_project_environment(
+        project, destination, tmp_path, base="unused", root=root,
+        build_root=build_root, install_project=install_project,
+    )
+    assert key == (editable.editable_key("a" * 64, "b" * 64) if install_project else "a" * 64)
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(destination)
+    assert ("backend" in calls) is install_project
+    assert ("metadata" in calls) is install_project
+    assert ("editable-verified" in calls) is install_project
+    commands = [c for c in calls if isinstance(c, tuple)]
+    assert sum("--editable" in c for c in commands) == int(install_project)
+    assert len(observed) == (0 if install_project else 1)
+    assert commands[-1][1:3] == ("pip", "check")
+    assert not Path(env["UV_CACHE_DIR"]).exists()
+
+
+def test_read_only_checkout_restores_original_modes_on_failure(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("actual nonroot permission check")
+    project = tmp_path / "source"
+    project.mkdir(mode=0o700)
+    nested = project / "app"
+    nested.mkdir(mode=0o700)
+    content = nested / "module.py"
+    content.write_bytes(b"pass\n")
+    content.chmod(0o600)
+    paths = (project, nested, content)
+    before = [stat.S_IMODE(path.stat().st_mode) for path in paths]
+    with pytest.raises(RuntimeError, match="intentional"):
+        with editable._read_only_checkout(project):
+            assert all(not os.access(path, os.W_OK) for path in paths)
+            with pytest.raises(PermissionError):
+                content.write_bytes(b"changed")
+            with pytest.raises(PermissionError):
+                (nested / "new.py").touch()
+            raise RuntimeError("intentional")
+    assert [stat.S_IMODE(path.stat().st_mode) for path in paths] == before
+    assert content.read_bytes() == b"pass\n"
+    assert not (nested / "new.py").exists()
+
+
 def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
     monkeypatch.setattr(editable.os, "geteuid", lambda: 0)
     with pytest.raises(ValueError, match="nonroot"):
-        editable.install_editable(tmp_path / "project", tmp_path / "env", tmp_path,
-                                  base="unused", root=tmp_path, build_root=tmp_path)
+        editable.install_project_environment(tmp_path / "project", tmp_path / "env", tmp_path,
+                                  base="unused", install_project=True, root=tmp_path, build_root=tmp_path)
     monkeypatch.setattr(editable.os, "geteuid", lambda: 1000)
     with pytest.raises(ValueError, match="read-only"):
-        editable.install_editable(tmp_path / "project", tmp_path / "env", tmp_path,
-                                  base="unused", root=tmp_path, build_root=tmp_path)
+        editable.install_project_environment(tmp_path / "project", tmp_path / "env", tmp_path,
+                                  base="unused", install_project=True, root=tmp_path, build_root=tmp_path)

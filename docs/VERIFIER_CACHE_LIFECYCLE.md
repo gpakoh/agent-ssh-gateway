@@ -573,14 +573,25 @@ modules, using uv run --frozen --extra dev --no-sync with the private
 environment and original project config. The tracked source bytes
 must remain unchanged, no permanent uv cache or in-source venv may
 exist, and the temp environment is removed. Generated setuptools
-metadata inside the disposable source is allowed. The final workflow
-PASS now requires the existing full-graph checks AND this editable
-check. This is still qualification, not an enabled production
+metadata inside the disposable source is allowed. The qualification now also exercises the existing primary verifier's
+no-install-project case. In the same private archived source, first
+remove write permission on the source tree, install only the exact
+runtime graph in a fresh disposable environment, and run the actual
+pytest and mypy targets with all extras and no sync. No editable backend
+artifact is accessed by this branch. Check that the project distribution
+is absent, source files and permissions remain unchanged, and no
+persistent uv cache or in-source venv was created. Restore only the
+private archived tree's original modes and remove that environment
+before the separate editable check. The archived tests include their
+package initializer so imports exercise the real checkout semantics.
+This permission-mode test is not a kernel-enforced read-only source
+mount; the image artifact mount remains kernel read-only. The final
+workflow PASS requires both source modes and the earlier full-graph
+checks. This is still qualification, not an enabled production
 dispatch path, a full application test-suite parity proof, a trusted
 registry promotion, or a claim of actual production storage savings.
 A production dispatcher must independently bind the immutable final
-image/graph and support the exact requested check semantics, including
-the read-only-source no-install-project case.
+image/graph and preserve these exact check semantics.
 
 ## Image-pinned lint-only fast path
 
