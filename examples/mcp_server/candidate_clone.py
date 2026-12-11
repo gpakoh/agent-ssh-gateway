@@ -141,6 +141,7 @@ class CandidateCleanupReceipt:
     verifier_cache_cleanup: dict[str, int | str] | None = None
     verifier_cache_receipt_persisted: bool | None = None
     equivalent_merge: dict[str, str] | None = None
+    retired_preservation: dict[str, str] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -156,6 +157,8 @@ class CandidateCleanupReceipt:
         }
         if self.equivalent_merge is not None:
             result["equivalent_merge"] = self.equivalent_merge
+        if self.retired_preservation is not None:
+            result["retired_preservation"] = self.retired_preservation
         if self.verifier_cache_cleanup is not None:
             result["verifier_cache_cleanup"] = self.verifier_cache_cleanup
         if self.verifier_cache_receipt_persisted is not None:
@@ -1573,6 +1576,44 @@ def _require_complete_history(root: Path) -> None:
         raise _fail("WORKSPACE_CONTENDED", "equivalent merge proof refuses grafted history")
     if _equivalent_git(root, ["for-each-ref", "--format=%(refname)", "refs/replace/"], "inspect replacement refs"):
         raise _fail("WORKSPACE_CONTENDED", "equivalent merge proof refuses replacement refs")
+
+
+def _prove_retired_preservation(
+    source_root: Path, preserved_ref: str, expected_head_sha: str,
+) -> dict[str, str]:
+    """Prove exact history, never a patch-equivalent replacement.
+
+    Only called for cache replay after an exact completed source transaction.
+    Reuse existing canonical objects; do not fetch, restore refs or clone.
+    """
+    if _probe_remote_ref(source_root, preserved_ref).status is not RemoteRefStatus.ABSENT:
+        raise _fail("CHECK_FAILED", "retired preservation ref absence is unproven", retryable=True)
+    observed = _probe_remote_default_head(source_root)
+    if (
+        observed.status is not RemoteRefStatus.FOUND
+        or observed.branch not in _PROTECTED_BRANCHES
+        or not observed.sha
+        or not re.fullmatch(r"[0-9a-f]{40}", observed.sha)
+    ):
+        raise _fail("CHECK_FAILED", "retired preservation default history is unproven", retryable=True)
+    _require_complete_history(source_root)
+    try:
+        _equivalent_git(
+            source_root, ["merge-base", "--is-ancestor", expected_head_sha, observed.sha],
+            "prove retired preservation exact head delivered",
+        )
+    except CandidateCloneError as exc:
+        raise _fail(
+            "CHECK_FAILED", "retired preservation head is not proven in exact remote default history",
+            retryable=True,
+        ) from exc
+    if (
+        _probe_remote_default_head(source_root) != observed
+        or _probe_remote_ref(source_root, preserved_ref).status is not RemoteRefStatus.ABSENT
+    ):
+        raise _fail("CHECK_FAILED", "retired preservation remote state changed", retryable=True)
+    assert observed.branch is not None
+    return {"default_branch": observed.branch, "default_head": observed.sha}
 
 
 def _require_equivalent_merge_remote(source_root: Path, proof: dict[str, str]) -> None:
@@ -3772,6 +3813,7 @@ def candidate_cleanup(
     delivery_guard: Callable[[], None] | None = None,
     abandon_unmodified: bool = False,
     equivalent_merge: dict[str, str] | None = None,
+    retired_preservation_observer: Callable[[dict[str, str]], None] | None = None,
 ) -> CandidateCleanupReceipt:
     """Remove one exactly identified, safely preserved or delivered candidate clone.
 
@@ -3902,6 +3944,7 @@ def candidate_cleanup(
                     delivery_guard=delivery_guard,
                     abandon_unmodified=abandon_unmodified,
                     equivalent_merge=equivalent_merge,
+                    retired_preservation_observer=retired_preservation_observer,
                 )
                 receipt = replace(receipt, equivalent_merge=equivalent_merge)
                 # The completed source tombstone is also the durable pending
@@ -3977,6 +4020,7 @@ def _cleanup_candidate_locked(
     delivery_guard: Callable[[], None] | None,
     abandon_unmodified: bool,
     equivalent_merge: dict[str, str] | None,
+    retired_preservation_observer: Callable[[dict[str, str]], None] | None,
 ) -> CandidateCleanupReceipt:
     discard = abandon_unmodified or equivalent_merge is not None
 
@@ -4031,17 +4075,32 @@ def _cleanup_candidate_locked(
     # This call runs under the existing registry mutation lock. Check the
     # exact registered type/root *before* any prepared tombstone is written,
     # including when the managed candidate directory does not exist.
-    _registry_has_candidate(
+    initial_registry_present = _registry_has_candidate(
         config_dir, project_id, expected_root=expected_registry_root,
     )
 
+    retired_preservation = None
     if preserved_ref is not None:
-        _require_preserved_head(
-            source_root,
-            preserved_ref,
-            expected_head_sha,
-            context="before existence check",
-        )
+        # Never use default-history substitution for an actual source
+        # transaction, an unregistered surviving directory, or a new journal.
+        if (
+            retired_preservation_observer is not None
+            and tombstone is not None and tombstone.get("phase") == "complete"
+            and not initial_registry_present
+            and not (candidate_root.exists() or candidate_root.is_symlink())
+            and _probe_remote_ref(source_root, preserved_ref).status is RemoteRefStatus.ABSENT
+        ):
+            retired_preservation = _prove_retired_preservation(
+                source_root, preserved_ref, expected_head_sha,
+            )
+            retired_preservation_observer(dict(retired_preservation))
+        else:
+            _require_preserved_head(
+                source_root,
+                preserved_ref,
+                expected_head_sha,
+                context="before existence check",
+            )
     elif equivalent_merge is not None:
         _require_equivalent_merge_remote(source_root, equivalent_merge)
     elif not discard:
@@ -4055,6 +4114,8 @@ def _cleanup_candidate_locked(
 
     candidate_exists = candidate_root.exists() or candidate_root.is_symlink()
     phase = str(tombstone.get("phase")) if tombstone is not None else None
+    if retired_preservation is not None and candidate_exists:
+        raise _fail("WORKSPACE_CONTENDED", "candidate reappeared during retired preservation proof")
     if not candidate_exists:
         if equivalent_merge is not None and tombstone is None:
             raise _fail("WORKSPACE_CONTENDED", "equivalent merge cleanup requires the original candidate or exact journal")
@@ -4064,6 +4125,21 @@ def _cleanup_candidate_locked(
             # mutation. Refresh the reference and required audit guard before
             # retrying terminal verifier reclaim under the same locks.
             check_references()
+            if retired_preservation is not None:
+                assert preserved_ref is not None
+                if _prove_retired_preservation(
+                    source_root, preserved_ref, expected_head_sha,
+                ) != retired_preservation:
+                    raise _fail("WORKSPACE_CONTENDED", "retired preservation replay state changed")
+                _require_delivery_branch_absent(
+                    source_root, expected_branch, context="retired preservation replay",
+                )
+                _require_no_managed_task_evidence(project_id)
+                if (
+                    _registry_has_candidate(config_dir, project_id, expected_root=expected_registry_root)
+                    or candidate_root.exists() or candidate_root.is_symlink()
+                ):
+                    raise _fail("WORKSPACE_CONTENDED", "retired preservation replay state changed")
             return CandidateCleanupReceipt(
                 project_id=project_id,
                 source_project=expected_source_project,
@@ -4074,7 +4150,10 @@ def _cleanup_candidate_locked(
                 directory_removed=False,
                 already_cleaned=True,
                 tombstone_id=tombstone_id,
+                retired_preservation=retired_preservation,
             )
+        if retired_preservation is not None:
+            raise _fail("WORKSPACE_CONTENDED", "retired preservation requires an absent registry entry")
         if tombstone is None and not registry_present:
             raise _fail("PROJECT_NOT_FOUND", "candidate clone does not exist")
         check_references()

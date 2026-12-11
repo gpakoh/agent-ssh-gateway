@@ -1682,6 +1682,11 @@ async def candidate_cleanup(
                     ) from exc
                 audit_written = True
 
+        def _observe_retired_preservation(evidence: dict[str, str]) -> None:
+            # Core supplies fresh exact default ancestry evidence only for
+            # completed source transactions; bind it to required intent audit.
+            audit_metadata["retired_preservation"] = dict(evidence)
+
         try:
             with cleanup_remote_resolution_scope():
                 receipt = await asyncio.to_thread(
@@ -1697,6 +1702,7 @@ async def candidate_cleanup(
                     delivery_guard=delivery_guard,
                     abandon_unmodified=abandon_unmodified,
                     equivalent_merge=proof,
+                    retired_preservation_observer=_observe_retired_preservation if preserved_ref else None,
                 )
         except CandidateCloneError as exc:
             return tool_error(

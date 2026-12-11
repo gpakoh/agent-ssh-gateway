@@ -500,7 +500,9 @@ def _configure_cleanup_adapter(
         delivery_guard=None,
         abandon_unmodified=False,
         equivalent_merge=None,
+        retired_preservation_observer=None,
     ):
+        assert callable(retired_preservation_observer) == (preserved_ref is not None)
         if abandon_unmodified:
             guard_calls.append("abandon")
         if equivalent_merge is not None:
@@ -928,6 +930,34 @@ async def test_candidate_cleanup_uses_fresh_guard_twice_and_required_audit_once(
         audit.required[0].metadata["correlation_id"]
         == audit.success[0].metadata["correlation_id"]
     )
+
+
+async def test_retired_preservation_evidence_is_in_required_audit_before_cache_replay(
+    tmp_path, immediate_run_tool_async, monkeypatch,
+):
+    client = _PullClient()
+    audit = _AuditLogger()
+    _configure_cleanup_adapter(
+        tmp_path, monkeypatch, client=client, audit=audit, guard_calls=[],
+    )
+    evidence = {"default_branch": "master", "default_head": "b" * 40}
+
+    def replay(*args, reference_guard, retired_preservation_observer, **kwargs):
+        assert args[4] == "archive/candidate-demo"
+        assert not audit.required
+        retired_preservation_observer(evidence)
+        reference_guard()
+        assert len(audit.required) == 1
+        assert audit.required[0].metadata["retired_preservation"] == evidence
+        assert audit.required[0].metadata["preserved_ref"] == args[4]
+        return _CleanupReceipt()
+
+    monkeypatch.setattr(supervisor, "_candidate_cleanup", replay)
+    result = await supervisor.candidate_cleanup(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo", "archive/candidate-demo",
+    )
+    assert result["ok"] is True
+    assert audit.success[0].metadata["retired_preservation"] == evidence
 
 
 @pytest.mark.parametrize("state,persisted", [("deferred_journal", False), ("reclaimed", False), ("reclaimed", True)])

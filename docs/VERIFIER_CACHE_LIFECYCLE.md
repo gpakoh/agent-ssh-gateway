@@ -78,6 +78,41 @@ locks and reference checks. A task starting after the last observation
 is outside this proof; do not infer general writer-lifetime fencing or
 safe archival of a still-running job from this guard.
 
+## Completed cache replay after archive-ref retirement (#1133)
+
+A completed candidate cleanup tombstone may still carry an original
+archive/candidate-* preserved_ref after the historical branch has been
+retired. The source transaction is immutable evidence, not permission
+to rewrite its preservation mode or recreate an archive branch.
+
+The public candidate_cleanup adapter now permits a cache-only replay
+with the same original parameters when the exact v1 tombstone is
+complete, the candidate directory and both registry entries are absent,
+and the trusted remote definitively reports that preservation ref absent.
+The exact recorded HEAD must be an ancestor of a freshly observed
+protected remote default HEAD using the existing canonical source Git
+objects, with no shallow history, grafts, or replacement refs. No fetch,
+branch creation or clone is performed by the proof. If those objects
+are unavailable, use the existing exact trusted fetch separately.
+
+The default identity and archive absence are observed again after the
+existing reference/audit guard; any drift, restored candidate or registry
+entry, or published original delivery branch refuses the replay. The
+existing managed-task checks and terminal verifier lease, mount/ownership
+checks, pending/outcome journal and generated-tree scope remain required.
+The required destructive intent audit binds the alternative exact
+default branch and SHA; the result reports retired_preservation. The
+original tombstone identity/preserved_ref is not replaced. This cannot
+authorize an actual source transaction or infer equivalence from similar
+patches, test results, unreachable objects or a deleted ref alone.
+
+The historical OAuth HEAD b5d2bfb8 is an exact default ancestor; three
+other missing-preservation records (d9f765bb, fd0c38b1, 98a49448) are not.
+Even patch-equivalent replacement is insufficient under this contract.
+Legacy verifier key layouts require independent reconciliation.
+This proof is an observation under cooperating locks, not a global
+remote-Git CAS or detached worker lifetime fence.
+
 ## Managed archive terminal observation (#1175, #945)
 
 The historical AO-022 task workspaces retain exact patches and worker

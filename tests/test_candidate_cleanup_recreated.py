@@ -276,6 +276,163 @@ def _verifier_fixture(root, tmp_path, monkeypatch):
     return verifier, lock
 
 
+
+@pytest.mark.parametrize("blocker", [
+    "none", "no-observer", "archive-unknown", "archive-moved", "not-ancestor",
+    "missing-object", "default-unknown", "default-unprotected", "graft",
+    "replacement", "default-drift", "archive-reappears", "delivery-reappears",
+    "guard", "busy", "candidate-reappears", "registry-reappears",
+    "pending", "wrong-identity", "shallow", "late-managed-task",
+])
+def test_retired_preservation_only_reclaims_completed_cache(
+    registry_fixture, monkeypatch, tmp_path, blocker,
+):
+    from tests.test_candidate_clone import _git
+
+    workspace, source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/retired-preservation"
+    preserved = "archive/candidate-retired-preservation"
+    prepared = prepare_candidate_clone(
+        "source-project", branch, base, config_dir=config_dir, journal_root=journal_root,
+    )
+    root = workspace / ".mcp-candidate-clones" / prepared.project_id
+    args = (prepared.project_id, base, branch, "source-project", preserved)
+    kwargs = dict(config_dir=config_dir, journal_root=journal_root, reference_guard=_idle_guard)
+    _mock_cleanup_remote_probe(monkeypatch, module, preserved_ref=preserved,
+                               head=base, delivery_branch=branch)
+    original = candidate_cleanup(*args, **kwargs)
+    assert original.directory_removed
+    path, _ = module._cleanup_tombstone_path(journal_root, prepared.project_id)
+    verifier, lock = _verifier_fixture(root, tmp_path, monkeypatch)
+    lock_inode = lock.stat().st_ino
+    new_head = _commit(source, "new default")
+    state = {"archive": module.RemoteRefStatus.ABSENT, "delivery": module.RemoteRefStatus.ABSENT,
+             "default": new_head}
+    if blocker == "archive-unknown":
+        state["archive"] = module.RemoteRefStatus.UNKNOWN
+    elif blocker == "archive-moved":
+        state["archive"] = module.RemoteRefStatus.FOUND
+    elif blocker == "missing-object":
+        state["default"] = "f" * 40
+    elif blocker == "not-ancestor":
+        _git(source, "checkout", "--orphan", "unrelated")
+        state["default"] = _commit(source, "unrelated root")
+    elif blocker == "shallow":
+        (source / ".git" / "shallow").write_text(new_head + "\n")
+    elif blocker == "graft":
+        (source / ".git" / "info" / "grafts").write_text(base + "\n")
+    elif blocker == "replacement":
+        _git(source, "replace", base, new_head)
+    elif blocker == "pending":
+        old = json.loads(path.read_text())
+        old["phase"] = "registry_removed"
+        module._write_cleanup_tombstone(path, old)
+    elif blocker == "wrong-identity":
+        old = json.loads(path.read_text())
+        old["preserved_ref"] = "archive/candidate-other"
+        module._write_cleanup_tombstone(path, old)
+
+    task_root = tmp_path / "managed-state"
+    task_root.mkdir()
+    monkeypatch.setenv("MCP_AGENT_STATE_ROOT", str(task_root))
+
+    def probe(_source, ref):
+        if blocker == "late-managed-task" and ref == branch and calls:
+            from examples.mcp_server.agent_paths import project_state_key
+            task = task_root / project_state_key(prepared.project_id) / "tasks" / "late"
+            task.mkdir(parents=True, exist_ok=True)
+        status = state["archive"] if ref == preserved else state["delivery"]
+        return module.RemoteRefProbe(status, new_head if status is module.RemoteRefStatus.FOUND else None)
+
+    def default(_source):
+        if blocker == "default-unknown":
+            return module.RemoteDefaultHeadProbe(module.RemoteRefStatus.UNKNOWN)
+        return module.RemoteDefaultHeadProbe(
+            module.RemoteRefStatus.FOUND,
+            "feature/not-protected" if blocker == "default-unprotected" else "master",
+            state["default"],
+        )
+
+    monkeypatch.setattr(module, "_probe_remote_ref", probe)
+    monkeypatch.setattr(module, "_probe_remote_default_head", default)
+    evidence = []
+    calls = []
+
+    def guard():
+        calls.append(True)
+        assert evidence == [{"default_branch": "master", "default_head": new_head}]
+        if blocker == "guard":
+            raise CandidateCloneError("WORKSPACE_CONTENDED", "open reference")
+        if blocker == "default-drift":
+            state["default"] = _commit(source, "drift")
+        elif blocker == "archive-reappears":
+            state["archive"] = module.RemoteRefStatus.FOUND
+        elif blocker == "delivery-reappears":
+            state["delivery"] = module.RemoteRefStatus.FOUND
+        elif blocker == "candidate-reappears":
+            root.mkdir()
+            (root / "keep").write_text("new incarnation")
+        elif blocker == "registry-reappears":
+            registry = config_dir / "projects.yaml"
+            data = yaml.safe_load(registry.read_text())
+            data["projects"][prepared.project_id] = {
+                "root": f".mcp-candidate-clones/{prepared.project_id}", "type": "candidate-clone",
+            }
+            registry.write_text(yaml.safe_dump(data))
+            reset_registry()
+
+    kwargs["reference_guard"] = guard
+    if blocker != "no-observer":
+        kwargs["retired_preservation_observer"] = evidence.append
+    before = path.read_bytes()
+    if blocker == "none":
+        result = candidate_cleanup(*args, **kwargs)
+        assert result.already_cleaned and not result.registry_removed and not result.directory_removed
+        assert result.retired_preservation == evidence[0]
+        assert result.as_dict()["retired_preservation"] == evidence[0]
+        assert result.verifier_cache_cleanup == {"state": "reclaimed", "removed_trees": 1}
+        assert result.verifier_cache_receipt_persisted is True
+        assert not (verifier / ".venv").exists()
+        current, previous = json.loads(path.read_text()), json.loads(before)
+        assert {k: v for k, v in current.items() if k != "verifier_cache_cleanup"} == {
+            k: v for k, v in previous.items() if k != "verifier_cache_cleanup"
+        }
+        assert current["preserved_ref"] == preserved
+        assert calls == [True]
+    else:
+        with lock.open("rb") as holder:
+            if blocker == "busy":
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(CandidateCloneError):
+                candidate_cleanup(*args, **kwargs)
+        assert path.read_bytes() == before
+        assert (verifier / ".venv" / "generated").is_file()
+        if blocker == "candidate-reappears":
+            assert (root / "keep").read_text() == "new incarnation"
+    assert lock.stat().st_ino == lock_inode
+
+
+def test_retired_preservation_never_applies_to_present_source(registry_fixture, monkeypatch):
+    workspace, _source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/present-retired"
+    preserved = "archive/candidate-present-retired"
+    prepared = prepare_candidate_clone(
+        "source-project", branch, base, config_dir=config_dir, journal_root=journal_root,
+    )
+    root = workspace / ".mcp-candidate-clones" / prepared.project_id
+    _mock_cleanup_remote_probe(monkeypatch, module, preserved_ref=preserved,
+                               head=base, delivery_branch=branch, preserved="absent")
+    path, _ = module._cleanup_tombstone_path(journal_root, prepared.project_id)
+    with pytest.raises(CandidateCloneError):
+        candidate_cleanup(
+            prepared.project_id, base, branch, "source-project", preserved,
+            config_dir=config_dir, journal_root=journal_root, reference_guard=_idle_guard,
+            retired_preservation_observer=lambda _: pytest.fail("not a terminal replay"),
+        )
+    assert root.is_dir()
+    assert not path.exists()
+
+
 def test_terminal_candidate_cleanup_reclaims_exact_verifier_after_delivery(
     registry_fixture, monkeypatch, tmp_path,
 ):
