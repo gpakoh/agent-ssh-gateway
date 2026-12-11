@@ -100,8 +100,10 @@ from examples.mcp_server.mcp_infra._server_ref import server_attr
 from examples.mcp_server.mcp_infra.adapters.gateway import _split_csv_or_lines, _split_lines
 from examples.mcp_server.mcp_infra.tool_registry import register_tool, run_tool, run_tool_async
 from examples.mcp_server.task_candidate import (
+    CandidateError,
     bind_task_attempt_job,
     read_task_attempt_identity_by_state_key,
+    record_task_archive_exit_observation,
     record_task_delivery_contract,
     resolve_task_attempt_identity,
 )
@@ -870,15 +872,38 @@ def gateway_retry_agent_task(
 
 
 def gateway_archive_agent_task(project: str, task_id: str) -> dict[str, Any]:
-    """Move .ai-bridge/tasks/<task_id>/ -> .ai-bridge/archive/<task_id>/."""
+    """Archive managed task state only after recording exact remote-exit evidence."""
+
+    def _fn() -> dict[str, Any]:
+        # Legacy unconfigured local development retains its existing archive
+        # transport, but never emits a trusted terminal observation.
+        guard = None
+        if os.environ.get("MCP_AGENT_STATE_ROOT", "").strip():
+            def observe() -> dict[str, Any]:
+                return record_task_archive_exit_observation(
+                    project=project, task_id=task_id,
+                    job_result=lambda jid: _server_client().job_result(jid),
+                )
+
+            guard = observe
+        try:
+            return _archive_agent_task(
+                lambda p, s: _server_client().execute_project_script(p, s),
+                project=project,
+                task_id=task_id,
+                require_remote_exit=guard,
+            )
+        except CandidateError as exc:
+            return tool_error(
+                tool="archive_agent_task", code=exc.code, message=str(exc),
+                retryable=exc.retryable,
+                details={"worker_termination_proven": False, "deletion_authorized": False},
+            )
+
     return run_tool(
         tool="archive_agent_task",
         title="Archive agent task",
-        fn=lambda: _archive_agent_task(
-            lambda p, s: _server_client().execute_project_script(p, s),
-            project=project,
-            task_id=task_id,
-        ),
+        fn=_fn,
         success_text="Archived agent task.",
     )
 

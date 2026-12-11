@@ -50,6 +50,7 @@ VERIFIER_RECEIPT_SCHEMA_VERSION = 1
 RECEIPT_FILENAME = "candidate-receipt.json"
 CONTRACT_FILENAME = "delivery-contract.json"
 ATTEMPT_BINDING_FILENAME = "attempt-binding.json"
+TERMINAL_OBSERVATION_FILENAME = "terminal-observation.json"
 STAGING_DIRNAME = "candidate-staging"
 _CANDIDATE_ROOT_ENV = "MCP_TASK_CANDIDATE_ROOT"
 
@@ -174,7 +175,7 @@ def _assert_no_symlink_chain(anchor: Path, target: Path) -> None:
 
 
 def _read_regular(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -833,6 +834,98 @@ def _read_task_attempt_identity_unlocked(
     if job_id is not None and (not isinstance(job_id, str) or not job_id.strip()):
         raise CandidateError("trusted attempt binding has invalid job_id")
     return attempt_id.strip(), job_id.strip() if isinstance(job_id, str) else None
+
+
+def record_task_archive_exit_observation(
+    *, project: str, task_id: str, job_result: Callable[[str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Persist factual remote exit before managed task archival.
+
+    Caller holds exclusive project source admission across the observation
+    and archive rename. The preclaim is control-plane-owned, not the
+    worker's attempt-state.json. No missing/expired job, terminal status
+    text, cancellation ACK or locally interrupted SSH channel qualifies.
+    This is NOT a lifetime fence for detached descendants or a deletion
+    lease. Keep the small receipt after the Gateway job result expires.
+    """
+    validate_task_id(task_id)
+    with _candidate_root_lock():
+        identity = _read_task_attempt_identity_unlocked(project=project, task_id=task_id)
+        if identity is None:
+            raise CandidateError(
+                "managed task archival requires an exact trusted bound attempt",
+                code="CHECK_FAILED",
+            )
+        attempt_id, job_id = identity
+        if job_id is None:
+            raise CandidateError(
+                "managed task archival requires an exact trusted bound attempt",
+                code="CHECK_FAILED",
+            )
+        binding = _read_json(_candidate_task_dir(project, task_id) / ATTEMPT_BINDING_FILENAME)
+        try:
+            result = job_result(job_id)
+        except Exception as exc:
+            raise CandidateError(
+                "managed task archival requires an available authoritative job result",
+                code="CHECK_FAILED", retryable=True,
+            ) from exc
+        if not isinstance(result, dict) or result.get("job_id") != job_id:
+            raise CandidateError("managed task archival job identity mismatch", code="CHECK_FAILED")
+        status = result.get("status")
+        exit_code = result.get("exit_code")
+        created = result.get("created_at")
+        completed = result.get("completed_at")
+        progress = result.get("progress")
+        if (
+            type(exit_code) is not int or not 0 <= exit_code <= 255
+            or status != ("completed" if exit_code == 0 else "failed")
+            or not isinstance(created, (int, float)) or isinstance(created, bool)
+            or not isinstance(completed, (int, float)) or isinstance(completed, bool)
+            or not 0 < created <= completed <= 2**53
+            or (isinstance(progress, dict) and (
+                progress.get("locally_interrupted")
+                or progress.get("cancellation_outcome") == "ambiguous"
+            ))
+        ):
+            raise CandidateError(
+                "managed task archival requires a factual nonnegative remote exit",
+                code="WORKSPACE_CONTENDED", retryable=True,
+            )
+        payload = {
+            "version": 1,
+            "project": project,
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "job_id": job_id,
+            "binding_sha256": hashlib.sha256(
+                json.dumps(binding, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
+            "evidence": "gateway_job_result_remote_exit",
+            "status": status,
+            "exit_code": exit_code,
+            "created_at": created,
+            "completed_at": completed,
+            "worker_termination_proven": False,
+            "deletion_authorized": False,
+        }
+        receipt = _candidate_task_dir(project, task_id) / TERMINAL_OBSERVATION_FILENAME
+        if receipt.exists() or receipt.is_symlink():
+            if _read_json(receipt) != payload:
+                raise CandidateError("managed task archival terminal observation differs", code="CHECK_FAILED")
+        else:
+            _atomic_write_json(receipt, payload)
+        # Do not expose the full job result, stdout/stderr, command, or
+        # credential-bearing fields, even when called by an administrator.
+        return {
+            "attempt_id": attempt_id,
+            "job_id": job_id,
+            "status": status,
+            "exit_code": exit_code,
+            "persisted": True,
+            "worker_termination_proven": False,
+            "deletion_authorized": False,
+        }
 
 
 def _read_task_attempt_job_id_unlocked(*, project: str, task_id: str) -> str | None:
