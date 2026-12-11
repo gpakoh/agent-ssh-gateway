@@ -1,4 +1,4 @@
-"""Root-only registry token reader is bounded to trusted master-push CI.
+"""Root-only registry token reader is bounded to trusted master release CI.
 
 Tests deliberately substitute a fake Docker CLI: no host registry token is
 accessed, copied, printed, or modified by this test suite.
@@ -106,6 +106,66 @@ def test_registry_token_stream_uses_single_pinned_offline_root_only_reader(
     assert "chmod" not in SCRIPT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("scenario", ["valid", "stale", "wrong_checkout", "wrong_ref", "wrong_sha", "no_input"])
+def test_manual_registry_stream_requires_live_exact_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+):
+    calls = _fake_docker(tmp_path, monkeypatch)
+    script = SCRIPT.resolve()
+    source = tmp_path / "source"
+    source.mkdir()
+
+    def git(root: Path, *args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], text=True,
+        ).strip()
+
+    git(source, "init", "-q", "-b", "master")
+    git(source, "config", "user.name", "Fixture")
+    git(source, "config", "user.email", "fixture@example.invalid")
+    (source / "file").write_text("initial")
+    git(source, "add", "file")
+    git(source, "commit", "-qm", "initial")
+    sha = git(source, "rev-parse", "HEAD")
+    checkout = tmp_path / "checkout"
+    git(tmp_path, "clone", "-q", str(source), str(checkout))
+    env = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF_NAME": "master",
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_SHA": sha,
+        "MANUAL_RELEASE_EXPECTED_SHA": sha,
+        "GITHUB_SERVER_URL": "https://git.example.invalid",
+    }
+    if scenario == "stale":
+        (source / "file").write_text("advanced")
+        git(source, "commit", "-qam", "advance")
+    elif scenario == "wrong_checkout":
+        git(checkout, "config", "user.name", "Fixture")
+        git(checkout, "config", "user.email", "fixture@example.invalid")
+        (checkout / "file").write_text("local")
+        git(checkout, "commit", "-qam", "local")
+    elif scenario == "wrong_ref":
+        env["GITHUB_REF"] = "refs/tags/master"
+    elif scenario == "wrong_sha":
+        env["GITHUB_SHA"] = "b" * 40
+    elif scenario == "no_input":
+        env["MANUAL_RELEASE_EXPECTED_SHA"] = ""
+    result = subprocess.run(
+        ["bash", str(script)], cwd=checkout, env={**os.environ, **env},
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if scenario == "valid":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "synthetic-test-credential\n"
+        assert len(calls.read_text().splitlines()) == 2
+    else:
+        assert result.returncode == 64
+        assert result.stdout == ""
+        assert not calls.exists()
+    assert "synthetic-test-credential" not in result.stderr
+
+
 def test_workflow_has_no_direct_registry_host_file_mount_into_pr_build():
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert f"{HOST_TOKEN}:/deploy/secrets/registry.token:ro" not in workflow
@@ -148,6 +208,12 @@ def test_registry_secret_wiring_is_typed_yaml_and_scoped_to_master_push():
         assert "ci-registry-token-stream.sh" in login_steps[0]["run"]
         assert "ci-docker-login-retry.sh" in login_steps[0]["run"]
         assert "set -euo pipefail" in login_steps[0]["run"]
+        assert login_steps[0]["env"]["MANUAL_RELEASE_EXPECTED_SHA"] == "${{ inputs.expected_sha }}"
+    provision = next(
+        step for step in deploy["steps"]
+        if step.get("name") == "Provision approved Actions secret source volume"
+    )
+    assert provision["env"]["MANUAL_RELEASE_EXPECTED_SHA"] == "${{ inputs.expected_sha }}"
     assert login_steps[0]["name"] == "Log in to the Gitea container registry"
     build_login = next(
         x for x in build["steps"]
