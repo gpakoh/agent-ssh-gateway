@@ -288,6 +288,8 @@ _BOOTSTRAP_REASONS = {
     "untrusted image artifact metadata": "artifact_metadata",
     "untrusted image artifact links": "artifact_links",
     "invalid candidate artifact receipt": "receipt_size",
+    "invalid baked base reference": "base_reference",
+    "baked base reference disagrees with receipt": "base_digest",
     "invalid image receipt schema": "receipt_schema",
     "image wheelhouse identity mismatch": "artifact_identity",
     "image wheelhouse index mismatch": "artifact_index",
@@ -331,6 +333,20 @@ def _baked_image_inputs(qualifier: Path) -> tuple[str, str]:
         if not expected_type(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("untrusted image input metadata")
     return image._inputs(qualifier)
+
+
+def _read_baked_base_reference(qualifier: Path) -> str:
+    """Read the actual build input from the independently pinned image."""
+    path = qualifier / "base-reference"
+    image._trusted(path)
+    if not os.statvfs(path).f_flag & os.ST_RDONLY or not 0 < path.stat().st_size <= 512:
+        raise ValueError("invalid baked base reference")
+    content = path.read_bytes()
+    if not content.endswith(b"\n") or content.count(b"\n") != 1:
+        raise ValueError("invalid baked base reference")
+    reference = content[:-1].decode("ascii")
+    image._base_digest(reference)
+    return reference
 
 
 def bootstrap_candidate_environment(
@@ -377,7 +393,9 @@ def bootstrap_candidate_environment(
         if not 0 < receipt.stat().st_size <= 16 * 1024:
             raise ValueError("invalid candidate artifact receipt")
         record = json.loads(receipt.read_bytes())
-        base = "192.168.1.103:3005/gpakoh/ssh-gateway-sshd@sha256:" + record["identity"]["base_image_sha256"]
+        base = _read_baked_base_reference(qualifier)
+        if image._base_digest(base) != record["identity"]["base_image_sha256"]:
+            raise ValueError("baked base reference disagrees with receipt")
     with _bootstrap_stage("offline_install"):
         key, env = install_project_environment(
             project, project / ".venv", project.parent, base=base, install_project=True,

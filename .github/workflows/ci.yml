@@ -1546,10 +1546,30 @@ jobs:
           set -euo pipefail
           GW_NAME="ci-smoke-gateway-${{ github.run_id }}"
           MCP_NAME="ci-smoke-mcp-${{ github.run_id }}"
+          GW_ID=""
+          MCP_ID=""
           cleanup() {
-            docker rm -f "$GW_NAME" "$MCP_NAME" >/dev/null 2>&1 || true
+            # Never resolve a name during cleanup: a retry or another job
+            # may own it. Remove only exact IDs returned by our docker run.
+            # Do not remove volumes. Host reaper owns terminal orphan recovery.
+            local variable id failed=0
+            for variable in GW_ID MCP_ID; do
+              id="${!variable}"
+              if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+                if docker rm -f "$id" >/dev/null 2>&1; then
+                  printf -v "$variable" '%s' ""
+                else
+                  echo "::warning::smoke container removal failed for exact ID $id" >&2
+                  failed=1
+                fi
+              fi
+            done
+            return "$failed"
           }
-          trap cleanup EXIT
+          trap 'rc=$?; cleanup || true; exit "$rc"' EXIT
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+          trap 'exit 129' HUP
 
           : "${CI_SMOKE_GW_IMAGE_ID:?local gateway image id was not recorded by the build step}"
           : "${CI_SMOKE_MCP_IMAGE_ID:?local mcp-server image id was not recorded by the build step}"
@@ -1565,15 +1585,26 @@ jobs:
           # host ports collide when two CI runs share a runner — the step
           # completes in ~1s with bind-address-in-use instead of the
           # expected 60s polling loop.
-          docker run -d --name "$GW_NAME" \
+          # Prove the original image CMD before wrapping it. A changed
+          # entrypoint/CMD must fail rather than silently testing another
+          # command. The timeout runs inside each container and remains
+          # effective if the CI shell/runner is killed without executing
+          # traps. 900s covers both bounded HTTP probe windows (720s).
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$CI_SMOKE_GW_IMAGE_ID")" = 'null ["uvicorn","app.main:app","--host","0.0.0.0","--port","8085","--proxy-headers"]'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' "$CI_SMOKE_MCP_IMAGE_ID")" = 'null ["python","scripts/mcp_streamable_http_serve.py"]'
+          GW_ID="$(docker run -d --name "$GW_NAME" \
+            --init --restart=no --entrypoint /usr/bin/timeout \
             --memory=1g --memory-swap=1g \
             -e API_KEY=ci-smoke-only-not-a-real-secret \
             -e AGENT_TOKEN=ci-smoke-only-not-a-real-secret \
             -e JWT_SECRET=ci-smoke-only-not-a-real-secret \
             -e REDIS_URL=redis://127.0.0.1:1/0 \
-            "$CI_SMOKE_GW_IMAGE_ID"
+            "$CI_SMOKE_GW_IMAGE_ID" --signal=TERM --kill-after=15s 900s \
+            uvicorn app.main:app --host 0.0.0.0 --port 8085 --proxy-headers)"
+          [[ "$GW_ID" =~ ^[0-9a-f]{64}$ ]]
 
-          docker run -d --name "$MCP_NAME" \
+          MCP_ID="$(docker run -d --name "$MCP_NAME" \
+            --init --restart=no --entrypoint /usr/bin/timeout \
             --memory=1g --memory-swap=1g \
             -e MCP_CLIENT_SAFE_MODE=true \
             -e MCP_GATEWAY_TOOL_MODE=mcp_client \
@@ -1582,7 +1613,9 @@ jobs:
             -e MCP_STREAMABLE_HTTP_BEARER_TOKEN=ci-smoke-only-not-a-real-secret \
             -e GATEWAY_BASE_URL=http://localhost:8085 \
             -e GATEWAY_API_KEY=ci-smoke-only-not-a-real-secret \
-            "$CI_SMOKE_MCP_IMAGE_ID"
+            "$CI_SMOKE_MCP_IMAGE_ID" --signal=TERM --kill-after=15s 900s \
+            python scripts/mcp_streamable_http_serve.py)"
+          [[ "$MCP_ID" =~ ^[0-9a-f]{64}$ ]]
 
           # `curl localhost:$port` (an earlier approach here) is exactly
           # the anti-pattern deploy-from-registry.sh's own smoke() already
@@ -1601,11 +1634,11 @@ jobs:
           echo "Waiting for mcp-server to answer /healthz..."
           up=false
           for _ in $(seq 1 30); do
-            if ! docker inspect --format '{{.State.Running}}' "$MCP_NAME" 2>/dev/null | grep -q true; then
+            if ! docker inspect --format '{{.State.Running}}' "$MCP_ID" 2>/dev/null | grep -q true; then
               echo "::error::mcp-server container exited early"
               break
             fi
-            if docker exec "$MCP_NAME" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8087/healthz', timeout=4)" 2>/dev/null; then
+            if docker exec "$MCP_ID" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8087/healthz', timeout=4)" 2>/dev/null; then
               up=true
               break
             fi
@@ -1613,7 +1646,7 @@ jobs:
           done
           if [ "$up" != "true" ]; then
             echo "::error::mcp-server image never answered /healthz with HTTP 200"
-            docker logs "$MCP_NAME" 2>&1 | tail -80
+            docker logs "$MCP_ID" 2>&1 | tail -80
             fail=true
           else
             echo "mcp-server OK"
@@ -1646,11 +1679,11 @@ jobs:
           echo "Waiting for web-ssh-gateway to answer /health..."
           up=false
           for _ in $(seq 1 90); do
-            if ! docker inspect --format '{{.State.Running}}' "$GW_NAME" 2>/dev/null | grep -q true; then
+            if ! docker inspect --format '{{.State.Running}}' "$GW_ID" 2>/dev/null | grep -q true; then
               echo "::error::web-ssh-gateway container exited early"
               break
             fi
-            if docker exec "$GW_NAME" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8085/health', timeout=4)" 2>/dev/null; then
+            if docker exec "$GW_ID" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8085/health', timeout=4)" 2>/dev/null; then
               up=true
               break
             fi
@@ -1658,11 +1691,16 @@ jobs:
           done
           if [ "$up" != "true" ]; then
             echo "::error::web-ssh-gateway image never answered /health with HTTP 200"
-            docker logs "$GW_NAME" 2>&1 | tail -80
+            docker logs "$GW_ID" 2>&1 | tail -80
             fail=true
           else
             echo "web-ssh-gateway OK"
           fi
+
+          # Both HTTP probes are finished. Release the two siblings before
+          # starting independent SSHD checks. EXIT remains a safe retry by
+          # exact ID if a removal fails.
+          cleanup
 
           echo "Validating sshd executor image..."
           ANDROID_SDK_HOST_PATH="${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"

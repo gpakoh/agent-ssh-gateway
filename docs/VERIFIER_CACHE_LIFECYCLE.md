@@ -632,7 +632,15 @@ mount. Normalize only unsafe input mode bits in a late build layer
 after both expensive wheel acquisition stages; do not rebuild or
 relax the producer/consumer trust contract. The launcher reports a
 closed stage/reason vocabulary on stderr, never raw exception text.
-The old exact image remains unqualified until the fixed image passes.
+The fixed image passed CI #31517 on the exact candidate (both modes,
+actual isolated launcher, six cached acquisition steps). The full unit
+matrix separately caught a repeated internal registry literal in the
+launcher. The same late layer now writes the actual SSHD_BASE build
+argument as a root-owned read-only base-reference file. The consumer
+validates its size, type, ancestry, mount and exact base digest against
+the artifact receipt; the receipt cannot invent its own base reference.
+The runtime Python code needs no duplicate registry address, and the
+public-hygiene guard remains unchanged. The new image must qualify again.
 
 ## Image-pinned lint-only fast path
 

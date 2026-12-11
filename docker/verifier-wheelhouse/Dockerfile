@@ -31,5 +31,6 @@ RUN for input in pyproject.toml uv.lock; do \
         test -f "$input" && test ! -L "$input" && test "$(stat -c %u "$input")" = 0 || exit 1; \
         mode="$(stat -c %a "$input")"; \
         if [ "$((0$mode & 022))" -ne 0 ]; then chmod go-w "$input" || exit 1; fi; \
-    done
+    done && \
+    printf '%s\n' "$SSHD_BASE" > base-reference && chmod 0444 base-reference
 COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py ./examples/mcp_server/

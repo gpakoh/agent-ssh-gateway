@@ -154,6 +154,8 @@ def test_editable_image_gate_is_offline_exact_source_and_isolated():
     assert "COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py" in dockerfile
     assert dockerfile.index("publish /opt/mcp-wheelhouse-qualifier") < dockerfile.index("chmod go-w")
     assert dockerfile.index("download \\") < dockerfile.index("chmod go-w")
+    assert 'printf \'%s\\n\' "$SSHD_BASE" > base-reference' in dockerfile
+    assert "chmod 0444 base-reference" in dockerfile
     assert "COPY app" not in dockerfile
     assert "COPY tests" not in dockerfile
 
@@ -255,7 +257,7 @@ def test_read_only_checkout_restores_original_modes_on_failure(tmp_path):
     assert not (nested / "new.py").exists()
 
 
-@pytest.mark.parametrize("damage", ["none", "graph", "uv_env", "python_version", "corrupt"])
+@pytest.mark.parametrize("damage", ["none", "graph", "uv_env", "python_version", "corrupt", "base_mismatch"])
 def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkeypatch, damage):
     project = tmp_path / "source"
     project.mkdir(mode=0o700)
@@ -273,6 +275,12 @@ def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkey
         '{"identity":{"base_image_sha256":"' + "b" * 64 + '"}}'
     )
     monkeypatch.setattr(image, "_trusted", lambda _path: None)
+    baked_base = next(
+        line.removeprefix("ARG SSHD_BASE=") for line in
+        (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text().splitlines()
+        if line.startswith("ARG SSHD_BASE=")
+    ).split("@sha256:")[0] + "@sha256:" + ("c" if damage == "base_mismatch" else "b") * 64
+    monkeypatch.setattr(editable, "_read_baked_base_reference", lambda _path: baked_base)
     if damage == "graph":
         with (project / "pyproject.toml").open("a") as stream:
             stream.write("\n# changed inputs\n")
@@ -296,6 +304,11 @@ def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkey
         with pytest.raises(editable.GraphNotAdmitted):
             editable.bootstrap_candidate_environment(project, root=root)
         assert not calls
+    elif damage == "base_mismatch":
+        with pytest.raises(editable.CandidateBootstrapFailure) as caught:
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert caught.value.stage == "artifact_receipt"
+        assert not calls
     elif damage == "corrupt":
         with pytest.raises(editable.CandidateBootstrapFailure) as caught:
             editable.bootstrap_candidate_environment(project, root=root)
@@ -307,6 +320,35 @@ def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkey
         assert key == "a" * 64
         assert env["UV_NO_SYNC"] == env["UV_OFFLINE"] == "1"
         assert calls == [project / ".venv"]
+
+
+@pytest.mark.parametrize("damage", ["none", "missing_newline", "multiple_lines", "wrong_base", "writable_mount"])
+def test_baked_base_reference_is_bounded_and_validated(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+
+    base = next(
+        line.removeprefix("ARG SSHD_BASE=") for line in
+        (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text().splitlines()
+        if line.startswith("ARG SSHD_BASE=")
+    )
+    content = (base + "\n").encode()
+    if damage == "missing_newline":
+        content = content.rstrip()
+    elif damage == "multiple_lines":
+        content += b"other\n"
+    elif damage == "wrong_base":
+        content = b"example.invalid/verifier@sha256:" + b"a" * 64 + b"\n"
+    path = tmp_path / "base-reference"
+    path.write_bytes(content)
+    monkeypatch.setattr(image, "_trusted", lambda observed: None if observed == path else pytest.fail("wrong input"))
+    monkeypatch.setattr(editable.os, "statvfs", lambda _p: SimpleNamespace(
+        f_flag=0 if damage == "writable_mount" else editable.os.ST_RDONLY,
+    ))
+    if damage == "none":
+        assert editable._read_baked_base_reference(tmp_path) == base
+    else:
+        with pytest.raises(ValueError):
+            editable._read_baked_base_reference(tmp_path)
 
 
 @pytest.mark.parametrize("stage", ["image_inputs", "artifact_receipt", "offline_install"])

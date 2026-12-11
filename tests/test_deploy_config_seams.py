@@ -2204,6 +2204,90 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
             assert exact_tag not in smoke
         assert "manifest unknown" in smoke
 
+    @pytest.mark.parametrize("mode,exit_code,removed", [
+        ("ok", 0, ["a", "b"]),
+        ("early_cleanup", 0, ["a", "b"]),
+        ("cleanup_failed", 1, ["a", "b", "a"]),
+        ("cancel", 143, ["a", "b"]),
+        ("second_failed", 19, ["a"]),
+        ("invalid_id", 1, ["a"]),
+        ("changed_command", 1, []),
+    ])
+    def test_pre_push_smoke_owns_exact_ids_and_bounds_orphan_lifetime(
+        self, tmp_path, mode, exit_code, removed,
+    ):
+        wf = _load_workflow(CI_WORKFLOW_PATH)
+        smoke = next(
+            step["run"] for step in wf["jobs"]["build-and-push"]["steps"]
+            if step.get("name", "").startswith("Smoke-test built images")
+        )
+        # Execute the real creation/trap prefix with a fake Engine. It must
+        # not stop a name collision, remove volumes, or probe a foreign ID.
+        prefix = smoke.split("fail=false", 1)[0].replace("${{ github.run_id }}", "12345")
+        stub = r'''
+docker() {
+    case "$1 $2" in
+      "image inspect")
+        if [ "$MODE" = changed_command ]; then
+          printf '["different-entrypoint"] ["wrong"]\n'
+        elif [ "$4" != '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' ]; then
+          return 98
+        elif [ "$5" = "$CI_SMOKE_GW_IMAGE_ID" ]; then
+          printf 'null ["uvicorn","app.main:app","--host","0.0.0.0","--port","8085","--proxy-headers"]\n'
+        else
+          printf 'null ["python","scripts/mcp_streamable_http_serve.py"]\n'
+        fi
+        ;;
+      "run -d")
+        printf '%s\n' "$*" >> "$RUN_LOG"
+        [[ "$*" == *"--init --restart=no --entrypoint /usr/bin/timeout"* ]] || return 96
+        [[ "$*" == *"--signal=TERM --kill-after=15s 900s"* ]] || return 97
+        case "$4" in
+          ci-smoke-gateway-12345) printf '%064d\n' 0 | tr 0 a ;;
+          ci-smoke-mcp-12345)
+            case "$MODE" in
+              second_failed) return 19 ;;
+              invalid_id) echo "not-an-id" ;;
+              *) printf '%064d\n' 0 | tr 0 b ;;
+            esac ;;
+          *) return 95 ;;
+        esac
+        ;;
+      "rm -f")
+        [[ "$#" = 3 && "$3" =~ ^[ab]{64}$ ]] || return 94
+        printf '%s\n' "$3" >> "$REMOVE_LOG"
+        if [[ "$MODE" = cleanup_failed && "$3" =~ ^a{64}$ ]]; then return 21; fi
+        ;;
+      *) return 99 ;;
+    esac
+}
+'''
+        run_log, remove_log = tmp_path / "run", tmp_path / "removed"
+        env = {
+            "PATH": "/usr/bin:/bin", "MODE": mode,
+            "RUN_LOG": str(run_log), "REMOVE_LOG": str(remove_log),
+            "CI_SMOKE_GW_IMAGE_ID": "sha256:" + "1" * 64,
+            "CI_SMOKE_MCP_IMAGE_ID": "sha256:" + "2" * 64,
+            "CI_SMOKE_SSHD_IMAGE_ID": "sha256:" + "3" * 64,
+        }
+        finish = {
+            "cancel": '\nkill -TERM "$$"\n',
+            "early_cleanup": "\ncleanup\nexit 0\n",
+            "cleanup_failed": "\ncleanup\nexit 0\n",
+        }.get(mode, "\nexit 0\n")
+        result = subprocess.run(
+            ["bash", "-c", stub + prefix + finish], env=env,
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert result.returncode == exit_code, result.stdout + result.stderr
+        assert (remove_log.read_text().splitlines() if remove_log.exists() else []) == [
+            char * 64 for char in removed
+        ]
+        if mode == "changed_command":
+            assert not run_log.exists()
+        else:
+            assert len(run_log.read_text().splitlines()) == 2
+
     def test_pre_push_smoke_matches_application_memory_ceiling(self):
         """Standalone gateway/MCP smoke containers must stay within the
         production-class 1 GiB application ceiling instead of running
