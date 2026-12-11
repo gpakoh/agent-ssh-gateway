@@ -173,7 +173,8 @@ def test_ci_web_image_cold_start_keeps_http_readiness_gate():
     web = web.split('echo "Validating sshd executor image..."', 1)[0]
     assert "for _ in $(seq 1 30); do" in mcp
     assert "for _ in $(seq 1 90); do" in web
-    assert "docker inspect --format '{{.State.Running}}' \"$GW_NAME\"" in web
+    assert "docker inspect --format '{{.State.Running}}' \"$GW_ID\"" in web
+    assert "docker inspect --format '{{.State.Running}}' \"$GW_NAME\"" not in web
     assert "urllib.request.urlopen('http://localhost:8085/health', timeout=4)" in web
     assert 'if [ "$up" != "true" ]; then' in web
     assert "fail=true" in web

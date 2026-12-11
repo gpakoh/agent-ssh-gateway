@@ -593,6 +593,55 @@ registry promotion, or a claim of actual production storage savings.
 A production dispatcher must independently bind the immutable final
 image/graph and preserve these exact check semantics.
 
+## Opt-in candidate delivery bootstrap
+
+The existing isolated Docker verifier can now select this image-owned
+bootstrap before its normal locked dev sync. This is the delivery verifier
+used for required checks on candidate commits, not the primary SSH
+run_tests/run_mypy path. Admission requires an operator-configured immutable
+image reference (full OCI digest or exact local image ID), the fixed
+image-owned helper, and a narrow list of direct pytest/mypy/Ruff commands or
+the existing simple uv run --extra dev spelling. Mutable references, other
+extras, arbitrary commands and compound shell checks retain the old path.
+The helper independently checks read-only rootfs and exact baked dependency
+inputs, refuses source/configuration/interpreter overrides, and invokes
+the already qualified editable installer into the existing disposable
+checkout's .venv (no additional clone). The artifact receipt does not
+authorize selecting its own image. A graph non-match before installation
+returns 3; an artifact or installation failure is terminal (90), and the
+script emits the fixed wheelhouse bootstrap failure stage, never falling
+back to online sync. An ordinary image without the helper/artifact keeps
+the existing verifier behavior.
+
+After successful offline bootstrap, only the admitted check batch receives
+UV_NO_SYNC/UV_OFFLINE/UV_NO_CACHE/UV_NO_CONFIG and no interpreter downloads;
+the original check strings and normal per-check receipt frames are retained.
+The new qualification exercises the same fixed isolated Python launcher,
+the actual uv run --extra dev command spelling and the dependency graph
+before/after checks in the existing disposable image run. No producer
+layers or acquisition inputs are changed. This does not publish an image
+or enable the option in production; an independently approved immutable
+final registry digest and real delivery smoke are still required.
+
+PR #1181's first image CI (#31514) reproduced an image metadata denial
+before offline installation: read-only host stat of the exact observed
+image's baked inputs showed both pyproject.toml and uv.lock owned by
+root with mode 0606, with bytes matching the candidate. The consumer
+correctly rejects group/other-writable metadata even on the read-only
+mount. Normalize only unsafe input mode bits in a late build layer
+after both expensive wheel acquisition stages; do not rebuild or
+relax the producer/consumer trust contract. The launcher reports a
+closed stage/reason vocabulary on stderr, never raw exception text.
+The fixed image passed CI #31517 on the exact candidate (both modes,
+actual isolated launcher, six cached acquisition steps). The full unit
+matrix separately caught a repeated internal registry literal in the
+launcher. The same late layer now writes the actual SSHD_BASE build
+argument as a root-owned read-only base-reference file. The consumer
+validates its size, type, ancestry, mount and exact base digest against
+the artifact receipt; the receipt cannot invent its own base reference.
+The runtime Python code needs no duplicate registry address, and the
+public-hygiene guard remains unchanged. The new image must qualify again.
+
 ## Image-pinned lint-only fast path
 
 The primary SSH `run_ruff` path may now reuse the already installed,

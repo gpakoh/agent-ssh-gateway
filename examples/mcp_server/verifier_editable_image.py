@@ -31,6 +31,7 @@ from examples.mcp_server.verifier_wheelhouse import (
 )
 
 BUILD_ROOT = Path("/opt/mcp-verifier/editable-build")
+QUALIFIER_ROOT = Path("/opt/mcp-wheelhouse-qualifier")
 BUILD_PIN = b"setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2\n"
 BUILD_CONTRACT = {"requires": ["setuptools>=68.0"], "build-backend": "setuptools.build_meta"}
 PROJECT = "agent-ssh-gateway"
@@ -162,16 +163,24 @@ def _distribution_set(python: Path, env: dict[str, str], cwd: Path) -> list[str]
     ).decode().splitlines()
 
 
-def _verify_editable(python: Path, project: Path, env: dict[str, str], cwd: Path) -> None:
-    # Isolated mode and an unrelated cwd prevent a false positive via the
-    # source directory on sys.path. Check both PEP 610 and actual import.
+def _verify_editable(
+    python: Path, project: Path, env: dict[str, str], cwd: Path, *, import_package: bool = True,
+) -> None:
+    # Isolated mode and unrelated cwd exclude a false positive via sys.path.
+    # Production bootstrap inspects the binding without executing app code
+    # before the required checks. Only the trusted CI archive imports app.
+    probe = (
+        "import app; origin=app.__file__;"
+        if import_package else
+        "from importlib.util import find_spec; origin=find_spec('app').origin;"
+    )
     subprocess.run(
         [str(python), "-I", "-c",
-         "import app,importlib.metadata as m,json,sys; from pathlib import Path;"
+         "import importlib.metadata as m,json,sys; from pathlib import Path;"
          "root=Path(sys.argv[1]).resolve();"
          "d=json.loads(m.distribution('agent-ssh-gateway').read_text('direct_url.json'));"
          "assert d=={'url':root.as_uri(),'dir_info':{'editable':True}},d;"
-         "assert Path(app.__file__).resolve()==root/'app/__init__.py',app.__file__",
+         + probe + "assert Path(origin).resolve()==root/'app/__init__.py',origin",
          str(project)],
         cwd=cwd, env=env, check=True, timeout=30,
     )
@@ -193,14 +202,16 @@ def install_project_environment(
     if not all(os.statvfs(path).f_flag & os.ST_RDONLY for path in artifacts):
         raise ValueError("project environment install requires read-only artifact mounts")
     if (not project.is_absolute() or not scratch.is_absolute() or not destination.is_absolute()
-            or project.parent != scratch or destination.parent != scratch
+            or project.parent != scratch
+            or (destination.parent != scratch and not (install_project and destination == project / ".venv"))
             or project == destination or destination.exists() or destination.is_symlink()
             or scratch.is_symlink() or project.is_symlink()):
         raise ValueError("invalid private editable install paths")
     for directory in (scratch, project):
         owner = directory.lstat()
+        forbidden = 0o077 if directory == scratch else 0o022
         if (directory.resolve(strict=True) != directory or not stat.S_ISDIR(owner.st_mode)
-                or owner.st_uid != os.geteuid() or owner.st_mode & 0o077):
+                or owner.st_uid != os.geteuid() or owner.st_mode & forbidden):
             raise ValueError("editable install scratch must be private")
     if (project / ".venv").exists() or (project / ".venv").is_symlink():
         raise ValueError("editable source must not contain a project venv")
@@ -246,12 +257,171 @@ def install_project_environment(
         )
         if _distribution_set(python, env, scratch) != sorted([*expected, f"{PROJECT}=={version}"]):
             raise ValueError("editable install altered the locked runtime graph")
-        _verify_editable(python, project, env, scratch)
+        _verify_editable(python, project, env, scratch, import_package=False)
     subprocess.run([str(image.UV), "pip", "check", "--offline", "--no-cache", "--no-config",
                     "--python", str(python)], cwd=scratch, env=env, check=True, timeout=30)
     if cache.exists():
         raise ValueError("editable install created persistent uv cache")
     return contract, env
+
+
+class GraphNotAdmitted(ValueError):
+    """The candidate graph is not supported; no environment was installed."""
+
+
+_BOOTSTRAP_ERRORS = (
+    OSError, ValueError, TypeError, KeyError, AttributeError,
+    subprocess.SubprocessError, RecursionError,
+)
+_BOOTSTRAP_STAGES = {"image_inputs", "artifact_receipt", "offline_install", "unknown"}
+# Only exact, reviewed constant messages can refine CI diagnostics. Never
+# render arbitrary exceptions, paths, command arguments or installer output.
+_BOOTSTRAP_REASONS = {
+    "candidate bootstrap requires nonroot": "nonroot_required",
+    "candidate bootstrap requires read-only image inputs": "image_not_readonly",
+    "untrusted image input path": "input_path",
+    "untrusted image input metadata": "input_metadata",
+    "invalid image dependency input": "input_file",
+    "unstable image dependency input": "input_drift",
+    "not the supported Gateway dependency selection": "input_selection",
+    "untrusted image artifact ancestry": "artifact_ancestry",
+    "untrusted image artifact metadata": "artifact_metadata",
+    "untrusted image artifact links": "artifact_links",
+    "invalid candidate artifact receipt": "receipt_size",
+    "invalid baked base reference": "base_reference",
+    "baked base reference disagrees with receipt": "base_digest",
+    "invalid image receipt schema": "receipt_schema",
+    "image wheelhouse identity mismatch": "artifact_identity",
+    "image wheelhouse index mismatch": "artifact_index",
+    "invalid private editable install paths": "private_paths",
+    "editable install scratch must be private": "private_modes",
+    "editable source must not contain a project venv": "existing_venv",
+    "project environment install requires read-only artifact mounts": "artifact_not_readonly",
+    "editable graph mismatch": "graph_mismatch",
+    "unsupported editable build-system contract": "build_contract",
+    "unsupported editable project metadata": "project_metadata",
+    "editable backend manifest mismatch": "backend_manifest",
+    "unexpected editable backend wheel": "backend_wheel",
+    "wheelhouse index digest mismatch": "install_index",
+}
+
+
+class CandidateBootstrapFailure(ValueError):
+    """Carry a closed diagnostic vocabulary without exposing cause text."""
+
+    def __init__(self, stage: str) -> None:
+        self.stage = stage if stage in _BOOTSTRAP_STAGES else "unknown"
+        super().__init__(self.stage)
+
+
+@contextmanager
+def _bootstrap_stage(stage: str) -> Iterator[None]:
+    try:
+        yield
+    except _BOOTSTRAP_ERRORS as exc:
+        raise CandidateBootstrapFailure(stage) from exc
+
+
+def _baked_image_inputs(qualifier: Path) -> tuple[str, str]:
+    if not os.statvfs(qualifier).f_flag & os.ST_RDONLY:
+        raise ValueError("candidate bootstrap requires read-only image inputs")
+    if qualifier.resolve(strict=True) != qualifier:
+        raise ValueError("untrusted image input path")
+    for path in (qualifier, *qualifier.parents, qualifier / "pyproject.toml", qualifier / "uv.lock"):
+        info = path.lstat()
+        expected_type = stat.S_ISREG if path.parent == qualifier else stat.S_ISDIR
+        if not expected_type(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("untrusted image input metadata")
+    return image._inputs(qualifier)
+
+
+def _read_baked_base_reference(qualifier: Path) -> str:
+    """Read the actual build input from the independently pinned image."""
+    path = qualifier / "base-reference"
+    image._trusted(path)
+    if not os.statvfs(path).f_flag & os.ST_RDONLY or not 0 < path.stat().st_size <= 512:
+        raise ValueError("invalid baked base reference")
+    content = path.read_bytes()
+    if not content.endswith(b"\n") or content.count(b"\n") != 1:
+        raise ValueError("invalid baked base reference")
+    reference = content[:-1].decode("ascii")
+    image._base_digest(reference)
+    return reference
+
+
+def bootstrap_candidate_environment(
+    project: Path, *, qualifier: Path = QUALIFIER_ROOT,
+    root: Path = image.ROOT, build_root: Path = BUILD_ROOT,
+) -> tuple[str, dict[str, str]]:
+    """Admit one exact graph in the trusted disposable candidate verifier.
+
+    The caller independently selects the immutable image; baked inputs and
+    receipt are not authority for selecting an image. No mutable shared venv,
+    network retry or source-copy creation happens here.
+    """
+    with _bootstrap_stage("image_inputs"):
+        if os.geteuid() == 0:
+            raise ValueError("candidate bootstrap requires nonroot")
+        baked = _baked_image_inputs(qualifier)
+    # Never ignore caller-selected uv configuration. No mutation before
+    # classifying a graph or configuration mismatch.
+    if any(name.startswith("UV_") for name in os.environ):
+        raise GraphNotAdmitted("unsupported uv environment")
+    try:
+        _require_no_source_overrides(project)
+        for directory in (project, *project.parents):
+            names: tuple[str, ...] = (".python-version", ".python-versions", "uv.toml")
+            if directory != project:
+                names += ("pyproject.toml",)
+            for name in names:
+                path = directory / name
+                if path.exists() or path.is_symlink():
+                    raise GraphNotAdmitted("unsupported interpreter or uv selection")
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        for path in (config_home / "uv" / "uv.toml", Path("/etc/uv/uv.toml")):
+            if path.exists() or path.is_symlink():
+                raise GraphNotAdmitted("unsupported inherited uv configuration")
+        if image._inputs(project) != baked:
+            raise GraphNotAdmitted("candidate dependency graph mismatch")
+    except (OSError, ValueError, UnicodeError, TypeError, AttributeError, RecursionError) as exc:
+        raise GraphNotAdmitted("candidate dependency graph not admitted") from exc
+    # The source matches the baked graph. From here on every failure is
+    # terminal; only a pre-install graph non-match permits normal uv sync.
+    with _bootstrap_stage("artifact_receipt"):
+        receipt = root / "receipt.json"
+        image._trusted(receipt)
+        if not 0 < receipt.stat().st_size <= 16 * 1024:
+            raise ValueError("invalid candidate artifact receipt")
+        record = json.loads(receipt.read_bytes())
+        base = _read_baked_base_reference(qualifier)
+        if image._base_digest(base) != record["identity"]["base_image_sha256"]:
+            raise ValueError("baked base reference disagrees with receipt")
+    with _bootstrap_stage("offline_install"):
+        key, env = install_project_environment(
+            project, project / ".venv", project.parent, base=base, install_project=True,
+            root=root, build_root=build_root,
+        )
+    env.update(UV_NO_SYNC="1", UV_OFFLINE="1", UV_NO_CACHE="1", UV_NO_CONFIG="1")
+    return key, env
+
+
+def candidate_bootstrap_main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        return 90
+    try:
+        key, _env = bootstrap_candidate_environment(Path(argv[0]))
+    except GraphNotAdmitted:
+        return 3
+    except CandidateBootstrapFailure as exc:
+        cause = exc.__cause__
+        reason = _BOOTSTRAP_REASONS.get(str(cause), "unknown") if type(cause) is ValueError else "unknown"
+        print(f"WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage={exc.stage} reason={reason}", file=sys.stderr)
+        return 90
+    except _BOOTSTRAP_ERRORS:
+        print("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown", file=sys.stderr)
+        return 90
+    print(f"WHEELHOUSE_CANDIDATE_BOOTSTRAP key={key}")
+    return 0
 
 
 @contextmanager
@@ -288,21 +458,58 @@ def _qualify_mode(
     project: Path, scratch: Path, before: dict[str, str], base: str, *, install_project: bool,
 ) -> None:
     started = time.monotonic()
-    destination = scratch / ("editable-env" if install_project else "dependency-env")
-    key, env = install_project_environment(
-        project, destination, scratch, base=base, install_project=install_project,
-    )
+    if install_project:
+        destination = project / ".venv"
+        # Run the same isolated fixed image entry point as the candidate
+        # dispatcher. A direct function call would not qualify -I/-S imports.
+        launch_env = {"PATH": os.defpath, "HOME": str(scratch), "NO_COLOR": "1"}
+        observed = subprocess.check_output(
+            [str(image.PYTHON), "-I", "-S", "-B", "-c",
+             "import sys; sys.path.insert(0, '/opt/mcp-wheelhouse-qualifier'); "
+             "from examples.mcp_server.verifier_editable_image import candidate_bootstrap_main; "
+             "raise SystemExit(candidate_bootstrap_main(sys.argv[1:]))",
+             str(project)],
+            cwd=scratch, env=launch_env, timeout=240, text=True,
+        )
+        match = re.fullmatch(r"WHEELHOUSE_CANDIDATE_BOOTSTRAP key=([a-f0-9]{64})\n", observed)
+        if match is None:
+            # uv emits its normal installer diagnostics to stderr. Do not
+            # accept an arbitrary stdout token as the bootstrap identity.
+            raise ValueError("invalid candidate bootstrap evidence")
+        key = match.group(1)
+        home = scratch / ".venv-home"
+        env = {
+            "PATH": os.defpath, "HOME": str(home), "XDG_CACHE_HOME": str(home),
+            "UV_CACHE_DIR": str(scratch / ".venv-cache"), "UV_OFFLINE": "1",
+            "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", "UV_NO_SYNC": "1",
+            "UV_PYTHON_DOWNLOADS": "never", "NO_COLOR": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        print("WHEELHOUSE_CANDIDATE_DISPATCH: isolated_bootstrap=verified")
+    else:
+        destination = scratch / "dependency-env"
+        key, env = install_project_environment(
+            project, destination, scratch, base=base, install_project=False,
+        )
     install_ms = int((time.monotonic() - started) * 1000)
+    installed_before = _distribution_set(destination / "bin/python3", env, scratch)
     # Match the primary verifier's all-extras/no-sync invocation. The
     # archive includes tests/__init__.py for real source import semantics.
-    run = [str(image.UV), "run", "--frozen", "--all-extras", "--no-sync",
-           "--offline", "--no-config", "--no-cache", "--directory", str(project), "--"]
+    if install_project:
+        # Exercise the actual candidate check spelling with the dispatcher's
+        # offline/no-sync environment, not rewritten check arguments.
+        run = [str(image.UV), "run", "--extra", "dev"]
+    else:
+        run = [str(image.UV), "run", "--frozen", "--all-extras", "--no-sync",
+               "--offline", "--no-config", "--no-cache", "--directory", str(project), "--"]
     subprocess.run([*run, "pytest", "-q", "-p", "no:cacheprovider", *TESTS],
                    cwd=project, env=env, check=True, timeout=120)
     mypy_cache = scratch / f"{destination.name}-mypy-cache"
     subprocess.run([*run, "mypy", "--no-incremental", "--cache-dir", str(mypy_cache), *TYPE_TARGETS],
                    cwd=project, env=env, check=True, timeout=120)
     _source_unchanged(project, before)
+    if _distribution_set(destination / "bin/python3", env, scratch) != installed_before:
+        raise ValueError("check invocation changed the installed dependency graph")
     if install_project:
         _verify_editable(destination / "bin/python3", project, env, scratch)
     else:
@@ -317,10 +524,12 @@ def _qualify_mode(
         }
         if after != set(before):
             raise ValueError("dependency-only mode created source files")
-    if Path(env["UV_CACHE_DIR"]).exists() or (project / ".venv").exists():
+    if Path(env["UV_CACHE_DIR"]).exists() or (not install_project and (project / ".venv").exists()):
         raise ValueError("unexpected persistent cache or project venv")
     allocated = sum(p.lstat().st_blocks * 512 for p in (destination, *destination.rglob("*")))
     shutil.rmtree(destination)
+    if (project / ".venv").exists():
+        raise ValueError("temporary project environment remains")
     shutil.rmtree(env["HOME"])
     if mypy_cache.exists():
         shutil.rmtree(mypy_cache)

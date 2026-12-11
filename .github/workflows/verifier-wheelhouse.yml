@@ -7,6 +7,8 @@ on:
       - 'examples/mcp_server/verifier_wheelhouse.py'
       - 'examples/mcp_server/verifier_wheelhouse_image.py'
       - 'examples/mcp_server/verifier_editable_image.py'
+      - 'examples/mcp_server/candidate_verifier.py'
+      - 'tests/test_candidate_verifier_project_venv_path.py'
       - 'pyproject.toml'
       - 'uv.lock'
   workflow_dispatch:

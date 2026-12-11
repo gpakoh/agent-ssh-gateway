@@ -152,6 +152,10 @@ def test_editable_image_gate_is_offline_exact_source_and_isolated():
     dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
     assert "--no-cache-dir --no-deps --only-binary=:all: --require-hashes" in dockerfile
     assert "COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py" in dockerfile
+    assert dockerfile.index("publish /opt/mcp-wheelhouse-qualifier") < dockerfile.index("chmod go-w")
+    assert dockerfile.index("download \\") < dockerfile.index("chmod go-w")
+    assert 'printf \'%s\\n\' "$SSHD_BASE" > base-reference' in dockerfile
+    assert "chmod 0444 base-reference" in dockerfile
     assert "COPY app" not in dockerfile
     assert "COPY tests" not in dockerfile
 
@@ -199,9 +203,9 @@ def test_install_modes_keep_exact_runtime_graph(tmp_path, monkeypatch, install_p
     def distribution(*_a):
         return observed.pop(0)
 
-    def verify(*_a):
+    def verify(*_a, import_package=True):
         calls.append("editable-verified")
-        assert install_project
+        assert install_project and not import_package
 
     monkeypatch.setattr(editable, "_build_metadata", metadata)
     monkeypatch.setattr(editable, "read_build_artifact", backend)
@@ -251,6 +255,192 @@ def test_read_only_checkout_restores_original_modes_on_failure(tmp_path):
     assert [stat.S_IMODE(path.stat().st_mode) for path in paths] == before
     assert content.read_bytes() == b"pass\n"
     assert not (nested / "new.py").exists()
+
+
+@pytest.mark.parametrize("damage", ["none", "graph", "uv_env", "python_version", "corrupt", "base_mismatch"])
+def test_candidate_bootstrap_matches_baked_graph_before_install(tmp_path, monkeypatch, damage):
+    project = tmp_path / "source"
+    project.mkdir(mode=0o700)
+    for name in ("pyproject.toml", "uv.lock"):
+        (project / name).write_bytes((ROOT / name).read_bytes())
+    baked = image._inputs(project)
+    for name in tuple(os.environ):
+        if name.startswith("UV_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(editable, "_baked_image_inputs", lambda _path: baked)
+    root = tmp_path / "artifact"
+    root.mkdir()
+    (root / "receipt.json").write_text(
+        '{"identity":{"base_image_sha256":"' + "b" * 64 + '"}}'
+    )
+    monkeypatch.setattr(image, "_trusted", lambda _path: None)
+    baked_base = next(
+        line.removeprefix("ARG SSHD_BASE=") for line in
+        (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text().splitlines()
+        if line.startswith("ARG SSHD_BASE=")
+    ).split("@sha256:")[0] + "@sha256:" + ("c" if damage == "base_mismatch" else "b") * 64
+    monkeypatch.setattr(editable, "_read_baked_base_reference", lambda _path: baked_base)
+    if damage == "graph":
+        with (project / "pyproject.toml").open("a") as stream:
+            stream.write("\n# changed inputs\n")
+    elif damage == "uv_env":
+        monkeypatch.setenv("UV_PYTHON", "3.11")
+    elif damage == "python_version":
+        (project / ".python-version").write_text("3.11\n")
+    calls = []
+
+    def install(source, destination, scratch, **kwargs):
+        calls.append(destination)
+        assert source == project and destination == project / ".venv"
+        assert scratch == tmp_path and kwargs["install_project"]
+        assert kwargs["base"].endswith("@sha256:" + "b" * 64)
+        if damage == "corrupt":
+            raise ValueError("artifact failed integrity")
+        return "a" * 64, {}
+
+    monkeypatch.setattr(editable, "install_project_environment", install)
+    if damage in {"graph", "uv_env", "python_version"}:
+        with pytest.raises(editable.GraphNotAdmitted):
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert not calls
+    elif damage == "base_mismatch":
+        with pytest.raises(editable.CandidateBootstrapFailure) as caught:
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert caught.value.stage == "artifact_receipt"
+        assert not calls
+    elif damage == "corrupt":
+        with pytest.raises(editable.CandidateBootstrapFailure) as caught:
+            editable.bootstrap_candidate_environment(project, root=root)
+        assert caught.value.stage == "offline_install"
+        assert str(caught.value.__cause__) == "artifact failed integrity"
+        assert calls == [project / ".venv"]
+    else:
+        key, env = editable.bootstrap_candidate_environment(project, root=root)
+        assert key == "a" * 64
+        assert env["UV_NO_SYNC"] == env["UV_OFFLINE"] == "1"
+        assert calls == [project / ".venv"]
+
+
+@pytest.mark.parametrize("damage", ["none", "missing_newline", "multiple_lines", "wrong_base", "writable_mount"])
+def test_baked_base_reference_is_bounded_and_validated(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+
+    base = next(
+        line.removeprefix("ARG SSHD_BASE=") for line in
+        (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text().splitlines()
+        if line.startswith("ARG SSHD_BASE=")
+    )
+    content = (base + "\n").encode()
+    if damage == "missing_newline":
+        content = content.rstrip()
+    elif damage == "multiple_lines":
+        content += b"other\n"
+    elif damage == "wrong_base":
+        content = b"example.invalid/verifier@sha256:" + b"a" * 64 + b"\n"
+    path = tmp_path / "base-reference"
+    path.write_bytes(content)
+    monkeypatch.setattr(image, "_trusted", lambda observed: None if observed == path else pytest.fail("wrong input"))
+    monkeypatch.setattr(editable.os, "statvfs", lambda _p: SimpleNamespace(
+        f_flag=0 if damage == "writable_mount" else editable.os.ST_RDONLY,
+    ))
+    if damage == "none":
+        assert editable._read_baked_base_reference(tmp_path) == base
+    else:
+        with pytest.raises(ValueError):
+            editable._read_baked_base_reference(tmp_path)
+
+
+@pytest.mark.parametrize("stage", ["image_inputs", "artifact_receipt", "offline_install"])
+def test_candidate_bootstrap_preserves_fixed_failure_stage(tmp_path, monkeypatch, capsys, stage):
+    secret = "untrusted diagnostic /private/secret"
+    def fail(_project):
+        raise editable.CandidateBootstrapFailure(stage) from ValueError(secret)
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", fail)
+    assert editable.candidate_bootstrap_main([str(tmp_path)]) == 90
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage={stage} reason=unknown\n"
+    assert secret not in captured.err
+
+
+def test_candidate_bootstrap_fixed_image_metadata_reason(tmp_path, monkeypatch, capsys):
+    def fail(_project):
+        with editable._bootstrap_stage("image_inputs"):
+            raise ValueError("untrusted image input metadata")
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", fail)
+    assert editable.candidate_bootstrap_main([str(tmp_path)]) == 90
+    assert capsys.readouterr().err == (
+        "WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=image_inputs reason=input_metadata\n"
+    )
+
+
+@pytest.mark.parametrize("damage", ["none", "writable_input", "runner_mode_0606", "wrong_owner", "symlink", "mutable_mount"])
+def test_baked_image_input_authority_is_checked_not_mocked(monkeypatch, damage):
+    from types import SimpleNamespace
+
+    qualifier = Path("/opt/mcp-wheelhouse-qualifier")
+    directories = {qualifier, *qualifier.parents}
+    files = {qualifier / "pyproject.toml", qualifier / "uv.lock"}
+    observed = []
+
+    def info(path):
+        assert path in directories | files
+        mode = (stat.S_IFDIR | 0o755) if path in directories else (stat.S_IFREG | 0o644)
+        uid = 0
+        if path == qualifier / "uv.lock":
+            if damage == "writable_input":
+                mode |= 0o020
+            elif damage == "runner_mode_0606":
+                mode = stat.S_IFREG | 0o606
+            elif damage == "wrong_owner":
+                uid = 1000
+            elif damage == "symlink":
+                mode = stat.S_IFLNK | 0o777
+        return SimpleNamespace(st_mode=mode, st_uid=uid)
+
+    monkeypatch.setattr(Path, "lstat", info)
+    monkeypatch.setattr(Path, "resolve", lambda path, **_kw: path)
+    monkeypatch.setattr(editable.os, "statvfs", lambda _path: SimpleNamespace(
+        f_flag=0 if damage == "mutable_mount" else editable.os.ST_RDONLY,
+    ))
+
+    def inputs(path):
+        observed.append(path)
+        return ("a" * 64, "b" * 64)
+
+    monkeypatch.setattr(image, "_inputs", inputs)
+    if damage == "none":
+        assert editable._baked_image_inputs(qualifier) == ("a" * 64, "b" * 64)
+        assert observed == [qualifier]
+    else:
+        with pytest.raises(ValueError):
+            editable._baked_image_inputs(qualifier)
+        assert not observed
+
+
+@pytest.mark.parametrize("outcome", ["match", "mismatch", "corrupt", "install_failure"])
+def test_candidate_bootstrap_exit_contract(monkeypatch, capsys, tmp_path, outcome):
+    import subprocess
+
+    def bootstrap(project):
+        assert project == tmp_path
+        if outcome == "mismatch":
+            raise editable.GraphNotAdmitted("different graph")
+        if outcome == "corrupt":
+            raise ValueError("broken artifact")
+        if outcome == "install_failure":
+            raise subprocess.CalledProcessError(3, ["uv", "pip", "install"])
+        return "a" * 64, {}
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", bootstrap)
+    rc = editable.candidate_bootstrap_main([str(tmp_path)])
+    assert rc == {"match": 0, "mismatch": 3, "corrupt": 90, "install_failure": 90}[outcome]
+    captured = capsys.readouterr()
+    assert captured.out == ("WHEELHOUSE_CANDIDATE_BOOTSTRAP key=" + "a" * 64 + "\n" if outcome == "match" else "")
+    assert captured.err == ("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown\n" if rc == 90 else "")
 
 
 def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
