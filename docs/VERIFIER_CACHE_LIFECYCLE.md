@@ -91,9 +91,14 @@ complete, the candidate directory and both registry entries are absent,
 and the trusted remote definitively reports that preservation ref absent.
 The exact recorded HEAD must be an ancestor of a freshly observed
 protected remote default HEAD using the existing canonical source Git
-objects, with no shallow history, grafts, or replacement refs. No fetch,
-branch creation or clone is performed by the proof. If those objects
-are unavailable, use the existing exact trusted fetch separately.
+objects, with grafts and replacement refs refused and commit-graph
+acceleration disabled. A shallow boundary may hide ancestry but cannot
+create a positive path; accept only actual successful merge-base
+--is-ancestor, including a shallow checkout where the path is present.
+Missing objects or a path cut by a shallow boundary fail closed.
+Full history is still required for the separate equivalent-merge
+contract. No fetch, branch creation or clone is performed by this proof.
+If needed, use the existing exact trusted fetch separately.
 
 The default identity and archive absence are observed again after the
 existing reference/audit guard; any drift, restored candidate or registry

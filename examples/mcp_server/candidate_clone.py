@@ -1569,6 +1569,10 @@ def _equivalent_git(root: Path, args: list[str], operation: str) -> str:
 def _require_complete_history(root: Path) -> None:
     if _equivalent_git(root, ["rev-parse", "--is-shallow-repository"], "inspect equivalent history") != "false":
         raise _fail("CHECK_FAILED", "equivalent merge proof requires complete Git history")
+    _require_unaltered_history(root)
+
+
+def _require_unaltered_history(root: Path) -> None:
     grafts = Path(_equivalent_git(root, ["rev-parse", "--git-path", "info/grafts"], "inspect Git graft path"))
     if not grafts.is_absolute():
         grafts = root / grafts
@@ -1596,7 +1600,10 @@ def _prove_retired_preservation(
         or not re.fullmatch(r"[0-9a-f]{40}", observed.sha)
     ):
         raise _fail("CHECK_FAILED", "retired preservation default history is unproven", retryable=True)
-    _require_complete_history(source_root)
+    # A shallow boundary only removes parent edges. Positive reachability
+    # through the remaining real commit graph is sufficient; a missing
+    # path or object is still a failure. Never permit grafts or replacements.
+    _require_unaltered_history(source_root)
     try:
         _equivalent_git(
             source_root, ["merge-base", "--is-ancestor", expected_head_sha, observed.sha],
