@@ -282,7 +282,7 @@ def _verifier_fixture(root, tmp_path, monkeypatch):
     "missing-object", "default-unknown", "default-unprotected", "graft",
     "replacement", "default-drift", "archive-reappears", "delivery-reappears",
     "guard", "busy", "candidate-reappears", "registry-reappears",
-    "pending", "wrong-identity", "shallow", "late-managed-task",
+    "pending", "wrong-identity", "shallow", "shallow-positive", "late-managed-task",
 ])
 def test_retired_preservation_only_reclaims_completed_cache(
     registry_fixture, monkeypatch, tmp_path, blocker,
@@ -317,8 +317,10 @@ def test_retired_preservation_only_reclaims_completed_cache(
     elif blocker == "not-ancestor":
         _git(source, "checkout", "--orphan", "unrelated")
         state["default"] = _commit(source, "unrelated root")
-    elif blocker == "shallow":
-        (source / ".git" / "shallow").write_text(new_head + "\n")
+    elif blocker in {"shallow", "shallow-positive"}:
+        boundary = new_head if blocker == "shallow" else base
+        (source / ".git" / "shallow").write_text(boundary + "\n")
+        assert _git(source, "rev-parse", "--is-shallow-repository") == "true"
     elif blocker == "graft":
         (source / ".git" / "info" / "grafts").write_text(base + "\n")
     elif blocker == "replacement":
@@ -385,7 +387,7 @@ def test_retired_preservation_only_reclaims_completed_cache(
     if blocker != "no-observer":
         kwargs["retired_preservation_observer"] = evidence.append
     before = path.read_bytes()
-    if blocker == "none":
+    if blocker in {"none", "shallow-positive"}:
         result = candidate_cleanup(*args, **kwargs)
         assert result.already_cleaned and not result.registry_removed and not result.directory_removed
         assert result.retired_preservation == evidence[0]
