@@ -490,12 +490,6 @@ projects:
     description: "Clean detached master worktree for direct-master policy and delivery-contract fixes"
     tags: ["agent-ssh-gateway", "master-direct", "temporary"]
 
-  engineering-supervisor-service-deploy-3efd3ff-20260904:
-    root: "engineering-supervisor-service-deploy-3efd3ff-20260904T1646"
-    type: "python-service"
-    description: "Temporary deploy context for engineering-supervisor-service 3efd3ff"
-    tags: ["engineering-supervisor-service", "deploy", "temporary"]
-
   kojo-docs-readiness-baseline-20260904:
     root: "quart-platform/.supervisor-workspaces/kojo-docs-readiness-baseline-20260904"
     parent: quart-platform
