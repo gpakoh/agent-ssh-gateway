@@ -1481,6 +1481,8 @@ jobs:
         # PR run, which never pushes anything, so a PR run doesn't even
         # need the shared registry credential available to it.
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           bash scripts/ci-registry-token-stream.sh | bash scripts/ci-docker-login-retry.sh "$REGISTRY" gpakoh
@@ -1830,6 +1832,8 @@ jobs:
         # helper failure can never be masked by a successful docker-login.
         # Without explicit shell, act runs this job step under POSIX sh.
         shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           bash scripts/ci-registry-token-stream.sh | bash scripts/ci-docker-login-retry.sh "$REGISTRY" gpakoh
@@ -1874,6 +1878,8 @@ jobs:
             < "$auth_config"
       - name: Provision approved Actions secret source volume
         shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           source_volume="${MCP_ACTIONS_SECRET_SOURCE_VOLUME:?MCP_ACTIONS_SECRET_SOURCE_VOLUME must be set}"
