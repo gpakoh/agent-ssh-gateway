@@ -93,7 +93,7 @@ its own serialized release run. The manual path is disabled on GitHub-hosted
 infrastructure, and PR runs never receive registry publishing authority.
 
 With Gateway's `gitea_dispatch_workflow` tool, select the registered repository,
-`.github/workflows/ci.yml`, ref `master`, the current
+`.github/workflows/ci.yml`, ref `refs/heads/master`, the current
 `expected_ref_sha`, and inputs `{"expected_sha":"<same master SHA>"}`.
 Use a unique operation key and a clear reason. Validate using dry_run first,
 then dispatch the same reviewed request. A dispatch receipt is not a successful
