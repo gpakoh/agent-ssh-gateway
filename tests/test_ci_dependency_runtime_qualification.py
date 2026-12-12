@@ -427,3 +427,76 @@ def test_root_volume_write_probe_rejects_actual_writable_path(tmp_path):
     with pytest.raises(ValueError, match="accepted a write"):
         q.probe_readonly_volume(tmp_path)
     assert (tmp_path / ".ci-runtime-write-probe").is_file()
+
+
+def _editable_manifest(source):
+    (source / "pyproject.toml").write_text(
+        '[project]\nname = "agent-ssh-gateway"\nversion = "0.1.61a0"\n'
+        '[build-system]\nrequires = ["setuptools>=68.0"]\n'
+        'build-backend = "setuptools.build_meta"\n'
+    )
+
+
+def test_editable_contract_matches_existing_backend_pin(tmp_path):
+    _editable_manifest(tmp_path)
+    assert q.editable_version(tmp_path) == "0.1.61a0"
+    from examples.mcp_server import verifier_editable_image as editable
+    assert q.BACKEND_HASH in editable.BUILD_PIN.decode()
+    assert q.BUILD_CONTRACT == editable.BUILD_CONTRACT
+
+
+@pytest.mark.parametrize("override", ["uv.toml", "setup.py", "setup.cfg"])
+def test_editable_refuses_local_build_override(tmp_path, override):
+    _editable_manifest(tmp_path)
+    (tmp_path / override).symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="build override"):
+        q.editable_version(tmp_path)
+
+
+@pytest.mark.parametrize("extra", ['dynamic = ["version"]', '[project.scripts]\na = "app:main"'])
+def test_editable_refuses_unqualified_metadata(tmp_path, extra):
+    _editable_manifest(tmp_path)
+    f = tmp_path / "pyproject.toml"
+    f.write_text(f.read_text().replace("[build-system]", extra + "\n[build-system]"))
+    with pytest.raises(ValueError, match="project contract"):
+        q.editable_version(tmp_path)
+
+
+def test_editable_receipt_binds_backend(tmp_path):
+    (tmp_path / "uv.lock").write_text("lock")
+    _editable_manifest(tmp_path)
+    snapshot = {"sha256": "a" * 64}
+    before = q.volume_receipt(tmp_path, snapshot, q.PYTHON, q.BACKEND_HASH)
+    assert before != q.volume_receipt(tmp_path, snapshot, q.PYTHON)
+    assert before != q.volume_receipt(tmp_path, snapshot, q.PYTHON, "b" * 64)
+
+
+def test_shared_site_refuses_unprocessed_pth(tmp_path):
+    site = tmp_path / "lib/python3.11/site-packages"
+    site.mkdir(parents=True)
+    assert q.shared_site(tmp_path) == site
+    (site / "other.pth").write_text("import sys\n")
+    with pytest.raises(ValueError, match="requires .pth"):
+        q.shared_site(tmp_path)
+
+
+def test_private_environment_budget_and_symlink_not_followed(tmp_path, monkeypatch):
+    private = tmp_path / "private"
+    private.mkdir()
+    target = tmp_path / "large"
+    target.write_bytes(b"x" * 65536)
+    (private / "link").symlink_to(target)
+    assert q.private_allocated(private) < target.stat().st_blocks * 512
+    (private / "file").write_bytes(b"x" * 8192)
+    monkeypatch.setattr(q, "PRIVATE_BUDGET", 4096)
+    with pytest.raises(ValueError, match="budget"):
+        q.private_allocated(private)
+
+
+def test_editable_native_workflow_uses_pinned_modes():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert 'git ls-tree "$GITHUB_SHA" -- uv.toml setup.py setup.cfg' in workflow
+    assert 'produce-editable | tee' in workflow
+    assert 'consume-editable "$consumer" "$receipt"' in workflow
+    assert "--network none" in workflow

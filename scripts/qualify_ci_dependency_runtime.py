@@ -19,6 +19,7 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import BinaryIO
 
@@ -26,6 +27,11 @@ BASE = "sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7"
 PYTHON = Path("/opt/python311/bin/python")
 UV_VERSION = "0.13.7"
 VOLUME_STORE = Path("/ci-dependency-store")
+BACKEND_WHEEL = "setuptools-84.2.1-py3-none-any.whl"
+BACKEND_HASH = "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"
+PROJECT_NAME = "agent-ssh-gateway"
+BUILD_CONTRACT = {"requires": ["setuptools>=68.0"], "build-backend": "setuptools.build_meta"}
+PRIVATE_BUDGET = 8 * 1024**2
 CONSUMER_UIDS = (1001, 1002)
 TESTS = ("tests/test_build_info.py", "tests/test_circuit_breaker.py")
 SOURCE_FILES = frozenset(("pyproject.toml", "uv.lock", "README.md",
@@ -217,8 +223,172 @@ else:
 """
 
 
+def editable_version(source: Path) -> str:
+    """Same static build contract and backend pin as verifier_editable_image."""
+    for name in ("uv.toml", "setup.py", "setup.cfg"):
+        path = source / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("unsupported editable build override")
+    metadata = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    project = metadata.get("project")
+    if (metadata.get("build-system") != BUILD_CONTRACT or not isinstance(project, dict)
+            or project.get("name") != PROJECT_NAME or project.get("dynamic")
+            or any(key in project for key in ("scripts", "gui-scripts", "entry-points"))
+            or not isinstance(project.get("version"), str)):
+        raise ValueError("unsupported editable project contract")
+    return project["version"]
+
+
+def backend_digest(directory: Path) -> str:
+    root = directory.lstat()
+    if (not stat.S_ISDIR(root.st_mode) or root.st_uid != 0 or root.st_mode & 0o022
+            or {p.name for p in directory.iterdir()} != {BACKEND_WHEEL}):
+        raise ValueError("unexpected backend directory")
+    wheel = directory / BACKEND_WHEEL
+    st = wheel.lstat()
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022
+            or st.st_nlink != 1 or st.st_dev != root.st_dev or not 0 < st.st_size <= 4 * 1024**2):
+        raise ValueError("unsafe backend wheel")
+    with wheel.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if digest != BACKEND_HASH:
+        raise ValueError("backend wheel hash mismatch")
+    return digest
+
+
+def acquire_backend(root: Path, runtime: Path, directory: Path) -> str:
+    directory.mkdir()
+    requirements = root / "backend-requirements.txt"
+    requirements.write_text(f"setuptools==84.2.1 --hash=sha256:{BACKEND_HASH}\n")
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root),
+           "TMPDIR": str(root), "PIP_CONFIG_FILE": "/dev/null",
+           "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    _run([str(runtime / "bin/python"), "-B", "-m", "pip", "download",
+          "--no-cache-dir", "--only-binary=:all:", "--no-deps", "--require-hashes",
+          "--index-url", "https://pypi.org/simple", "--dest", str(directory),
+          "-r", str(requirements)], root, env, 120)
+    seal_runtime(directory)
+    return backend_digest(directory)
+
+
+def shared_site(runtime: Path) -> Path:
+    site = runtime / "lib/python3.11/site-packages"
+    if site.resolve(strict=True) != site or not site.is_dir():
+        raise ValueError("unexpected shared site path")
+    # Python does not recursively process .pth files in a directory added
+    # by a path-only .pth. Refuse that case instead of silently changing semantics.
+    if any(site.glob("*.pth")):
+        raise ValueError("shared site requires .pth processing")
+    return site
+
+
+DISTRIBUTIONS_PROBE = """
+import importlib.metadata as m
+import json
+import re
+pairs = [(re.sub(r'[-_.]+', '-', d.metadata['Name']).lower(), d.version)
+         for d in m.distributions()]
+assert len({name for name, _ in pairs}) == len(pairs), 'duplicate distributions'
+print(json.dumps(sorted(pairs)))
+"""
+
+
+def distribution_set(python: Path, cwd: Path, env: dict[str, str], uid: int) -> list[list[str]]:
+    result = subprocess.check_output(
+        [str(python), "-I", "-B", "-c", DISTRIBUTIONS_PROBE], cwd=cwd, env=env,
+        user=uid, group=uid, extra_groups=[], timeout=30)
+    value = json.loads(result)
+    if not isinstance(value, list):
+        raise ValueError("invalid distribution observation")
+    return value
+
+
+def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
+                     env: dict[str, str], label: str) -> Path:
+    version = editable_version(source)
+    site = shared_site(runtime)
+    if not os.statvfs(site).f_flag & os.ST_RDONLY or not os.statvfs(backend).f_flag & os.ST_RDONLY:
+        raise ValueError("editable requires read-only artifacts")
+    backend_digest(backend)
+    private = source / ".venv"
+    home = Path(env["HOME"])
+    uv = shutil.which("uv")
+    if not uv or subprocess.check_output([uv, "--version"], text=True, timeout=10).split()[:2] != ["uv", UV_VERSION]:
+        raise ValueError("unexpected editable uv toolchain")
+    if private.exists() or private.is_symlink():
+        raise ValueError("private environment already exists")
+    baseline = distribution_set(runtime / "bin/python", home, env, uid)
+    if not baseline or any(pair[0] == PROJECT_NAME for pair in baseline):
+        raise ValueError("shared environment contains project or is empty")
+    offline = dict(env, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+                   UV_NO_PROGRESS="1", UV_CACHE_DIR=str(home / "uv-cache"))
+    _run([str(PYTHON), "-B", "-m", "venv", "--without-pip", str(private)],
+         home, offline, 60, consumer_uid=uid)
+    python = private / "bin/python"
+    _run([uv, "pip", "install", "--offline", "--no-cache", "--no-config",
+          "--no-index", "--no-deps", "--link-mode", "copy", "--find-links",
+          str(backend), "--python", str(python), "--editable", str(source)],
+         home, offline, 120, consumer_uid=uid)
+    # This file is created by the consumer, not by the root orchestrator.
+    # No executable .pth content and no dependency tree copying.
+    _run([str(python), "-I", "-B", "-c",
+          "import pathlib,sys,sysconfig; p=pathlib.Path(sysconfig.get_path('purelib'));"
+          "assert p.is_relative_to(sys.prefix);"
+          "assert pathlib.Path(sys.argv[1]).is_absolute();"
+          "f=p/'_gateway_shared_runtime.pth';"
+          "f.open('x',encoding='utf-8').write(sys.argv[1]+'\\n')", str(site)],
+         home, offline, 30, consumer_uid=uid)
+    expected = sorted([*baseline, [PROJECT_NAME, version]])
+    if distribution_set(python, home, offline, uid) != expected:
+        raise ValueError("private editable distribution set differs")
+    probe = """
+import importlib.metadata as m
+import json
+import pathlib
+import sys
+import app
+import pytest
+from app.version import get_package_version
+from app._ci_runtime_qualification_marker import IDENTITY
+source, runtime, private = map(pathlib.Path, sys.argv[1:4])
+version, label = sys.argv[4:]
+d = m.distribution('agent-ssh-gateway')
+assert d.version == version == get_package_version()
+assert json.loads(d.read_text('direct_url.json')) == {'url': source.as_uri(), 'dir_info': {'editable': True}}
+assert pathlib.Path(d.locate_file('')).is_relative_to(private)
+assert pathlib.Path(app.__file__).resolve() == source / 'app/__init__.py'
+assert pathlib.Path(pytest.__file__).resolve().is_relative_to(runtime)
+assert sys.prefix == str(private) and IDENTITY == label
+print('CI_RUNTIME_EDITABLE_METADATA_PASS', label, version, flush=True)
+"""
+    _run([str(python), "-I", "-B", "-c", probe, str(source), str(runtime),
+          str(private), version, label], home, offline, 30, consumer_uid=uid)
+    return python
+
+
+def private_allocated(private: Path) -> int:
+    total = count = 0
+    pending = [private]
+    while pending:
+        path = pending.pop()
+        st = path.lstat()
+        count += 1
+        total += st.st_blocks * 512
+        if total > PRIVATE_BUDGET or count > 2000:
+            raise ValueError("private editable environment budget exceeded")
+        if stat.S_ISDIR(st.st_mode):
+            pending.extend(path.iterdir())
+        elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            raise ValueError("unexpected private editable entry")
+    return total
+
+
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
-              previous_source: Path | None, *, readonly: bool = False) -> None:
+              previous_source: Path | None, *, readonly: bool = False,
+              backend: Path | None = None) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
     # this consumer. No pip/uv invocation or writable dependency tree.
     marker = source / "app" / "_ci_runtime_qualification_marker.py"
@@ -283,9 +453,13 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
           str(uid), str(previous_source) if previous_source else "",
           "1" if readonly else "0"],
          source, env, 30, consumer_uid=uid)
+    if backend is not None:
+        python = str(private_editable(source, runtime, backend, uid, env, label))
     _run([python, "-B", "-m", "pytest", "-q", *TESTS],
          source, env, 120, consumer_uid=uid)
-    if (source / ".venv").exists():
+    if backend is not None:
+        print("CI_RUNTIME_PRIVATE_ALLOCATED_BYTES", label, private_allocated(source / ".venv"), flush=True)
+    elif (source / ".venv").exists():
         raise ValueError("consumer created a separate environment")
 
 
@@ -350,12 +524,16 @@ def probe_readonly_volume(store: Path) -> None:
         raise ValueError("runtime volume accepted a write")
 
 
-def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Path) -> str:
+def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Path,
+                   backend: str | None = None) -> str:
     payload = {"base": BASE, "interpreter": str(interpreter), "python": platform.python_version(),
                "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
                "uv": UV_VERSION, "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
                "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
                "snapshot": snapshot, "install_mode": "dependency-only-dev-no-build"}
+    if backend is not None:
+        payload["backend_sha256"] = backend
+        payload["install_mode"] = "shared-deps-private-editable"
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -363,12 +541,19 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
                  mounts: list[str], args: list[str]) -> None:
     store = VOLUME_STORE
     runtime = store / "runtime"
+    editable = mode in ("produce-editable", "consume-editable")
+    if editable:
+        mode = mode.removesuffix("-editable")
+        editable_version(source)
+    backend = store / "backend"
     volume_mount_check(store, mounts, readonly=mode == "consume")
     if mode == "produce":
         if args or any(store.iterdir()):
             raise ValueError("producer requires an empty private volume")
         before, sealed = produce_runtime(root, source, runtime, interpreter)
-        print("CI_RUNTIME_VOLUME_RECEIPT", volume_receipt(source, before, interpreter), flush=True)
+        build_hash = acquire_backend(root, runtime, backend) if editable else None
+        receipt = volume_receipt(source, before, interpreter, build_hash)
+        print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
         print(json.dumps({"result": "CI_RUNTIME_VOLUME_PRODUCED", "runtime": before,
                           "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
         return
@@ -381,16 +566,18 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
         raise ValueError("consumer network is not isolated")
     if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
         raise ValueError("consumer inherited proxy configuration")
-    if set(x.name for x in store.iterdir()) != {"runtime"}:
+    if set(x.name for x in store.iterdir()) != ({"runtime", "backend"} if editable else {"runtime"}):
         raise ValueError("unexpected volume entries")
     probe_readonly_volume(store)
     before = runtime_snapshot(runtime, interpreter=interpreter)
-    if volume_receipt(source, before, interpreter) != expected:
+    build_hash = backend_digest(backend) if editable else None
+    if volume_receipt(source, before, interpreter, build_hash) != expected:
         raise ValueError("producer receipt mismatch")
     _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
-              None, readonly=True)
+              None, readonly=True, backend=backend if editable else None)
     after = runtime_snapshot(runtime, interpreter=interpreter)
-    if after != before or volume_receipt(source, after, interpreter) != expected:
+    after_build = backend_digest(backend) if editable else None
+    if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
         raise ValueError("dependency runtime changed after isolated consumer")
     print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
