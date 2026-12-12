@@ -1442,3 +1442,137 @@ def test_publication_refuses_symlink_payload_before_marker(tmp_path):
     assert not (store / "publication.json").exists()
     assert (store / ".publication.pending").is_file()
     assert not list(outside.iterdir())
+
+
+def test_publication_consumer_lease_blocks_writer_and_releases(tmp_path):
+    key = "c" * 64
+    receipts = ("a" * 64, "b" * 64)
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path), lambda: receipts)
+    with q.publication_lease(tmp_path, key) as published:
+        assert published == receipts
+        q.probe_consumer_lease(tmp_path)
+        with q.publication_lease(tmp_path, key, timeout=0.1) as second:
+            assert second == receipts
+        with pytest.raises(TimeoutError, match="publication"):
+            q.publish_once(tmp_path, key, lambda: pytest.fail("unexpected build"),
+                           lambda: pytest.fail("writer admitted"), timeout=0.05)
+    assert q.reopen_publication(tmp_path, key, receipts, lambda: receipts,
+                                timeout=0.1) == receipts
+
+
+def test_publication_lease_releases_on_exception(tmp_path):
+    key = "c" * 64
+    receipts = ("a" * 64, "b" * 64)
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path), lambda: receipts)
+    with pytest.raises(RuntimeError, match="consumer failed"):
+        with q.publication_lease(tmp_path, key):
+            raise RuntimeError("consumer failed")
+    assert q.reopen_publication(tmp_path, key, receipts, lambda: receipts,
+                                timeout=0.1) == receipts
+
+
+def test_reopen_publication_is_read_only_on_miss_or_mismatch(tmp_path):
+    key = "c" * 64
+    receipts = ("a" * 64, "b" * 64)
+    with pytest.raises(ValueError, match="incomplete"):
+        q.reopen_publication(tmp_path, key, receipts, lambda: pytest.fail("observed miss"))
+    assert not list(tmp_path.iterdir())
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path), lambda: receipts)
+    marker = (tmp_path / "publication.json").read_bytes()
+    with pytest.raises(ValueError, match="receipt"):
+        q.reopen_publication(tmp_path, key, ("d" * 64, "b" * 64),
+                             lambda: pytest.fail("observed wrong receipt"))
+    with pytest.raises(ValueError, match="receipt"):
+        q.reopen_publication(tmp_path, key, receipts, lambda: ("d" * 64, "b" * 64))
+    assert (tmp_path / "publication.json").read_bytes() == marker
+
+
+def test_publication_lease_detects_marker_change(tmp_path):
+    key = "c" * 64
+    receipts = ("a" * 64, "b" * 64)
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path), lambda: receipts)
+    marker = tmp_path / "publication.json"
+    with pytest.raises(ValueError, match="changed"):
+        with q.publication_lease(tmp_path, key):
+            marker.chmod(0o600)
+            marker.write_bytes(marker.read_bytes().replace(b"a" * 64, b"d" * 64))
+            marker.chmod(0o444)
+    with pytest.raises(ValueError, match="receipt"):
+        q.reopen_publication(tmp_path, key, receipts, lambda: pytest.fail("changed receipt"),
+                             timeout=0.1)
+
+
+def test_publication_reuse_refuses_marker_change_during_observe(tmp_path):
+    key = "c" * 64
+    receipts = ("a" * 64, "b" * 64)
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path), lambda: receipts)
+    marker = tmp_path / "publication.json"
+
+    def observe():
+        marker.chmod(0o600)
+        marker.write_bytes(marker.read_bytes().replace(b"a" * 64, b"d" * 64))
+        marker.chmod(0o444)
+        return receipts
+
+    with pytest.raises(ValueError, match="receipt"):
+        q.publish_once(tmp_path, key, lambda: pytest.fail("unexpected build"), observe)
+
+
+@pytest.mark.parametrize("mode", ["reopen-editable", "reopen-managed-editable"])
+def test_warm_phase_rejects_empty_store_before_snapshot(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(q, "VOLUME_STORE", tmp_path)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "editable_version", lambda *args: "0.1.0")
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(q, "publication_key", lambda *args, **kwargs: "c" * 64)
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: pytest.fail("observed miss"))
+    with pytest.raises(ValueError, match="incomplete"):
+        q.reopen_runtime_phase(mode, tmp_path, q.PYTHON, [], ["a" * 64, "b" * 64])
+    assert not list(tmp_path.iterdir())
+
+
+def test_volume_consumer_holds_lease_through_execution(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    store.chmod(0o700)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("manifest")
+    (source / "uv.lock").write_text("lock")
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "editable_version", lambda *args: "0.1.0")
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    snapshot = {"sha256": "a" * 64, "entries": 10}
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: snapshot)
+    monkeypatch.setattr(q, "backend_digest", lambda *args: q.BACKEND_HASH)
+    monkeypatch.setattr(q, "observe_portable_artifact", lambda *args, **kwargs: "b" * 64)
+    local = q.volume_receipt(source, snapshot, q.PYTHON, q.BACKEND_HASH)
+    receipts = (local, "b" * 64)
+    key = q.publication_key(source)
+
+    def build():
+        _publication_fixture(store)
+        return receipts
+
+    q.publish_once(store, key, build, lambda: receipts)
+    called = []
+
+    def consumer(*args, **kwargs):
+        q.probe_consumer_lease(store)
+        with pytest.raises(TimeoutError, match="publication"):
+            q.reopen_publication(store, key, receipts, lambda: receipts, timeout=0.05)
+        called.append(True)
+
+    monkeypatch.setattr(q, "_consumer", consumer)
+    q.volume_phase("consume-commands", tmp_path, source, q.PYTHON, [], ["source-a", *receipts])
+    assert called == [True]
+    assert q.reopen_publication(store, key, receipts, lambda: receipts, timeout=0.1) == receipts

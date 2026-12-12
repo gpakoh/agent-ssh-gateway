@@ -29,8 +29,9 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Barrier
 from typing import IO, BinaryIO
@@ -1034,15 +1035,90 @@ def _read_publication(fd: int, key: str, target_version: str) -> tuple[str, str]
     return str(local), str(portable)
 
 
-def read_publication(store: Path, key: str, *,
-                     target_version: str = BASE_PYTHON_VERSION) -> tuple[str, str]:
+@contextmanager
+def _publication_lock(store: Path, *, exclusive: bool, timeout: float = 720) -> Iterator[int]:
+    """Cooperative lease on the stable volume directory, not on a replaceable file."""
+    if not 0 < timeout <= 720:
+        raise ValueError("invalid publication lock timeout")
     fd = _publication_directory(store)
     try:
-        result = _read_publication(fd, key, target_version)
+        deadline = time.monotonic() + timeout
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("publication lock timeout") from None
+                time.sleep(min(0.05, remaining))
         _check_publication_directory(store, fd)
-        return result
+        yield fd
+        _check_publication_directory(store, fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def publication_lease(store: Path, key: str, *, target_version: str = BASE_PYTHON_VERSION,
+                      timeout: float = 720) -> Iterator[tuple[str, str]]:
+    """Pin a verified publication while its synchronous consumer is active.
+
+    All cooperating writers and future retention logic must take the same
+    exclusive lock. This does not prove detached child or Docker mount lifetime.
+    """
+    with _publication_lock(store, exclusive=False, timeout=timeout) as fd:
+        receipt = _read_publication(fd, key, target_version)
+        yield receipt
+        if _read_publication(fd, key, target_version) != receipt:
+            raise ValueError("publication changed during consumer")
+
+
+def read_publication(store: Path, key: str, *,
+                     target_version: str = BASE_PYTHON_VERSION) -> tuple[str, str]:
+    with publication_lease(store, key, target_version=target_version) as receipt:
+        return receipt
+
+
+def reopen_publication(store: Path, key: str, expected: tuple[str, str],
+                       observe: Callable[[], tuple[str, str]], *,
+                       target_version: str = BASE_PYTHON_VERSION,
+                       timeout: float = 720) -> tuple[str, str]:
+    """Warm-only independent admission: never create or repair a missing artifact."""
+    with _publication_lock(store, exclusive=True, timeout=timeout) as fd:
+        if _read_publication(fd, key, target_version) != expected:
+            raise ValueError("reopen publication receipt mismatch")
+        if observe() != expected or _read_publication(fd, key, target_version) != expected:
+            raise ValueError("observed reopen publication receipt mismatch")
+        return expected
+
+
+def probe_consumer_lease(store: Path) -> None:
+    """An independent process can share the pin, but cannot take the writer lock."""
+    st = store.lstat()
+    code = """
+import fcntl
+import os
+import sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd)
+    if (st.st_dev, st.st_ino) != (int(sys.argv[2]), int(sys.argv[3])):
+        raise RuntimeError("lease inode changed")
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    # This descriptor is independently opened, not inherited from the parent.
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise RuntimeError("exclusive publication lock unexpectedly acquired")
+finally:
+    os.close(fd)
+"""
+    subprocess.run([sys.executable, "-B", "-c", code, str(store), str(st.st_dev),
+                    str(st.st_ino)], timeout=10, check=True)
 
 
 def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
@@ -1059,22 +1135,10 @@ def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
     if not _publication_digest(key) or not 0 < timeout <= 720:
         raise ValueError("invalid publication key or timeout")
     payload_names = _publication_payload(target_version)
-    fd = _publication_directory(store)
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("publication lock timeout") from None
-                time.sleep(min(0.05, remaining))
-        _check_publication_directory(store, fd)
+    with _publication_lock(store, exclusive=True, timeout=timeout) as fd:
         if _publication_entries(fd):
             receipts = _read_publication(fd, key, target_version)
-            if observe() != receipts:
+            if observe() != receipts or _read_publication(fd, key, target_version) != receipts:
                 raise ValueError("observed publication receipt mismatch")
             _check_publication_directory(store, fd)
             return "reused", *receipts
@@ -1115,8 +1179,6 @@ def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
         if _read_publication(fd, key, target_version) != (local, portable):
             raise ValueError("publication receipt changed")
         return "published", local, portable
-    finally:
-        os.close(fd)
 
 
 def qualify_publication(store: Path, key: str, build: Callable[[], tuple[str, str]],
@@ -1198,32 +1260,33 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
         raise ValueError("consumer network is not isolated")
     if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
         raise ValueError("consumer inherited proxy configuration")
-    if editable:
-        published = read_publication(store, publication_key(source))
-        if published[0] != expected or (commands and published[1] != expected_portable):
-            raise ValueError("publication receipt mismatch")
-    elif set(x.name for x in store.iterdir()) != {"runtime"}:
-        raise ValueError("unexpected volume entries")
-    probe_readonly_volume(store)
-    before = runtime_snapshot(runtime, interpreter=interpreter)
-    build_hash = backend_digest(backend) if editable else None
-    if volume_receipt(source, before, interpreter, build_hash) != expected:
-        raise ValueError("producer receipt mismatch")
-    if commands and (build_hash is None or observe_portable_artifact(
-            source, runtime, interpreter, build_hash) != expected_portable):
-        raise ValueError("portable artifact receipt mismatch")
-    _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
-              None, readonly=True, backend=backend if editable else None, commands=commands)
-    after = runtime_snapshot(runtime, interpreter=interpreter)
-    after_build = backend_digest(backend) if editable else None
-    if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
-        raise ValueError("dependency runtime changed after isolated consumer")
-    if editable and read_publication(store, publication_key(source)) != published:
-        raise ValueError("publication changed after consumer")
+    with (publication_lease(store, publication_key(source)) if editable else nullcontext(None)) as published:
+        if editable:
+            if published is None or published[0] != expected or (commands and published[1] != expected_portable):
+                raise ValueError("publication receipt mismatch")
+            probe_consumer_lease(store)
+            print("CI_RUNTIME_CONSUMER_LEASE_PASS", label, flush=True)
+        elif set(x.name for x in store.iterdir()) != {"runtime"}:
+            raise ValueError("unexpected volume entries")
+        probe_readonly_volume(store)
+        before = runtime_snapshot(runtime, interpreter=interpreter)
+        build_hash = backend_digest(backend) if editable else None
+        if volume_receipt(source, before, interpreter, build_hash) != expected:
+            raise ValueError("producer receipt mismatch")
+        if commands and (build_hash is None or observe_portable_artifact(
+                source, runtime, interpreter, build_hash) != expected_portable):
+            raise ValueError("portable artifact receipt mismatch")
+        _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
+                  None, readonly=True, backend=backend if editable else None, commands=commands)
+        after = runtime_snapshot(runtime, interpreter=interpreter)
+        after_build = backend_digest(backend) if editable else None
+        if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
+            raise ValueError("dependency runtime changed after isolated consumer")
+        if commands:
+            if after_build is None or observe_portable_artifact(
+                    source, runtime, interpreter, after_build) != expected_portable:
+                raise ValueError("portable artifact changed after consumer")
     if commands:
-        if after_build is None or observe_portable_artifact(
-                source, runtime, interpreter, after_build) != expected_portable:
-            raise ValueError("portable artifact changed after consumer")
         print("CI_RUNTIME_PORTABLE_CONSUMER_PASS", label, expected_portable, flush=True)
     print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
@@ -1690,40 +1753,77 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
         raise ValueError("managed dependency consumer network is not isolated")
     if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
         raise ValueError("managed dependency consumer inherited proxy configuration")
-    published = read_publication(store, key, target_version=MANAGED_PYTHON_VERSION)
-    if published != (expected, expected_portable):
-        raise ValueError("managed publication receipt mismatch")
-    if {p.name for p in (store / "managed").iterdir()} != {"python"}:
-        raise ValueError("unexpected managed dependency volume entries")
-    probe_readonly_volume(store)
-    managed = managed_tree_snapshot(store)
-    deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
-    build_hash = backend_digest(backend)
-    if managed_dependency_receipt(source, deps, managed, build_hash) != expected:
-        raise ValueError("managed dependency producer receipt mismatch")
-    if observe_portable_artifact(source, runtime, python, build_hash,
-                                 managed_tree=tree) != expected_portable:
-        raise ValueError("portable managed artifact receipt mismatch")
-    uid = CONSUMER_UIDS[("source-a", "source-b").index(label)]
-    probe_managed_interpreter(root, tree, uid, readonly=True)
-    _consumer(source, runtime, label, uid, None, readonly=True,
-              backend=backend, commands=True, managed_tree=tree)
-    after_managed = managed_tree_snapshot(store)
-    verify_managed_unchanged(managed, after_managed, label)
-    after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
-    if deps != after_deps:
-        print("CI_RUNTIME_MANAGED_DEPENDENCY_SNAPSHOT_DIFF", label,
-              json.dumps({"before": deps, "after": after_deps}, sort_keys=True), flush=True)
-    if managed_dependency_receipt(source, after_deps, after_managed,
-                                  backend_digest(backend)) != expected:
-        raise ValueError("managed dependency identity changed after consumer")
-    if observe_portable_artifact(source, runtime, python, backend_digest(backend),
-                                 managed_tree=tree) != expected_portable:
-        raise ValueError("portable managed artifact changed after consumer")
-    if read_publication(store, key, target_version=MANAGED_PYTHON_VERSION) != published:
-        raise ValueError("managed publication changed after consumer")
+    with publication_lease(store, key, target_version=MANAGED_PYTHON_VERSION) as published:
+        if published != (expected, expected_portable):
+            raise ValueError("managed publication receipt mismatch")
+        probe_consumer_lease(store)
+        print("CI_RUNTIME_CONSUMER_LEASE_PASS", label, flush=True)
+        if {p.name for p in (store / "managed").iterdir()} != {"python"}:
+            raise ValueError("unexpected managed dependency volume entries")
+        probe_readonly_volume(store)
+        managed = managed_tree_snapshot(store)
+        deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+        build_hash = backend_digest(backend)
+        if managed_dependency_receipt(source, deps, managed, build_hash) != expected:
+            raise ValueError("managed dependency producer receipt mismatch")
+        if observe_portable_artifact(source, runtime, python, build_hash,
+                                     managed_tree=tree) != expected_portable:
+            raise ValueError("portable managed artifact receipt mismatch")
+        uid = CONSUMER_UIDS[("source-a", "source-b").index(label)]
+        probe_managed_interpreter(root, tree, uid, readonly=True)
+        _consumer(source, runtime, label, uid, None, readonly=True,
+                  backend=backend, commands=True, managed_tree=tree)
+        after_managed = managed_tree_snapshot(store)
+        verify_managed_unchanged(managed, after_managed, label)
+        after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+        if deps != after_deps:
+            print("CI_RUNTIME_MANAGED_DEPENDENCY_SNAPSHOT_DIFF", label,
+                  json.dumps({"before": deps, "after": after_deps}, sort_keys=True), flush=True)
+        if managed_dependency_receipt(source, after_deps, after_managed,
+                                      backend_digest(backend)) != expected:
+            raise ValueError("managed dependency identity changed after consumer")
+        if observe_portable_artifact(source, runtime, python, backend_digest(backend),
+                                     managed_tree=tree) != expected_portable:
+            raise ValueError("portable managed artifact changed after consumer")
     print("CI_RUNTIME_PORTABLE_CONSUMER_PASS", label, expected_portable, flush=True)
     print("CI_RUNTIME_MANAGED_DEPENDENCY_CONSUMER_PASS", label, expected, flush=True)
+
+
+def reopen_runtime_phase(mode: str, source: Path, interpreter: Path,
+                         mounts: list[str], args: list[str]) -> None:
+    """Independent warm-only request, with no producer and no writable volume."""
+    if mode not in ("reopen-editable", "reopen-managed-editable"):
+        raise ValueError("invalid reopen mode")
+    if len(args) != 2 or not all(_publication_digest(value) for value in args):
+        raise ValueError("invalid reopen receipts")
+    store = VOLUME_STORE
+    volume_mount_check(store, mounts, readonly=True)
+    editable_version(source)
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("reopen network is not isolated")
+    if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
+        raise ValueError("reopen inherited proxy configuration")
+    probe_readonly_volume(store)
+    managed = mode == "reopen-managed-editable"
+    tree = store / "managed/python" if managed else None
+    target = MANAGED_PYTHON_VERSION if managed else BASE_PYTHON_VERSION
+    python = tree / "bin/python3.12" if tree is not None else interpreter
+    runtime = store / "runtime"
+    key = publication_key(source, target_version=target)
+
+    def observe() -> tuple[str, str]:
+        deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+        build_hash = backend_digest(store / "backend")
+        if tree is None:
+            local = volume_receipt(source, deps, python, build_hash)
+        else:
+            local = managed_dependency_receipt(source, deps, managed_tree_snapshot(store), build_hash)
+        portable = observe_portable_artifact(source, runtime, python, build_hash, managed_tree=tree)
+        return local, portable
+
+    local, portable = reopen_publication(store, key, (args[0], args[1]), observe,
+                                         target_version=target, timeout=10)
+    print("CI_RUNTIME_PUBLICATION_REOPEN_PASS", key, local, portable, flush=True)
 
 
 def catalog_checksum_diagnostic(diagnostic: str, fixture_sha256: str) -> str:
@@ -1857,6 +1957,9 @@ def main() -> None:
     source = root / "input"
     source.mkdir()
     extract_source(sys.stdin.buffer, source)
+    if len(sys.argv) > 1 and sys.argv[1] in ("reopen-editable", "reopen-managed-editable"):
+        reopen_runtime_phase(sys.argv[1], source, interpreter, mounts, sys.argv[2:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] in ("produce-managed-editable", "consume-managed-commands"):
         managed_dependency_phase(sys.argv[1], root, source, mounts, sys.argv[2:])
         return
