@@ -181,6 +181,62 @@ def test_interpreter_on_other_device_refused(tmp_path, monkeypatch):
         q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=interpreter)
 
 
+@pytest.mark.parametrize("error,accepted", [(30, True), (13, True), (1, True),
+                                               (26, False), (17, False)])
+def test_base_write_probe_distinguishes_denial_from_busy_or_exists(tmp_path, monkeypatch,
+                                                                  error, accepted):
+    import errno
+    import pathlib
+    from types import SimpleNamespace
+
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"fixture")
+    real_stat = Path.stat
+
+    def same_root_device(path, *args, **kwargs):
+        if path == Path("/"):
+            return SimpleNamespace(st_dev=real_stat(tmp_path).st_dev)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", same_root_device)
+    calls = []
+
+    def denied(path, flags, mode):
+        calls.append((path, flags, mode))
+        raise OSError(error, "fixture denial")
+
+    fake_os = SimpleNamespace(
+        statvfs=lambda _: SimpleNamespace(f_flag=os.ST_RDONLY),
+        ST_RDONLY=os.ST_RDONLY, open=denied, O_WRONLY=os.O_WRONLY,
+        O_CREAT=os.O_CREAT, O_EXCL=os.O_EXCL, O_NOFOLLOW=os.O_NOFOLLOW,
+    )
+    scope = {"os": fake_os, "pathlib": pathlib, "errno": errno,
+             "sys": SimpleNamespace(executable=str(interpreter))}
+    if accepted:
+        exec(q.BASE_WRITE_PROBE, scope)
+    else:
+        with pytest.raises(AssertionError):
+            exec(q.BASE_WRITE_PROBE, scope)
+    assert calls == [(tmp_path / ".ci-runtime-write-probe",
+                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)]
+    assert not (tmp_path / ".ci-runtime-write-probe").exists()
+
+
+def test_base_write_probe_refuses_writable_mount_before_open(tmp_path):
+    import errno
+    import pathlib
+    from types import SimpleNamespace
+
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"fixture")
+    fake_os = SimpleNamespace(statvfs=lambda _: SimpleNamespace(f_flag=0),
+                              ST_RDONLY=os.ST_RDONLY)
+    with pytest.raises(AssertionError):
+        exec(q.BASE_WRITE_PROBE, {"os": fake_os, "pathlib": pathlib,
+                                 "errno": errno,
+                                 "sys": SimpleNamespace(executable=str(interpreter))})
+
+
 def test_producer_seals_only_private_writable_modes(tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir()

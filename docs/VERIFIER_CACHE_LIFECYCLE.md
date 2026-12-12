@@ -724,7 +724,11 @@ target remains a refusal. Native run 31618 and read-only inspection of the
 exact base image exposed mode 0717 on the root-owned CPython binary at
 `/opt/uv-python/cpython-3.11.18-linux-x86_64-gnu/bin/python3.11`.
 The root filesystem and interpreter filesystem must both be read-only;
-consumer attempts to open the interpreter for writing must fail. The
+consumer attempts to create a fresh entry in the interpreter directory
+must fail. Native run 31622 reached the first consumer but opening its
+running executable returned ETXTBSY, which can occur even on writable
+filesystems. The replacement probe checks ST_RDONLY again from the
+consumer and accepts only write-denial errors, not ETXTBSY. The
 mode exception is restricted to that exact base interpreter, never to
 files in the writable tmpfs dependency tree.
 

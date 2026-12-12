@@ -193,6 +193,27 @@ def _run(args: list[str], cwd: Path, env: dict[str, str], timeout: int,
                    extra_groups=[] if consumer_uid is not None else None)
 
 
+# Source text runs inside the unprivileged interpreter, and local regressions
+# exercise the very same probe without a Docker dependency.
+BASE_WRITE_PROBE = """
+# Check the actual mount from the consumer, then test entry creation.
+# Opening a running executable is not a valid test: ETXTBSY can also
+# be returned on a writable filesystem.
+base_dir = pathlib.Path(sys.executable).resolve().parent
+assert os.statvfs("/").f_flag & os.ST_RDONLY
+assert os.statvfs(base_dir).f_flag & os.ST_RDONLY
+assert base_dir.stat().st_dev == pathlib.Path("/").stat().st_dev
+try:
+    fd = os.open(base_dir / ".ci-runtime-write-probe",
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
+else:
+    os.close(fd)
+    raise AssertionError("consumer can create an entry in the base interpreter directory")
+"""
+
+
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
               previous_source: Path | None) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
@@ -231,12 +252,7 @@ if previous:
 assert pathlib.Path(app.__file__).resolve().is_relative_to(root)
 assert pathlib.Path(pytest.__file__).resolve().is_relative_to(runtime)
 assert sys.prefix == runtime and IDENTITY == label
-# Test effective read-only base protection independently of its mode bits.
-try:
-    with open(pathlib.Path(sys.executable).resolve(), "ab"):
-        raise AssertionError("consumer can open the base interpreter for writing")
-except OSError as exc:
-    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
+""" + BASE_WRITE_PROBE + """
 try:
     importlib.metadata.distribution("agent-ssh-gateway")
 except importlib.metadata.PackageNotFoundError:
