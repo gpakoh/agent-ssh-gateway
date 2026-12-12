@@ -259,6 +259,97 @@ def test_missing_commit_fails_without_publishing(tmp_path, monkeypatch):
     assert not Path(expected).exists()
 
 
+def test_same_project_publishers_are_single_flight_and_reuse(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    repo, sha = _repo(tmp_path)
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    monkeypatch.setattr(agent_sources, "get_registry", lambda: _Registry(repo))
+    entered = Event()
+    release = Event()
+    builds = []
+    real_git = agent_sources._run_git
+
+    def observed_git(args, *a, **kw):
+        if "bundle" in args and "create" in args:
+            builds.append(tuple(args))
+            if len(builds) == 1:
+                entered.set()
+                if not release.wait(10):
+                    raise AssertionError("publisher did not release")
+        return real_git(args, *a, **kw)
+
+    monkeypatch.setattr(agent_sources, "_run_git", observed_git)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(ensure_managed_source_bundle, "nod", sha)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(ManagedSourceBundleError, match="source_publication_contended"):
+                ensure_managed_source_bundle("nod", sha)
+            with pytest.raises(ManagedSourceBundleError, match="source_publication_contended"):
+                ensure_dirty_worktree_review_bundle("nod", sha)
+            other = ensure_managed_source_bundle("other", sha)
+            assert other is not None
+        finally:
+            release.set()
+        published = future.result(timeout=15)
+    assert published is not None
+    bundle = Path(published.path)
+    before = bundle.stat()
+    repeated = ensure_managed_source_bundle("nod", sha)
+    assert repeated == published
+    assert len(builds) == 2  # one per project, never a second build for nod
+    assert bundle.stat().st_ino == before.st_ino
+    assert bundle.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_publication_lock_releases_after_failure(tmp_path, monkeypatch):
+    repo, sha = _repo(tmp_path)
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    monkeypatch.setattr(agent_sources, "get_registry", lambda: _Registry(repo))
+    real_publish = agent_sources._publish_managed_source_bundle
+
+    def fail(*args):
+        raise ManagedSourceBundleError("fixture publisher interrupted")
+
+    monkeypatch.setattr(agent_sources, "_publish_managed_source_bundle", fail)
+    with pytest.raises(ManagedSourceBundleError, match="interrupted"):
+        ensure_managed_source_bundle("nod", sha)
+    bundle = Path(managed_source_bundle_path("nod", sha))
+    lock = bundle.parent / ".publication.lock"
+    inode = lock.stat().st_ino
+    monkeypatch.setattr(agent_sources, "_publish_managed_source_bundle", real_publish)
+    assert ensure_managed_source_bundle("nod", sha) is not None
+    assert lock.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "hardlink", "writable"])
+def test_unsafe_publication_lock_fails_closed(tmp_path, monkeypatch, kind):
+    repo, sha = _repo(tmp_path)
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    monkeypatch.setattr(agent_sources, "get_registry", lambda: _Registry(repo))
+    bundle = Path(managed_source_bundle_path("nod", sha))
+    bundle.parent.mkdir(parents=True)
+    lock = bundle.parent / ".publication.lock"
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"preserve")
+    if kind == "symlink":
+        lock.symlink_to(outside)
+    elif kind == "fifo":
+        os.mkfifo(lock, 0o600)
+    elif kind == "hardlink":
+        outside.chmod(0o600)
+        os.link(outside, lock)
+    else:
+        lock.touch()
+        lock.chmod(0o666)
+    with pytest.raises(ManagedSourceBundleError, match="source_publication_lock_"):
+        ensure_managed_source_bundle("nod", sha)
+    assert not bundle.exists()
+    assert outside.read_bytes() == b"preserve"
+
+
 def test_atomic_replace_failure_propagates(tmp_path, monkeypatch):
     repo, sha = _repo(tmp_path)
     monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))

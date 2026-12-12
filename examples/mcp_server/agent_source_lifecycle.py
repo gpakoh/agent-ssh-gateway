@@ -1,8 +1,9 @@
 """Cooperative admission for the managed source volume, including RO readers.
 
 The project directory inode is the lock object. Participating publishers and
-readers take shared admission; maintenance takes exclusive admission. There
-is no lock file to create or remove, so read-only mount aliases can participate.
+readers take shared admission; maintenance takes exclusive admission. The
+reader/maintenance lock needs no file, so read-only mount aliases participate.
+Publishers additionally hold a persistent, writer-only mutex in that directory.
 This is NOT protection against nonparticipating processes or directory removal.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -83,3 +85,57 @@ def source_directory_admission(
         except (OSError, ValueError) as exc:
             raise SourceLifecycleError("source_lifecycle_unavailable") from exc
         yield fd
+
+
+_PUBLICATION_LOCK = ".publication.lock"
+
+
+@contextmanager
+def source_publication_admission(project: str) -> Iterator[None]:
+    """Single-flight publishing within the existing project source admission.
+
+    Acquire the directory's shared lifecycle lock *before* the writer mutex.
+    An outer shared admission may still cover publication through task-pin
+    persistence. Readers do not need the writer-only file on RO mounts.
+    Contention fails before any bundle generation, with no blocking wait or
+    automatic retry. Never unlink the mutex, including during maintenance.
+    """
+    with source_directory_admission(project, create=True) as directory_fd:
+        if directory_fd is None:
+            yield
+            return
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            fd = os.open(_PUBLICATION_LOCK, flags, 0o600, dir_fd=directory_fd)
+        except OSError as exc:
+            raise SourceLifecycleError("source_publication_lock_unavailable") from exc
+        try:
+            try:
+                held = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(held.st_mode)
+                    or held.st_uid != os.geteuid()
+                    or held.st_nlink != 1
+                    or held.st_mode & 0o077
+                    or held.st_dev != os.fstat(directory_fd).st_dev
+                ):
+                    raise SourceLifecycleError("source_publication_lock_unsafe")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                named = os.stat(_PUBLICATION_LOCK, dir_fd=directory_fd, follow_symlinks=False)
+                held = os.fstat(fd)
+                if (
+                    (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+                    or held.st_mode != named.st_mode
+                    or held.st_uid != os.geteuid()
+                    or held.st_nlink != 1
+                    or not stat.S_ISREG(held.st_mode)
+                    or held.st_mode & 0o077
+                ):
+                    raise SourceLifecycleError("source_publication_lock_changed")
+            except BlockingIOError as exc:
+                raise SourceLifecycleError("source_publication_contended") from exc
+            except OSError as exc:
+                raise SourceLifecycleError("source_publication_lock_unavailable") from exc
+            yield
+        finally:
+            os.close(fd)

@@ -80,8 +80,8 @@ active publication; an exclusive admission conflict is a valid refusal.
 
 ## Cooperative source admission
 
-The source project directory inode is the lock object. No persistent lock
-file is created or unlinked. Committed and dirty publishers, the task
+The source project directory inode is the reader/maintenance lock object.
+This admission creates no lock file. Committed and dirty publishers, the task
 writer from publication through task/delivery metadata persistence, the
 worker's private digest-verified copy, managed candidate cloning and
 materialization, orphan delivery proof, trusted delivery-contract persistence,
@@ -104,10 +104,52 @@ never-submitted proof. Historical/unupdated workers, external consumers,
 current candidate remote/registry and rollback references, dirty-source digest
 pins, and archived replay evidence
 still require independent proof. A managed candidate may keep a bundle as its origin even after the
-initial clone completed. Shared admission also does not serialize different
-publishers; the existing digest validation is not weakened.
+initial clone completed. Shared directory admission alone does not serialize
+publishers; the writer mutex below closes that race without weakening the
+existing digest validation.
 The reported review candidates are **not eligible for deletion**.
 `deletion_authorized` is always false.
+
+## Single-flight source publication
+
+Committed and dirty publishers now hold an additional writer-only
+`.publication.lock` inode in the existing project source directory. The
+lock order is shared directory admission, then exclusive nonblocking
+writer mutex. This avoids upgrading the outer shared admission that spans
+task/delivery metadata persistence. Readers continue using the directory
+inode on read-only mounts; maintenance still excludes all admitted readers
+and writers with its exclusive directory admission.
+
+The writer mutex is opened without truncation or symlink traversal, with
+private permissions, a regular single-link file, the control-plane UID
+and the same device as the admitted directory. The name must still resolve
+to the held inode after acquisition. Never remove this lock file, even
+when a namespace currently contains no bundles. It is an excluded
+non-bundle entry in the existing retention inventory.
+
+Contending publishers fail before starting Git bundle creation with
+`source_publication_contended`; no automatic retry or fallback build is
+started. The next explicit request observes the existing artifact and
+reuses its bytes after the existing full private-snapshot semantic and
+SHA-256 proof. Different project namespaces remain independent. Dirty
+snapshot derivation, trusted remote fallback, invalid artifact handling,
+task digest pins and private worker copies retain their previous
+contracts. This is cooperative exclusion, not protection from external
+writers that ignore or replace the lock.
+
+Qualification uses actual Git fixtures: simultaneous committed and dirty
+requests for the same project, a concurrent different-project publish,
+repeat publication with unchanged bundle inode/digest/mtime, lock release
+after failure, and symlink/FIFO/hardlink/permission refusal. The full
+existing retention and digest-binding suites remain required. Drain old
+control-plane publishers before accepting the new writer boundary in
+production; a mixed-version writer does not participate.
+
+This change prevents duplicate bundle creation/installation among
+participating publishers. The private snapshot and full semantic proof on
+reuse still consume I/O; no production SSD savings, cross-revision pack
+deduplication, or old artifact GC is claimed. A durable reusable proof
+with trust/identity and lifetime validation is a separate acceptance gate.
 
 ## Remaining GC acceptance gate
 
