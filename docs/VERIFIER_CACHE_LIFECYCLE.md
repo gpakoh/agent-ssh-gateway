@@ -689,6 +689,80 @@ writable shared venv, generic dependency shortcut or new clone.
 The full pytest/mypy dependency artifact and editable-project contract
 remain separate P0 gates.
 
+## CI dependency runtime: glibc first-ABI qualification (#1189 / Infra #956)
+
+Native CI 31606 (head 5a74013c) logged 118 installed packages and the
+hardlink-to-full-copy fallback in 16 distinct jobs (12 unit shards, two
+Checks, Fleet PostgreSQL, E2E): at least 1,888 package installations.
+Coverage jobs were not counted; install counts do not measure unique disk
+blocks or physical writes. The Alpine/musl verifier artifact is not an
+admitted glibc runtime.
+
+The first glibc qualification uses the exact local image ID observed in
+both runner pools, not a mutable tag or a claimed registry digest:
+`sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7`.
+The separate path-filtered workflow
+`.github/workflows/ci-dependency-runtime-qualification.yml` requires this
+image to be present already. It does not build, pull or tag an image,
+mount a Docker socket or host directory into the qualification container,
+or modify the primary CI workflow or required contexts. The container
+has read-only rootfs, bounded tmpfs, memory/CPU/PID and process limits,
+and no-new-privileges. The producer uses the existing UV 0.13.7 and
+glibc CPython 3.11.18 to install exactly one dependency-only runtime from
+the locked manifest and dev extra, with no project install, no build
+from sdist, no user configuration and no persistent cache. The first
+native run exposed group/other writable modes in the freshly installed
+runtime. Before any consumer starts, a bounded producer-only preflight
+checks every entry's ownership/device/type and single-link regular files,
+then removes only group/other write bits. Links are never chmod'ed; the
+subsequent full snapshot still rejects unsafe link destinations and modes.
+The second native run exposed a rejected external link. The only allowed
+external links are named Python entrypoints resolving to the exact running
+base interpreter, independently checked as an owner-matched regular file
+on the same read-only filesystem as the container root. A wrong or unknown
+target remains a refusal. Native run 31618 and read-only inspection of the
+exact base image exposed mode 0717 on the root-owned CPython binary at
+`/opt/uv-python/cpython-3.11.18-linux-x86_64-gnu/bin/python3.11`.
+The root filesystem and interpreter filesystem must both be read-only;
+consumer attempts to create a fresh entry in the interpreter directory
+must fail. Native run 31622 reached the first consumer but opening its
+running executable returned ETXTBSY, which can occur even on writable
+filesystems. The replacement probe checks ST_RDONLY again from the
+consumer and accepts only write-denial errors, not ETXTBSY. The
+mode exception is restricted to that exact base interpreter, never to
+files in the writable tmpfs dependency tree.
+
+Two separately owned source directories receive a bounded Git archive
+of actual application and selected tests. Distinct source identity
+markers and module paths demonstrate that each consumer imports its own
+source while pytest comes from the same dependency runtime. Each runs
+the actual build-info and circuit-breaker tests directly through the
+runtime interpreter, without uv sync or another venv. Distinct consumer UIDs
+cannot write runtime files or create entries, the second is refused writes
+to the first source, and each has private HOME/tmp/coverage,
+and does not inherit the acquisition proxy environment. The producer
+compares a bounded digest/inode/mode/ownership inventory of the entire
+runtime before and after each consumer. The source archive rejects
+unknown entries, escapes, duplicates and links. The runtime rejects
+foreign ownership/device, external hardlinks, unsafe links, special entries
+and group/other writable paths. All temporary data is scoped to the
+container tmpfs lifecycle; no persistent shared writable cache is created.
+
+This is a **qualification**, not an admission or production runtime.
+The producer and consumers share one ephemeral network namespace during
+the experiment (dependency acquisition requires network access). Root
+ownership prevents consumer writes, but the runtime itself is on a writable
+tmpfs, not a physically read-only mount. A real immutable dependency layer
+must independently bind the exact base image, ABI/platform, interpreter,
+uv toolchain, effective graph, build recipe and trust domain. Consumers
+must execute in an independently enforced read-only mount and separate
+network/credential boundary. Full CI and project metadata/entrypoint
+equivalence, Python 3.12, cross-job layer reuse, immutable publication,
+recovery, and measured cold/warm allocated bytes and block-write deltas
+remain acceptance gates. A successful fixture does not establish that
+CI already avoids reinstalling packages. Do not weaken existing CI or
+substitute a shared writable venv based on this evidence.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only
