@@ -929,15 +929,21 @@ def observe_portable_artifact(source: Path, runtime: Path, interpreter: Path,
 
 PUBLICATION_SCHEMA = "gateway-ci-runtime-publication-v1"
 PUBLICATION_MARKER = "publication.json"
-PUBLICATION_PAYLOAD = {"runtime", "backend"}
+PUBLICATION_PENDING = ".publication.pending"
 PUBLICATION_MAX_BYTES = 4096
 
 
-def publication_key(source: Path) -> str:
+def _publication_payload(target_version: str) -> set[str]:
+    abi_profile(target_version)
+    return ({"runtime", "backend", "managed"} if target_version == MANAGED_PYTHON_VERSION
+            else {"runtime", "backend"})
+
+
+def publication_key(source: Path, *, target_version: str = BASE_PYTHON_VERSION) -> str:
     """Versioned producer inputs, not an observed artifact identity."""
-    payload = {
+    payload: dict[str, object] = {
         "schema": PUBLICATION_SCHEMA, "trust_domain": PROJECT_NAME,
-        "base": BASE, "abi": abi_profile(BASE_PYTHON_VERSION), "uv": UV_VERSION,
+        "base": BASE, "abi": abi_profile(target_version), "uv": UV_VERSION,
         "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
         "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
         "backend_sha256": BACKEND_HASH, "build_contract": BUILD_CONTRACT,
@@ -945,6 +951,10 @@ def publication_key(source: Path) -> str:
         "backend_path": str(VOLUME_STORE / "backend"),
         "install_recipe": "frozen-dev-dependency-only-copy-no-build-no-cache-no-config",
     }
+    if target_version == MANAGED_PYTHON_VERSION:
+        payload["managed"] = {"archive_sha256": PYTHON312_ARCHIVE_SHA256,
+                              "archive_url": PYTHON312_CATALOG_URL,
+                              "path": str(VOLUME_STORE / "managed/python")}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -971,7 +981,7 @@ def _publication_entries(fd: int) -> set[str]:
     with os.scandir(fd) as entries:
         for entry in entries:
             names.add(entry.name)
-            if len(names) > 3:
+            if len(names) > 4:
                 raise ValueError("publication entry budget exceeded")
     return names
 
@@ -980,9 +990,27 @@ def _publication_digest(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _read_publication(fd: int, key: str) -> tuple[str, str]:
-    if _publication_entries(fd) != PUBLICATION_PAYLOAD | {PUBLICATION_MARKER}:
+def _check_publication_payload(fd: int, payload_names: set[str]) -> None:
+    parent = os.fstat(fd)
+    for name in payload_names:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_dev != parent.st_dev
+                or st.st_uid != parent.st_uid or st.st_mode & 0o022):
+            raise ValueError("unsafe publication payload directory")
+    if "managed" in payload_names:
+        managed_fd = os.open("managed", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            if _publication_entries(managed_fd) != {"python"}:
+                raise ValueError("unexpected managed publication entries")
+        finally:
+            os.close(managed_fd)
+
+
+def _read_publication(fd: int, key: str, target_version: str) -> tuple[str, str]:
+    payload_names = _publication_payload(target_version)
+    if _publication_entries(fd) != payload_names | {PUBLICATION_MARKER}:
         raise ValueError("incomplete or unexpected publication entries")
+    _check_publication_payload(fd, payload_names)
     marker_fd = os.open(PUBLICATION_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(marker_fd, "rb") as handle:
         st = os.fstat(handle.fileno())
@@ -1006,10 +1034,11 @@ def _read_publication(fd: int, key: str) -> tuple[str, str]:
     return str(local), str(portable)
 
 
-def read_publication(store: Path, key: str) -> tuple[str, str]:
+def read_publication(store: Path, key: str, *,
+                     target_version: str = BASE_PYTHON_VERSION) -> tuple[str, str]:
     fd = _publication_directory(store)
     try:
-        result = _read_publication(fd, key)
+        result = _read_publication(fd, key, target_version)
         _check_publication_directory(store, fd)
         return result
     finally:
@@ -1018,15 +1047,18 @@ def read_publication(store: Path, key: str) -> tuple[str, str]:
 
 def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
                  observe: Callable[[], tuple[str, str]], *,
-                 timeout: float = 720) -> tuple[str, str, str]:
+                 timeout: float = 720,
+                 target_version: str = BASE_PYTHON_VERSION) -> tuple[str, str, str]:
     """Cooperating producers on one disposable local volume; never repair or prune.
 
     The volume directory itself is the stable lock inode. The marker is
-    published last; partial payload or pending marker is not a cache miss.
+    published last; persist intent before calling the builder, even an empty
+    interrupted build is not a cache miss.
     This is not a distributed lease or a power-loss durability guarantee.
     """
     if not _publication_digest(key) or not 0 < timeout <= 720:
         raise ValueError("invalid publication key or timeout")
+    payload_names = _publication_payload(target_version)
     fd = _publication_directory(store)
     try:
         deadline = time.monotonic() + timeout
@@ -1041,41 +1073,77 @@ def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
                 time.sleep(min(0.05, remaining))
         _check_publication_directory(store, fd)
         if _publication_entries(fd):
-            receipts = _read_publication(fd, key)
+            receipts = _read_publication(fd, key, target_version)
             if observe() != receipts:
                 raise ValueError("observed publication receipt mismatch")
             _check_publication_directory(store, fd)
             return "reused", *receipts
-        local, portable = build()
-        _check_publication_directory(store, fd)
-        if _publication_entries(fd) != PUBLICATION_PAYLOAD:
-            raise ValueError("incomplete publication payload")
-        if not _publication_digest(local) or not _publication_digest(portable):
-            raise ValueError("invalid publication receipt")
-        pending = ".publication.pending"
-        marker_fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o444, dir_fd=fd)
+        # A producer may die before creating its first payload or while an
+        # installer child still runs. Keep the intent even in that case.
+        marker_fd = os.open(PUBLICATION_PENDING, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600, dir_fd=fd)
         with os.fdopen(marker_fd, "wb") as handle:
+            handle.write(json.dumps({"schema": PUBLICATION_SCHEMA, "key": key,
+                                     "state": "building"},
+                                    sort_keys=True, separators=(",", ":")).encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fsync(fd)
+            local, portable = build()
+            _check_publication_directory(store, fd)
+            if _publication_entries(fd) != payload_names | {PUBLICATION_PENDING}:
+                raise ValueError("incomplete publication payload")
+            _check_publication_payload(fd, payload_names)
+            if not _publication_digest(local) or not _publication_digest(portable):
+                raise ValueError("invalid publication receipt")
+            handle.seek(0)
+            handle.truncate()
             handle.write(json.dumps({"schema": PUBLICATION_SCHEMA, "key": key,
                                      "local": local, "portable": portable},
                                     sort_keys=True, separators=(",", ":")).encode())
             handle.flush()
+            os.fchmod(handle.fileno(), 0o444)
             os.fsync(handle.fileno())
-        os.rename(pending, PUBLICATION_MARKER, src_dir_fd=fd, dst_dir_fd=fd)
+            current = os.stat(PUBLICATION_PENDING, dir_fd=fd, follow_symlinks=False)
+            held = os.fstat(handle.fileno())
+            if ((current.st_dev, current.st_ino) != (held.st_dev, held.st_ino)
+                    or held.st_nlink != 1):
+                raise ValueError("publication intent changed")
+            os.rename(PUBLICATION_PENDING, PUBLICATION_MARKER, src_dir_fd=fd, dst_dir_fd=fd)
         os.fsync(fd)
         _check_publication_directory(store, fd)
-        if _read_publication(fd, key) != (local, portable):
+        if _read_publication(fd, key, target_version) != (local, portable):
             raise ValueError("publication receipt changed")
         return "published", local, portable
     finally:
         os.close(fd)
 
 
+def qualify_publication(store: Path, key: str, build: Callable[[], tuple[str, str]],
+                        observe: Callable[[], tuple[str, str]], *,
+                        target_version: str = BASE_PYTHON_VERSION) -> None:
+    barrier = Barrier(2)
+
+    def request() -> tuple[str, str, str]:
+        barrier.wait(timeout=10)
+        return publish_once(store, key, build, observe, target_version=target_version)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(request) for _ in range(2)]
+        results = [future.result() for future in futures]
+    if (sorted(result[0] for result in results) != ["published", "reused"]
+            or results[0][1:] != results[1][1:]):
+        raise ValueError("single-flight publication qualification failed")
+    _, local, portable = results[0]
+    print("CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS", key, local, portable, flush=True)
+    print("CI_RUNTIME_VOLUME_RECEIPT", local, flush=True)
+    print("CI_RUNTIME_PORTABLE_RECEIPT", portable, flush=True)
+
+
 def qualify_single_flight(root: Path, source: Path, interpreter: Path) -> None:
     store = VOLUME_STORE
     runtime, backend = store / "runtime", store / "backend"
     key = publication_key(source)
-    barrier = Barrier(2)
 
     def observe() -> tuple[str, str]:
         snapshot = runtime_snapshot(runtime, interpreter=interpreter)
@@ -1092,20 +1160,7 @@ def qualify_single_flight(root: Path, source: Path, interpreter: Path) -> None:
                           "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
         return local, portable
 
-    def request() -> tuple[str, str, str]:
-        barrier.wait(timeout=10)
-        return publish_once(store, key, build, observe)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(request) for _ in range(2)]
-        results = [future.result() for future in futures]
-    if (sorted(result[0] for result in results) != ["published", "reused"]
-            or results[0][1:] != results[1][1:]):
-        raise ValueError("single-flight publication qualification failed")
-    _, local, portable = results[0]
-    print("CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS", key, local, portable, flush=True)
-    print("CI_RUNTIME_VOLUME_RECEIPT", local, flush=True)
-    print("CI_RUNTIME_PORTABLE_RECEIPT", portable, flush=True)
+    qualify_publication(store, key, build, observe)
 
 
 def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
@@ -1593,28 +1648,38 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
     readonly = mode == "consume-managed-commands"
     volume_mount_check(store, mounts, readonly=readonly)
     editable_version(source)
+    key = publication_key(source, target_version=MANAGED_PYTHON_VERSION)
     if mode == "produce-managed-editable":
         if args or any(store.iterdir()):
             raise ValueError("managed dependency producer requires empty volume")
-        archive = acquire_python312_archive(root)
-        managed = unpack_python312_archive(archive, store / "managed", PYTHON312_ARCHIVE_SHA256)
-        verify_managed_unchanged(managed, managed_tree_snapshot(store), "before managed ABI")
-        probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
-        verify_managed_unchanged(managed, managed_tree_snapshot(store), "after managed ABI")
-        deps, sealed = produce_runtime(root, source, runtime, python, managed_tree=tree)
-        build_hash = acquire_backend(root, runtime, backend)
-        verify_managed_unchanged(managed, managed_tree_snapshot(store), "dependency production")
-        after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
-        if managed_dependency_identity(deps) != managed_dependency_identity(after_deps):
-            raise ValueError("managed dependencies changed during backend acquisition")
-        receipt = managed_dependency_receipt(source, after_deps, managed, build_hash)
-        print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
-        print("CI_RUNTIME_PORTABLE_RECEIPT", observe_portable_artifact(
-            source, runtime, python, build_hash, managed_tree=tree), flush=True)
-        print("CI_RUNTIME_MANAGED_DEPENDENCIES_PRODUCED", json.dumps({
-            "interpreter": managed, "runtime": after_deps, "sealed_entries": sealed,
-            "dependency_installations": 1, "interpreter_downloads": 1,
-        }, sort_keys=True), flush=True)
+        def build() -> tuple[str, str]:
+            archive = acquire_python312_archive(root)
+            managed = unpack_python312_archive(archive, store / "managed", PYTHON312_ARCHIVE_SHA256)
+            verify_managed_unchanged(managed, managed_tree_snapshot(store), "before managed ABI")
+            probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
+            verify_managed_unchanged(managed, managed_tree_snapshot(store), "after managed ABI")
+            deps, sealed = produce_runtime(root, source, runtime, python, managed_tree=tree)
+            build_hash = acquire_backend(root, runtime, backend)
+            verify_managed_unchanged(managed, managed_tree_snapshot(store), "dependency production")
+            after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+            if managed_dependency_identity(deps) != managed_dependency_identity(after_deps):
+                raise ValueError("managed dependencies changed during backend acquisition")
+            receipt = managed_dependency_receipt(source, after_deps, managed, build_hash)
+            portable = observe_portable_artifact(source, runtime, python, build_hash, managed_tree=tree)
+            print("CI_RUNTIME_MANAGED_DEPENDENCIES_PRODUCED", json.dumps({
+                "interpreter": managed, "runtime": after_deps, "sealed_entries": sealed,
+                "dependency_installations": 1, "interpreter_downloads": 1,
+            }, sort_keys=True), flush=True)
+            return receipt, portable
+
+        def observe() -> tuple[str, str]:
+            managed = managed_tree_snapshot(store)
+            deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+            build_hash = backend_digest(backend)
+            return (managed_dependency_receipt(source, deps, managed, build_hash),
+                    observe_portable_artifact(source, runtime, python, build_hash, managed_tree=tree))
+
+        qualify_publication(store, key, build, observe, target_version=MANAGED_PYTHON_VERSION)
         return
     if not readonly or len(args) != 3 or args[0] not in ("source-a", "source-b"):
         raise ValueError("invalid managed dependency consumer phase")
@@ -1625,8 +1690,10 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
         raise ValueError("managed dependency consumer network is not isolated")
     if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
         raise ValueError("managed dependency consumer inherited proxy configuration")
-    if ({p.name for p in store.iterdir()} != {"managed", "runtime", "backend"}
-            or {p.name for p in (store / "managed").iterdir()} != {"python"}):
+    published = read_publication(store, key, target_version=MANAGED_PYTHON_VERSION)
+    if published != (expected, expected_portable):
+        raise ValueError("managed publication receipt mismatch")
+    if {p.name for p in (store / "managed").iterdir()} != {"python"}:
         raise ValueError("unexpected managed dependency volume entries")
     probe_readonly_volume(store)
     managed = managed_tree_snapshot(store)
@@ -1653,6 +1720,8 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
     if observe_portable_artifact(source, runtime, python, backend_digest(backend),
                                  managed_tree=tree) != expected_portable:
         raise ValueError("portable managed artifact changed after consumer")
+    if read_publication(store, key, target_version=MANAGED_PYTHON_VERSION) != published:
+        raise ValueError("managed publication changed after consumer")
     print("CI_RUNTIME_PORTABLE_CONSUMER_PASS", label, expected_portable, flush=True)
     print("CI_RUNTIME_MANAGED_DEPENDENCY_CONSUMER_PASS", label, expected, flush=True)
 
