@@ -528,7 +528,7 @@ class TestCiSmokeGatewayUsesHttpCheckNotHealthStatus:
     poll window regardless. mcp-server has a different flake: its 30s
     HEALTHCHECK cadence can race the standalone smoke's 60s poll window
     under runner load. Both standalone checks therefore use direct
-    `docker exec ... urlopen(...)` HTTP-200 readiness probes; production
+    in-container HTTP-200 readiness probes; production
     deploy still enforces the stricter Docker health states separately.
     """
 
@@ -545,7 +545,8 @@ class TestCiSmokeGatewayUsesHttpCheckNotHealthStatus:
         )
         window = "\n".join(lines[gw_section_start:gw_section_end])
         assert "State.Health.Status" not in window
-        assert "docker exec" in window and "urlopen" in window
+        assert 'docker exec "$GW_ID"' in window
+        assert '/health' in window
 
     def test_gateway_standalone_smoke_fails_redis_fast_without_a_peer(self):
         text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -565,7 +566,8 @@ class TestCiSmokeGatewayUsesHttpCheckNotHealthStatus:
         )
         window = "\n".join(lines[mcp_section_start:mcp_section_end])
         assert "State.Health.Status" not in window
-        assert "docker exec" in window and "urlopen" in window and "/healthz" in window
+        assert 'docker exec "$MCP_ID"' in window
+        assert '/healthz' in window
 
 
 class TestProductionSmokeIsAuthenticatedBlackBox:

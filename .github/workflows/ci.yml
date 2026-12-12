@@ -1622,6 +1622,7 @@ jobs:
             "$CI_SMOKE_GW_IMAGE_ID" --signal=TERM --kill-after=15s 900s \
             uvicorn app.main:app --host 0.0.0.0 --port 8085 --proxy-headers)"
           [[ "$GW_ID" =~ ^[0-9a-f]{64}$ ]]
+          echo "Smoke fixture gateway ID=$GW_ID"
 
           MCP_ID="$(docker run -d --name "$MCP_NAME" \
             --init --restart=no --entrypoint /usr/bin/timeout \
@@ -1636,6 +1637,7 @@ jobs:
             "$CI_SMOKE_MCP_IMAGE_ID" --signal=TERM --kill-after=15s 900s \
             python scripts/mcp_streamable_http_serve.py)"
           [[ "$MCP_ID" =~ ^[0-9a-f]{64}$ ]]
+          echo "Smoke fixture mcp ID=$MCP_ID"
 
           # `curl localhost:$port` (an earlier approach here) is exactly
           # the anti-pattern deploy-from-registry.sh's own smoke() already
@@ -1658,7 +1660,7 @@ jobs:
               echo "::error::mcp-server container exited early"
               break
             fi
-            if docker exec "$MCP_ID" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8087/healthz', timeout=4)" 2>/dev/null; then
+            if docker exec "$MCP_ID" python3 -c "import http.client; c=http.client.HTTPConnection('localhost', 8087, timeout=4); c.request('GET', '/healthz'); raise SystemExit(c.getresponse().status != 200)" 2>/dev/null; then
               up=true
               break
             fi
@@ -1703,7 +1705,7 @@ jobs:
               echo "::error::web-ssh-gateway container exited early"
               break
             fi
-            if docker exec "$GW_ID" python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8085/health', timeout=4)" 2>/dev/null; then
+            if docker exec "$GW_ID" python3 -c "import http.client; c=http.client.HTTPConnection('localhost', 8085, timeout=4); c.request('GET', '/health'); raise SystemExit(c.getresponse().status != 200)" 2>/dev/null; then
               up=true
               break
             fi
