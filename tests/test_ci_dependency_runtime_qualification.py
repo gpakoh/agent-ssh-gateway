@@ -498,7 +498,7 @@ def test_editable_native_workflow_uses_pinned_modes():
                 ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
     assert 'git ls-tree "$GITHUB_SHA" -- uv.toml setup.py setup.cfg' in workflow
     assert 'produce-editable | tee' in workflow
-    assert 'consume-commands "$consumer" "$receipt"' in workflow
+    assert 'consume-commands "$consumer" "$receipt" "$portable_receipt"' in workflow
     assert "README.md Makefile app" in workflow
     assert "--network none" in workflow
 
@@ -1134,7 +1134,13 @@ def test_managed_dependency_consumer_checks_receipt_before_execution(tmp_path, m
                         lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
     monkeypatch.setattr(q, "_consumer", lambda *args, **kwargs: pytest.fail("unverified consumer"))
     with pytest.raises(ValueError, match="producer receipt mismatch"):
-        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [], ["source-a", "0" * 64])
+        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [],
+                                   ["source-a", "0" * 64, "0" * 64])
+    local = q.managed_dependency_receipt(source, deps, tree, q.BACKEND_HASH)
+    monkeypatch.setattr(q, "observe_portable_artifact", lambda *args, **kwargs: "a" * 64)
+    with pytest.raises(ValueError, match="portable managed artifact receipt mismatch"):
+        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [],
+                                   ["source-a", local, "0" * 64])
 
 
 def test_managed_dependencies_workflow_is_dispatch_only():
@@ -1144,5 +1150,55 @@ def test_managed_dependencies_workflow_is_dispatch_only():
     section = workflow.split('if [ "$MANAGED_DEPS" = true ]; then', 1)[1].split("exit 0", 1)[0]
     assert section.count("produce-managed-editable") == 1
     assert "consume-managed-commands" in section
+    assert '"$receipt" "$portable_receipt"' in section
     assert "--network none" in section and "readonly,volume-nocopy" in section
     assert "source-a source-b" in section
+
+
+def test_portable_tree_identity_survives_independent_inodes(tmp_path):
+    roots = [tmp_path / name for name in ("producer", "consumer")]
+    for root in roots:
+        root.mkdir()
+        root.chmod(0o755)
+        (root / "pkg").mkdir()
+        (root / "pkg").chmod(0o755)
+        (root / "pkg/module.py").write_bytes(b"x=1")
+        (root / "pkg/module.py").chmod(0o644)
+        (root / "alias").symlink_to("pkg/module.py")
+    a, b = roots
+    owner = os.geteuid()
+    assert q.runtime_snapshot(a, owner=owner)["sha256"] != q.runtime_snapshot(b, owner=owner)["sha256"]
+    expected = q.portable_tree_sha256(a, owner=owner)
+    assert q.portable_tree_sha256(b, owner=owner) == expected
+    (b / "pkg/module.py").write_bytes(b"x=2")
+    assert q.portable_tree_sha256(b, owner=owner) != expected
+    (b / "pkg/module.py").write_bytes(b"x=1")
+    (b / "pkg/module.py").chmod(0o600)
+    assert q.portable_tree_sha256(b, owner=owner) != expected
+    (b / "pkg/module.py").chmod(0o644)
+    (b / "alias").unlink()
+    (b / "alias").symlink_to("./pkg/module.py")
+    assert q.portable_tree_sha256(b, owner=owner) != expected
+    (b / "alias").unlink()
+    (b / "alias").symlink_to(a / "pkg/module.py")
+    with pytest.raises(ValueError, match="escapes"):
+        q.portable_tree_sha256(b, owner=owner)
+
+
+def test_portable_artifact_receipt_binds_inputs(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    (tmp_path / "uv.lock").write_text("lock")
+    args = (tmp_path, "a" * 64, q.BACKEND_HASH)
+    base = q.portable_artifact_receipt(*args, target_version=q.BASE_PYTHON_VERSION)
+    managed = q.portable_artifact_receipt(*args, target_version=q.MANAGED_PYTHON_VERSION,
+                                          managed_sha256="b" * 64)
+    assert base != managed
+    assert managed != q.portable_artifact_receipt(*args, target_version=q.MANAGED_PYTHON_VERSION,
+                                                    managed_sha256="c" * 64)
+    with pytest.raises(ValueError, match="managed"):
+        q.portable_artifact_receipt(*args, target_version=q.MANAGED_PYTHON_VERSION)
+    with pytest.raises(ValueError, match="backend"):
+        q.portable_artifact_receipt(tmp_path, "a" * 64, "d" * 64,
+                                    target_version=q.BASE_PYTHON_VERSION)
+    (tmp_path / "uv.lock").write_text("changed")
+    assert base != q.portable_artifact_receipt(*args, target_version=q.BASE_PYTHON_VERSION)
