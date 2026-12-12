@@ -40,7 +40,7 @@ SHARED_HOOK_PINS = {
 }
 CONSUMER_UIDS = (1001, 1002)
 TESTS = ("tests/test_build_info.py", "tests/test_circuit_breaker.py")
-SOURCE_FILES = frozenset(("pyproject.toml", "uv.lock", "README.md",
+SOURCE_FILES = frozenset(("pyproject.toml", "uv.lock", "README.md", "Makefile",
                           "tests/__init__.py", "tests/conftest.py", *TESTS))
 MAX_SOURCE_BYTES = 32 * 1024**2
 MAX_SOURCE_ENTRIES = 4000
@@ -431,6 +431,148 @@ print('CI_RUNTIME_EDITABLE_METADATA_PASS', label, version, flush=True)
     return python
 
 
+# Only commands actually used by the current CI recipes. Never copy a
+# shared generated script: its shebang points at the dependency-only venv.
+CI_ENTRYPOINTS = {
+    "pytest": "_pytest.config:_console_main",
+    "coverage": "coverage.cmdline:main",
+    "mypy": "mypy.__main__:console_entry",
+    "pip-audit": "pip_audit._cli:audit",
+}
+PRIVATE_CLI_INSTALL = """
+import importlib.metadata as m
+import json
+import os
+import pathlib
+import sys
+entries = json.loads(sys.argv[1])
+runtime = pathlib.Path(sys.argv[2])
+private = pathlib.Path(sys.prefix)
+python = private / 'bin/python'
+assert pathlib.Path(sys.executable) == python
+assert all(c not in str(python) for c in (' ', '\\n', '\\r'))
+available = m.entry_points(group='console_scripts')
+# Validate every requested entry before creating anything.
+for name, target in entries.items():
+    matches = [ep for ep in available if ep.name == name]
+    assert len(matches) == 1 and matches[0].value == target, name
+    assert not (private / 'bin' / name).exists()
+    assert not (private / 'bin' / name).is_symlink()
+ruff = runtime / 'bin/ruff'
+assert not (private / 'bin/ruff').exists()
+assert not (private / 'bin/ruff').is_symlink()
+for name, target in entries.items():
+    module, func = target.split(':')
+    script = (f'#!{python} -B\\nimport sys\\n'
+              f'assert sys.prefix == {str(private)!r}\\n'
+              f'from {module} import {func}\\n'
+              f'if __name__ == "__main__":\\n    sys.exit({func}())\\n')
+    path = private / 'bin' / name
+    with path.open('x', encoding='utf-8') as f:
+        f.write(script)
+    path.chmod(0o755)
+(private / 'bin/ruff').symlink_to(ruff)
+"""
+
+
+def check_shared_ruff(runtime: Path, *, owner: int = 0) -> Path:
+    binary = runtime / "bin/ruff"
+    st = binary.lstat()
+    if (binary.resolve(strict=True) != binary or not stat.S_ISREG(st.st_mode)
+            or st.st_uid != owner or st.st_nlink != 1
+            or st.st_mode & 0o022 or not st.st_mode & 0o001
+            or st.st_dev != runtime.stat().st_dev
+            or not os.statvfs(binary).f_flag & os.ST_RDONLY):
+        raise ValueError("unqualified shared ruff binary")
+    with binary.open("rb") as handle:
+        if handle.read(4) != b"\x7fELF":
+            raise ValueError("shared ruff is not ELF")
+    return binary
+
+
+def command_env(env: dict[str, str], private: Path, uv: Path) -> dict[str, str]:
+    # No shared bin fallback: Python commands must run their private wrapper.
+    return dict(env, PATH=f"{private / 'bin'}:{uv.parent}:/usr/bin:/bin",
+                VIRTUAL_ENV=str(private), UV_PROJECT_ENVIRONMENT=str(private),
+                UV_NO_SYNC="1", UV_FROZEN="1", UV_OFFLINE="1",
+                UV_PYTHON_DOWNLOADS="never", UV_NO_PROGRESS="1",
+                UV_CACHE_DIR=str(Path(env["HOME"]) / "uv-cache"))
+
+
+def qualify_commands(source: Path, runtime: Path, python: Path, uid: int,
+                     env: dict[str, str], label: str) -> None:
+    uv_name = shutil.which("uv")
+    if not uv_name:
+        raise ValueError("missing CI uv")
+    uv = Path(uv_name)
+    private = python.parent.parent
+    cwd = editable_launch_cwd(source)
+    ruff = check_shared_ruff(runtime)
+    offline = command_env(env, private, uv)
+    baseline = distribution_set(python, cwd, offline, uid)
+    _run([str(python), "-I", "-B", "-c", PRIVATE_CLI_INSTALL,
+          json.dumps(CI_ENTRYPOINTS, sort_keys=True), str(runtime)],
+         cwd, offline, 30, consumer_uid=uid)
+    if (private / "bin/ruff").readlink() != ruff:
+        raise ValueError("private ruff target mismatch")
+    probe = """
+import importlib.metadata as m
+import pathlib
+import sys
+import app
+assert sys.prefix == sys.argv[1]
+assert pathlib.Path(sys.executable) == pathlib.Path(sys.argv[1]) / 'bin/python'
+assert pathlib.Path(app.__file__).resolve().is_relative_to(sys.argv[2])
+assert m.version('agent-ssh-gateway') == sys.argv[3]
+"""
+    version = editable_version(source)
+    _run([str(uv), "run", "python", "-I", "-B", "-c", probe,
+          str(private), str(source), version], source, offline, 30, consumer_uid=uid)
+    # Exercise the actual canonical Makefile recipe with the same shard
+    # floor override as CI, but a bounded tracked test subset.
+    junit = source / "qualification-junit.xml"
+    _run(["make", "test-unit", f"PYTEST_UNIT_TARGETS={' '.join(TESTS)}",
+          "PYTEST_UNIT_COV_FAIL_UNDER=0", f"PYTEST_UNIT_ARGS=--junitxml={junit}"],
+         source, offline, 120, consumer_uid=uid)
+    _run([str(python), "-I", "-B", "-c",
+          "import sys,xml.etree.ElementTree as ET;"
+          "s=ET.parse(sys.argv[1]).getroot().findall('.//testsuite');"
+          "assert s and sum(int(x.get('tests',0)) for x in s)==28;"
+          "assert all(int(x.get(k,0))==0 for x in s for k in ('errors','failures','skipped'))",
+          str(junit)], cwd, offline, 30, consumer_uid=uid)
+    # An actual subprocess, using the private interpreter in isolated
+    # mode, must create separate data via the copied coverage startup hook.
+    config = source / "qualification-coveragerc"
+    prefix = source / ".coverage.subprocess"
+    _run([str(python), "-I", "-B", "-c",
+          "import pathlib,sys; pathlib.Path(sys.argv[1]).open('x').write('[run]\\nparallel = true\\nsource = app\\n')",
+          str(config)], cwd, offline, 30, consumer_uid=uid)
+    coverage_env = dict(offline, COVERAGE_PROCESS_START=str(config), COVERAGE_FILE=str(prefix))
+    _run([str(uv), "run", "python", "-I", "-B", "-c",
+          "import subprocess,sys; subprocess.run([sys.executable,'-I','-B','-c',"
+          "'from app._ci_runtime_qualification_marker import IDENTITY; assert IDENTITY'],check=True)"],
+         source, coverage_env, 30, consumer_uid=uid)
+    data = sorted(source.glob(".coverage.subprocess.*"))
+    if not data or len(data) > 8:
+        raise ValueError("coverage subprocess did not produce bounded data")
+    combined = dict(offline, COVERAGE_FILE=str(source / ".coverage.combined"))
+    _run([str(uv), "run", "coverage", "combine", "--keep", *map(str, data),
+          str(source / ".coverage")], source, combined, 30, consumer_uid=uid)
+    _run([str(uv), "run", "coverage", "report", "-m",
+          "--include=*/app/_ci_runtime_qualification_marker.py", "--fail-under=100"],
+         source, combined, 30, consumer_uid=uid)
+    _run([str(uv), "run", "ruff", "check", "app/build_info.py", "app/circuit_breaker.py", *TESTS],
+         source, offline, 30, consumer_uid=uid)
+    _run([str(uv), "run", "mypy", "app/build_info.py", "app/circuit_breaker.py"],
+         source, offline, 90, consumer_uid=uid)
+    _run([str(uv), "run", "pip-audit", "--version"], source, offline, 30, consumer_uid=uid)
+    if distribution_set(python, cwd, offline, uid) != baseline:
+        raise ValueError("CI command execution changed private distribution set")
+    _run([str(uv), "run", "python", "-I", "-B", "-c", probe,
+          str(private), str(source), version], source, offline, 30, consumer_uid=uid)
+    print("CI_RUNTIME_COMMAND_EQUIVALENCE_PASS", label, flush=True)
+
+
 def private_allocated(private: Path) -> int:
     total = count = 0
     pending = [private]
@@ -450,7 +592,7 @@ def private_allocated(private: Path) -> int:
 
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
               previous_source: Path | None, *, readonly: bool = False,
-              backend: Path | None = None) -> None:
+              backend: Path | None = None, commands: bool = False) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
     # this consumer. No pip/uv invocation or writable dependency tree.
     marker = source / "app" / "_ci_runtime_qualification_marker.py"
@@ -517,8 +659,13 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
          source, env, 30, consumer_uid=uid)
     if backend is not None:
         python = str(private_editable(source, runtime, backend, uid, env, label))
-    _run([python, "-B", "-m", "pytest", "-q", *TESTS],
-         source, env, 120, consumer_uid=uid)
+    if commands:
+        if backend is None:
+            raise ValueError("command qualification requires private editable")
+        qualify_commands(source, runtime, Path(python), uid, env, label)
+    else:
+        _run([python, "-B", "-m", "pytest", "-q", *TESTS],
+             source, env, 120, consumer_uid=uid)
     if backend is not None:
         print("CI_RUNTIME_PRIVATE_ALLOCATED_BYTES", label, private_allocated(source / ".venv"), flush=True)
     elif (source / ".venv").exists():
@@ -603,6 +750,9 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
                  mounts: list[str], args: list[str]) -> None:
     store = VOLUME_STORE
     runtime = store / "runtime"
+    commands = mode == "consume-commands"
+    if commands:
+        mode = "consume-editable"
     editable = mode in ("produce-editable", "consume-editable")
     if editable:
         mode = mode.removesuffix("-editable")
@@ -636,7 +786,7 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     if volume_receipt(source, before, interpreter, build_hash) != expected:
         raise ValueError("producer receipt mismatch")
     _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
-              None, readonly=True, backend=backend if editable else None)
+              None, readonly=True, backend=backend if editable else None, commands=commands)
     after = runtime_snapshot(runtime, interpreter=interpreter)
     after_build = backend_digest(backend) if editable else None
     if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
