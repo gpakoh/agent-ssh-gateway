@@ -1048,7 +1048,80 @@ def select_python312_catalog(rows: object) -> str:
     return url
 
 
-def discover_python312_catalog() -> None:
+PYTHON312_CATALOG_URL = (
+    "https://releases.astral.sh/github/python-build-standalone/releases/download/"
+    "20261026/cpython-3.12.16%2B20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+)
+# Untrusted corroboration only. The diagnostic must independently reveal the
+# expected digest from the existing native uv built-in download catalog.
+PYTHON312_CROSSCHECK = "ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20"
+
+
+def catalog_checksum_diagnostic(diagnostic: str, fixture_sha256: str) -> str:
+    """Fail closed unless uv explicitly reports a checksum mismatch."""
+    if len(diagnostic) > 16384 or not re.search(
+            r"(?i)(?:sha-?256|hash|checksum).{0,80}(?:mismatch|did not match|does not match|verification failed)",
+            diagnostic):
+        raise ValueError("native checksum mismatch not established")
+    expected = re.findall(r"(?im)\bexpected(?:\s+(?:sha-?256|hash|checksum))?\s*[:=]?\s*([0-9a-f]{64})\b",
+                          diagnostic)
+    actual = re.findall(r"(?im)\b(?:actual|computed|got|found)(?:\s+(?:sha-?256|hash|checksum))?\s*[:=]?\s*([0-9a-f]{64})\b",
+                        diagnostic)
+    if (len(expected) != 1 or actual != [fixture_sha256]
+            or expected[0] == fixture_sha256 or expected[0] != PYTHON312_CROSSCHECK):
+        raise ValueError("native checksum diagnostic is missing, ambiguous or disagrees")
+    return expected[0]
+
+
+def discover_native_checksum(uv: str, url: str, env: dict[str, str]) -> None:
+    if url != PYTHON312_CATALOG_URL:
+        raise ValueError("native catalog release changed")
+    help_text = subprocess.check_output([uv, "python", "install", "--help"],
+                                        env=env, text=True, timeout=10)
+    if any(flag not in help_text for flag in ("--mirror", "--offline", "--install-dir", "--no-bin")):
+        raise ValueError("native uv does not advertise required fixture options")
+    with tempfile.TemporaryDirectory(prefix="ci-runtime-negative-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        mirror = root / "mirror"
+        release = mirror / "20261026"
+        release.mkdir(parents=True)
+        filename = url.rsplit("/", 1)[1].replace("%2B", "+")
+        fixture = release / filename
+        marker = b"CI checksum negative fixture; not an interpreter.\n"
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("python/CI_NEGATIVE_FIXTURE.txt")
+            member.mode = 0o644
+            member.size = len(marker)
+            archive.addfile(member, io.BytesIO(marker))
+        fixture_sha256 = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        install = root / "install"
+        install.mkdir()
+        isolated_env = dict(env, HOME=str(root), TMPDIR=str(root),
+                            XDG_DATA_HOME=str(root / "data"),
+                            XDG_CACHE_HOME=str(root / "cache"),
+                            UV_CACHE_DIR=str(root / "uv-cache"))
+        result = subprocess.run(
+            [uv, "python", "install", PYTHON312_KEY, "--mirror", mirror.as_uri(),
+             "--install-dir", str(install), "--no-bin", "--offline", "--no-config",
+             "--no-cache", "--no-progress", "--color", "never"],
+            cwd=root, env=isolated_env, capture_output=True, text=True, timeout=40)
+        diagnostic = result.stdout + result.stderr
+        print("CI_RUNTIME_NEGATIVE_FIXTURE_SHA256", fixture_sha256, flush=True)
+        print(diagnostic[:16384], flush=True)
+        if result.returncode == 0:
+            raise ValueError("native uv unexpectedly accepted negative fixture")
+        if any(p.is_dir() or p.is_symlink() or p.name not in {".gitignore", ".lock"}
+               for p in install.iterdir()):
+            raise ValueError("negative fixture left unexpected installed data")
+        expected = catalog_checksum_diagnostic(diagnostic, fixture_sha256)
+        print("CI_RUNTIME_PYTHON312_NATIVE_CHECKSUM_PASS", json.dumps({
+            "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
+            "catalog_expected_sha256": expected, "fixture_actual_sha256": fixture_sha256,
+            "fixture_rejected": True, "interpreter_installed": False,
+        }, sort_keys=True), flush=True)
+
+
+def discover_python312_catalog(*, checksum: bool = False) -> None:
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise ValueError("catalog discovery requires network none")
     uv = shutil.which("uv")
@@ -1069,6 +1142,8 @@ def discover_python312_catalog() -> None:
         "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
         "archive_sha256_verified": False, "installed": False,
     }, sort_keys=True), flush=True)
+    if checksum:
+        discover_native_checksum(uv, url, env)
 
 
 def main() -> None:
@@ -1081,8 +1156,8 @@ def main() -> None:
     interpreter = PYTHON.resolve(strict=True)
     if Path(sys.executable).resolve(strict=True) != interpreter:
         raise ValueError("running interpreter differs from admitted base")
-    if sys.argv[1:] == ["catalog312"]:
-        discover_python312_catalog()
+    if sys.argv[1:] in (["catalog312"], ["checksum312"]):
+        discover_python312_catalog(checksum=sys.argv[1:] == ["checksum312"])
         return
     os.umask(0o022)
     # The container owns the tmpfs lifetime; no root traversal of consumer-

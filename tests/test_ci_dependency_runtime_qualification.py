@@ -909,3 +909,29 @@ def test_shared_site_is_selected_by_exact_target_version(tmp_path):
     assert q.shared_site(tmp_path, q.MANAGED_PYTHON_VERSION) == site312
     with pytest.raises(ValueError, match="unqualified"):
         q.shared_site(tmp_path, "3.13.0")
+
+
+def test_catalog_checksum_requires_exact_native_mismatch():
+    actual = "a" * 64
+    diagnostic = f"SHA256 checksum mismatch\nExpected: {q.PYTHON312_CROSSCHECK}\nActual: {actual}"
+    assert q.catalog_checksum_diagnostic(diagnostic, actual) == q.PYTHON312_CROSSCHECK
+    for bad in (
+        diagnostic.replace("mismatch", "unavailable"),
+        diagnostic.replace(q.PYTHON312_CROSSCHECK, "b" * 64),
+        diagnostic.replace(actual, "b" * 64),
+        diagnostic + f"\nExpected: {q.PYTHON312_CROSSCHECK}",
+        diagnostic.replace("Actual:", "Unknown:"),
+    ):
+        with pytest.raises(ValueError):
+            q.catalog_checksum_diagnostic(bad, actual)
+
+
+def test_native_checksum_mode_is_dispatch_only_and_isolated():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_checksum_only" in workflow
+    section = workflow.split('if [ "$CHECKSUM_ONLY" = true ]; then', 1)[1].split(
+        'if [ "$CATALOG_ONLY" = true ]; then', 1)[0]
+    assert "--network none" in section
+    assert "--read-only" in section and "noexec,size=32m" in section
+    assert "checksum312" in section and "--mount" not in section

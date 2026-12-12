@@ -941,6 +941,19 @@ path. No managed interpreter execution, mount admission or acquisition
 is wired until the upstream pin is established and actual qualification
 passes. Synthetic receipt tests do not attest the upstream tree.
 
+The explicit dispatch-only `python312_checksum_only` experiment uses
+an offline local file mirror with a tiny gzip tar containing a single
+non-executable text marker. It retains the native uv built-in catalog,
+requires a rejected install and an explicit expected/actual checksum
+mismatch, compares the actual checksum with the locally computed fixture
+hash, and checks for absence of installed interpreter data. A third-party
+lock record is corroboration only, never the trusted pin by itself.
+The isolated container has a read-only rootfs, no network, no capabilities,
+no executable tmpfs and no persistent volume. A missing or ambiguous
+native diagnostic fails closed. This can establish the expected hash from
+the pinned native base catalog, not a publisher signature or verification
+of the actual upstream archive. No real interpreter is downloaded here.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only
