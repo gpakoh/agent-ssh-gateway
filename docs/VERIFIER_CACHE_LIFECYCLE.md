@@ -907,6 +907,25 @@ this mode. The URL observation is not an archive checksum, and does
 not authorize download or runtime admission. Independently confirm the
 published checksum and pin it before the next acquisition experiment.
 
+The native catalog run 31649 observed the exact Astral release build
+`20261026` and archive `cpython-3.12.16+20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz`.
+The independently trusted archive checksum is still a blocking prerequisite.
+A separate pure local extraction helper now requires a reviewed SHA-256,
+opens one regular single-link owned file without following symlinks, hashes
+before extraction and checks file identity again at completion. It accepts
+only a fresh private destination and the `python/` hierarchy, bounds the
+compressed file to 64 MiB, total decompressed tar to 320 MiB, regular-file
+payload to 256 MiB and entries (including implicit directories) to 20,000. Unknown/special/sparse
+or hardlinked entries, unsafe permissions, duplicate paths, non-directory
+ancestors, escaping/unresolved symlinks and invalid trailing gzip/tar data
+fail closed. Links are created only after regular files; modes are sealed
+on the fresh tree and a full content/inode snapshot is returned. A failed
+extraction retains at most a bounded disposable partial tree; it is not an
+admission receipt. No interpreter is executed by this helper. The fixtures
+are not upstream archive bytes, so actual archive layout and budgets must
+still pass native qualification. No download or producer/consumer switch
+is wired until the independent pin and ABI contract are verified.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

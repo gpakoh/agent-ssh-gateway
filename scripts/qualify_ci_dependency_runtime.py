@@ -7,10 +7,13 @@ No persistent cache, source installation, image build or runtime promotion.
 from __future__ import annotations
 
 import errno
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import socket
@@ -796,6 +799,158 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
 
 
 PYTHON312_KEY = "cpython-3.12.16-linux-x86_64-gnu"
+
+
+# Bounds apply before decompression, during tar parsing (including headers
+# and PAX metadata), and to the extracted regular-file payload separately.
+MAX_PYTHON_ARCHIVE_BYTES = 64 * 1024**2
+MAX_PYTHON_TAR_BYTES = 320 * 1024**2
+MAX_PYTHON_TREE_BYTES = 256 * 1024**2
+MAX_PYTHON_TREE_ENTRIES = 20000
+
+
+class BoundedTarReader(io.RawIOBase):
+    def __init__(self, stream: gzip.GzipFile, limit: int):
+        super().__init__()
+        self.stream = stream
+        self.remaining = limit
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            raise ValueError("unbounded Python tar read")
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise ValueError("Python tar expansion budget exceeded")
+        return data
+
+
+def _archive_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def unpack_python312_archive(archive_path: Path, destination: Path,
+                             expected_sha256: str, *, owner: int = 0) -> dict[str, int | str]:
+    """Prepare a fresh interpreter tree; never acquire or execute an interpreter.
+
+    The caller must supply a separately reviewed, exact upstream pin. A failure
+    retains only the disposable partial destination, not an admitted runtime.
+    """
+    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("missing reviewed Python archive SHA-256")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Python archive destination must be fresh")
+    parent = destination.parent
+    parent_stat = parent.lstat()
+    if (parent.resolve(strict=True) != parent or not stat.S_ISDIR(parent_stat.st_mode)
+            or parent_stat.st_uid != owner or parent_stat.st_mode & 0o022):
+        raise ValueError("untrusted Python archive destination parent")
+    fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        observed = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != owner
+                or observed.st_nlink != 1 or observed.st_mode & 0o022
+                or not 0 < observed.st_size <= MAX_PYTHON_ARCHIVE_BYTES):
+            raise ValueError("unsafe Python archive file")
+        if hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha256:
+            raise ValueError("Python archive SHA-256 mismatch")
+        if _archive_identity(os.fstat(handle.fileno())) != _archive_identity(observed):
+            raise ValueError("Python archive changed before extraction")
+        handle.seek(0)
+        destination.mkdir(mode=0o755)
+        destination.chmod(0o755)
+        seen: dict[str, str] = {}
+        nodes: set[Path] = set()
+        links: list[tuple[Path, str]] = []
+        total = 0
+        with gzip.GzipFile(fileobj=handle, mode="rb") as decompressed:
+            reader = BoundedTarReader(decompressed, MAX_PYTHON_TAR_BYTES)
+            with tarfile.open(fileobj=reader, mode="r|") as archive:
+                for member in archive:
+                    name = member.name
+                    path = Path(name)
+                    if (not path.parts or path.parts[0] != "python"
+                            or path.is_absolute() or path.as_posix() != name.rstrip("/")
+                            or ".." in path.parts or name in seen or len(name) > 1024
+                            or "\\" in name or "\x00" in name
+                            or len(path.parts) > 32):
+                        raise ValueError("unsafe Python archive member path")
+                    # Count implicit directories before creating them as well.
+                    nodes.update((path, *(a for a in path.parents if a.parts)))
+                    if len(nodes) > MAX_PYTHON_TREE_ENTRIES:
+                        raise ValueError("Python archive entry budget exceeded")
+                    if any(seen.get(a.as_posix()) in {"file", "link"} for a in path.parents):
+                        raise ValueError("Python archive member has non-directory ancestor")
+                    target = destination / path
+                    if member.mode & 0o7000 or member.sparse is not None or member.size < 0:
+                        raise ValueError("unsafe Python archive member metadata")
+                    if member.isdir():
+                        if member.size:
+                            raise ValueError("Python archive directory has payload")
+                        target.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        seen[name] = "dir"
+                    elif member.isfile():
+                        total += member.size
+                        if total > MAX_PYTHON_TREE_BYTES:
+                            raise ValueError("Python archive payload budget exceeded")
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        payload = archive.extractfile(member)
+                        if payload is None:
+                            raise ValueError("Python archive payload missing")
+                        with payload, target.open("xb") as output:
+                            shutil.copyfileobj(payload, output, length=65536)
+                        if target.stat().st_size != member.size:
+                            raise ValueError("Python archive payload length mismatch")
+                        target.chmod(0o755 if member.mode & 0o111 else 0o644)
+                        seen[name] = "file"
+                    elif member.issym():
+                        link = member.linkname
+                        resolved = posixpath.normpath(posixpath.join(path.parent.as_posix(), link))
+                        if (member.size or not link or len(link) > 1024
+                                or link.startswith("/") or "\\" in link or "\x00" in link
+                                or not (resolved == "python" or resolved.startswith("python/"))
+                                or target.exists() or target.is_symlink()):
+                            raise ValueError("unsafe Python archive symlink")
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        links.append((target, link))
+                        seen[name] = "link"
+                    else:
+                        raise ValueError("Python archive special or hardlinked entry")
+                # Drain the tar stream buffer before closing; a zero header
+                # must not conceal a second payload in already-read bytes.
+                while chunk := archive.fileobj.read(65536):
+                    if any(chunk):
+                        raise ValueError("nonzero trailing Python tar data")
+            # Consume remaining bytes to validate the gzip trailer and bound
+            # any hidden trailing decompression, even after the tar terminator.
+            while chunk := reader.read(65536):
+                if any(chunk):
+                    raise ValueError("nonzero trailing Python tar data")
+        for target, link in links:
+            target.symlink_to(link)
+        tree = destination / "python"
+        for target, _ in links:
+            try:
+                resolved_path = target.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError("unresolved Python archive symlink") from exc
+            if not resolved_path.is_relative_to(tree):
+                raise ValueError("Python archive symlink escapes interpreter tree")
+        executable = tree / "bin/python3.12"
+        if (not executable.is_file() or not executable.resolve(strict=True).is_relative_to(tree)
+                or not executable.stat().st_mode & 0o111):
+            raise ValueError("Python archive lacks executable interpreter")
+        if not (tree / "lib/python3.12/os.py").is_file():
+            raise ValueError("Python archive lacks standard library")
+        if (_archive_identity(os.fstat(handle.fileno())) != _archive_identity(observed)
+                or _archive_identity(archive_path.lstat()) != _archive_identity(observed)):
+            raise ValueError("Python archive changed during extraction")
+        # Inherited default ACLs can widen mkdir modes despite umask.
+        # Normalize only the freshly extracted, preflighted private tree.
+        seal_runtime(tree, owner=owner)
+        snapshot = runtime_snapshot(tree, owner=owner)
+        return {"archive_sha256": expected_sha256, **snapshot}
 
 
 def select_python312_catalog(rows: object) -> str:

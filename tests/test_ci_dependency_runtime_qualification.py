@@ -693,3 +693,142 @@ def test_native_catalog_mode_never_applies_to_pull_request():
     assert "--network none" in discovery and "--cap-drop ALL" in discovery
     assert "catalog312" in discovery and "exit 0" in discovery
     assert "--mount" not in discovery and "docker volume create" not in discovery
+
+
+def _python_archive(tmp_path, extra=(), *, baseline=True):
+    import hashlib
+
+    path = tmp_path / "python.tar.gz"
+    entries = [
+        ("python", "dir", "", 0o755),
+        ("python/bin/python3.12", "file", b"fixture not executable code", 0o755),
+        ("python/bin/python3", "link", "python3.12", 0o777),
+        ("python/lib/python3.12/os.py", "file", b"# fixture", 0o644),
+        ("python/lib/alias", "link", "../bin/python3", 0o777),
+    ] if baseline else []
+    with tarfile.open(path, "w:gz") as archive:
+        for name, kind, value, mode in [*entries, *extra]:
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            if kind == "dir":
+                member.type = tarfile.DIRTYPE
+            elif kind in {"link", "hardlink"}:
+                member.type = tarfile.SYMTYPE if kind == "link" else tarfile.LNKTYPE
+                member.linkname = value
+            elif kind == "fifo":
+                member.type = tarfile.FIFOTYPE
+            else:
+                member.size = len(value)
+                archive.addfile(member, io.BytesIO(value))
+                continue
+            archive.addfile(member)
+    path.chmod(0o600)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_python_archive_verified_before_extraction(tmp_path):
+    archive, digest = _python_archive(tmp_path)
+    destination = tmp_path / "unpacked"
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        q.unpack_python312_archive(archive, destination, "0" * 64, owner=os.geteuid())
+    assert not destination.exists()
+    with pytest.raises(ValueError, match="missing reviewed"):
+        q.unpack_python312_archive(archive, destination, "", owner=os.geteuid())
+    assert not destination.exists()
+    receipt = q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+    tree = destination / "python"
+    assert receipt["archive_sha256"] == digest
+    assert receipt["sha256"] == q.runtime_snapshot(tree, owner=os.geteuid())["sha256"]
+    assert (tree / "lib/alias").resolve() == tree / "bin/python3.12"
+    assert (tree / "bin/python3.12").read_bytes() == b"fixture not executable code"
+    assert (tree / "bin/python3.12").stat().st_mode & 0o777 == 0o755
+    with pytest.raises(ValueError, match="fresh"):
+        q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("extra", [
+    ("../escape", "file", b"x", 0o644),
+    ("/python/escape", "file", b"x", 0o644),
+    ("python/../escape", "file", b"x", 0o644),
+    ("other/file", "file", b"x", 0o644),
+    ("python/bin/python3.12", "file", b"duplicate", 0o755),
+    ("python/bin/python3/child", "file", b"x", 0o644),
+    ("python/bin/escape", "link", "../../../escape", 0o777),
+    ("python/bin/escape", "link", "/etc/passwd", 0o777),
+    ("python/bin/broken", "link", "missing", 0o777),
+    ("python/bin/loop", "link", "loop", 0o777),
+    ("python/bin/hardlink", "hardlink", "python/bin/python3.12", 0o644),
+    ("python/bin/fifo", "fifo", "", 0o644),
+    ("python/bin/setuid", "file", b"x", 0o4755),
+])
+def test_python_archive_unsafe_entries_refused(tmp_path, extra):
+    archive, digest = _python_archive(tmp_path, [extra])
+    with pytest.raises(ValueError, match="member path|ancestor|symlink|special or hardlinked|member metadata"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+    assert not (tmp_path / "escape").exists()
+
+
+@pytest.mark.parametrize("limit", ["MAX_PYTHON_ARCHIVE_BYTES", "MAX_PYTHON_TAR_BYTES",
+                                   "MAX_PYTHON_TREE_BYTES", "MAX_PYTHON_TREE_ENTRIES"])
+def test_python_archive_bounded(tmp_path, monkeypatch, limit):
+    archive, digest = _python_archive(tmp_path)
+    monkeypatch.setattr(q, limit, 1)
+    with pytest.raises((ValueError, tarfile.ReadError)):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_refuses_linked_input_and_untrusted_parent(tmp_path):
+    archive, digest = _python_archive(tmp_path)
+    linked = tmp_path / "linked"
+    linked.symlink_to(archive)
+    with pytest.raises(OSError):
+        q.unpack_python312_archive(linked, tmp_path / "unpacked", digest, owner=os.geteuid())
+    os.link(archive, tmp_path / "hardlink")
+    with pytest.raises(ValueError, match="unsafe Python archive file"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+    (tmp_path / "hardlink").unlink()
+    parent = tmp_path / "writable"
+    parent.mkdir(mode=0o777)
+    parent.chmod(0o777)
+    with pytest.raises(ValueError, match="untrusted"):
+        q.unpack_python312_archive(archive, parent / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_requires_interpreter_and_stdlib(tmp_path):
+    archive, digest = _python_archive(tmp_path, [
+        ("python/bin/python3.12", "file", b"x", 0o755)
+    ], baseline=False)
+    with pytest.raises(ValueError, match="standard library"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("kind", ["hidden-tar", "gzip-trailer", "trailing-budget"])
+def test_python_archive_rejects_bad_trailing_stream(tmp_path, monkeypatch, kind):
+    import gzip
+    import hashlib
+
+    archive, _ = _python_archive(tmp_path)
+    compressed = archive.read_bytes()
+    plain = gzip.decompress(compressed)
+    if kind == "gzip-trailer":
+        compressed = compressed[:-1] + bytes([compressed[-1] ^ 0xff])
+    elif kind == "hidden-tar":
+        compressed = gzip.compress(plain + b"hidden data")
+    else:
+        compressed = gzip.compress(plain + b"\x00" * 65536)
+        monkeypatch.setattr(q, "MAX_PYTHON_TAR_BYTES", len(plain) + 1024)
+    archive.write_bytes(compressed)
+    digest = hashlib.sha256(compressed).hexdigest()
+    with pytest.raises((ValueError, EOFError, OSError, tarfile.ReadError)):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_counts_implicit_directories_before_writing(tmp_path, monkeypatch):
+    archive, digest = _python_archive(tmp_path, [
+        ("python/a/b/c/d/file", "file", b"x", 0o644)
+    ], baseline=False)
+    monkeypatch.setattr(q, "MAX_PYTHON_TREE_ENTRIES", 5)
+    destination = tmp_path / "unpacked"
+    with pytest.raises(ValueError, match="entry budget"):
+        q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+    assert not list(destination.iterdir())
