@@ -32,6 +32,12 @@ BACKEND_HASH = "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
 PROJECT_NAME = "agent-ssh-gateway"
 BUILD_CONTRACT = {"requires": ["setuptools>=68.0"], "build-backend": "setuptools.build_meta"}
 PRIVATE_BUDGET = 8 * 1024**2
+# Exact generated uv/coverage hooks observed in the locked verifier.
+SHARED_HOOK_PINS = {
+    "_virtualenv.pth": "69ac3d8f27e679c81b94ab30b3b56e9cd138219b1ba94a1fa3606d5a76a1433d",
+    "_virtualenv.py": "cfb3db86aaa53bb62b5ff764970bec2d71c9228590a0ebec57f6ec926cc0bf1a",
+    "a1_coverage.pth": "ef2ed06d19867ec669c09a804060666a9cd5e383af0a9d11aa2de79b77d448e8",
+}
 CONSUMER_UIDS = (1001, 1002)
 TESTS = ("tests/test_build_info.py", "tests/test_circuit_breaker.py")
 SOURCE_FILES = frozenset(("pyproject.toml", "uv.lock", "README.md",
@@ -274,15 +280,60 @@ def acquire_backend(root: Path, runtime: Path, directory: Path) -> str:
     return backend_digest(directory)
 
 
+def shared_hooks(site: Path) -> dict[str, str]:
+    """Admit only exact known startup hooks; never run unknown shared .pth."""
+    paths = {p.name for p in site.glob("*.pth")}
+    unknown = paths - {"_virtualenv.pth", "a1_coverage.pth"}
+    if unknown:
+        raise ValueError(f"shared site requires unqualified .pth processing: {sorted(unknown)}")
+    if "_virtualenv.pth" in paths:
+        paths.add("_virtualenv.py")
+    elif (site / "_virtualenv.py").exists() or (site / "_virtualenv.py").is_symlink():
+        raise ValueError("unpaired virtualenv hook")
+    pins = {}
+    for name in sorted(paths):
+        path = site / name
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or not 0 < st.st_size <= 16384):
+            raise ValueError(f"unsafe shared hook: {name}")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != SHARED_HOOK_PINS[name]:
+            raise ValueError(f"shared hook hash mismatch: {name} sha256={digest}")
+        pins[name] = digest
+    return pins
+
+
 def shared_site(runtime: Path) -> Path:
     site = runtime / "lib/python3.11/site-packages"
     if site.resolve(strict=True) != site or not site.is_dir():
         raise ValueError("unexpected shared site path")
-    # Python does not recursively process .pth files in a directory added
-    # by a path-only .pth. Refuse that case instead of silently changing semantics.
-    if any(site.glob("*.pth")):
-        raise ValueError("shared site requires .pth processing")
+    shared_hooks(site)
     return site
+
+
+PRIVATE_HOOK_INSTALL = """
+import hashlib
+import json
+import pathlib
+import sys
+import sysconfig
+site = pathlib.Path(sys.argv[1])
+pins = json.loads(sys.argv[2])
+private = pathlib.Path(sysconfig.get_path('purelib'))
+assert private.is_relative_to(sys.prefix)
+assert site.is_absolute()
+# The shared path is processed before a1_coverage.pth. Copy only fixed,
+# content-verified startup files, not site-packages or arbitrary hooks.
+for name, expected in pins.items():
+    assert name in {'_virtualenv.pth', '_virtualenv.py', 'a1_coverage.pth'}
+    data = (site / name).read_bytes()
+    assert len(data) <= 16384 and hashlib.sha256(data).hexdigest() == expected
+    with (private / name).open('xb') as f:
+        f.write(data)
+with (private / '_gateway_shared_runtime.pth').open('x', encoding='utf-8') as f:
+    f.write(str(site) + '\\n')
+"""
 
 
 DISTRIBUTIONS_PROBE = """
@@ -332,15 +383,11 @@ def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
           "--no-index", "--no-deps", "--link-mode", "copy", "--find-links",
           str(backend), "--python", str(python), "--editable", str(source)],
          home, offline, 120, consumer_uid=uid)
-    # This file is created by the consumer, not by the root orchestrator.
-    # No executable .pth content and no dependency tree copying.
-    _run([str(python), "-I", "-B", "-c",
-          "import pathlib,sys,sysconfig; p=pathlib.Path(sysconfig.get_path('purelib'));"
-          "assert p.is_relative_to(sys.prefix);"
-          "assert pathlib.Path(sys.argv[1]).is_absolute();"
-          "f=p/'_gateway_shared_runtime.pth';"
-          "f.open('x',encoding='utf-8').write(sys.argv[1]+'\\n')", str(site)],
-         home, offline, 30, consumer_uid=uid)
+    # Recreate only the verified startup hooks in private site-packages.
+    # The root orchestrator never writes consumer-owned paths.
+    hooks = shared_hooks(site)
+    _run([str(python), "-I", "-B", "-c", PRIVATE_HOOK_INSTALL, str(site),
+          json.dumps(hooks, sort_keys=True)], home, offline, 30, consumer_uid=uid)
     expected = sorted([*baseline, [PROJECT_NAME, version]])
     if distribution_set(python, home, offline, uid) != expected:
         raise ValueError("private editable distribution set differs")
@@ -366,6 +413,7 @@ print('CI_RUNTIME_EDITABLE_METADATA_PASS', label, version, flush=True)
 """
     _run([str(python), "-I", "-B", "-c", probe, str(source), str(runtime),
           str(private), version, label], home, offline, 30, consumer_uid=uid)
+    print("CI_RUNTIME_PRIVATE_HOOKS_PASS", label, json.dumps(hooks, sort_keys=True), flush=True)
     return python
 
 

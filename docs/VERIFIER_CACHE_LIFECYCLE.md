@@ -830,8 +830,14 @@ Each consumer creates its own no-seed venv in private tmpfs; uv performs
 an actual offline no-deps editable install with only the pinned local
 backend wheel. The shared dependency directory is added via one path-only
 .pth in that private environment, never by copying the dependency tree
-or manufacturing package metadata. Shared .pth files requiring separate
-processing are refused rather than silently skipped. An isolated
+or manufacturing package metadata. Native run 31634 correctly refused
+unprocessed shared .pth hooks. Read-only inspection of the existing verifier
+identified uv's _virtualenv.pth plus _virtualenv.py, and a1_coverage.pth.
+Only these exact SHA-256-pinned small startup files can be recreated in
+private site-packages, after verifying their content and type; the shared
+path-only .pth is processed before the coverage hook. Unknown, changed,
+unpaired or linked hooks fail closed. No general shared .pth execution is
+permitted. Full coverage subprocess equivalence remains a separate gate. An isolated
 interpreter launched from an unrelated cwd must observe exactly the
 shared normalized distribution set plus the local project, no duplicate
 names, correct direct_url.json, source marker and package-version API,

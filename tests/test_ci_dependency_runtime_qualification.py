@@ -476,7 +476,7 @@ def test_shared_site_refuses_unprocessed_pth(tmp_path):
     site.mkdir(parents=True)
     assert q.shared_site(tmp_path) == site
     (site / "other.pth").write_text("import sys\n")
-    with pytest.raises(ValueError, match="requires .pth"):
+    with pytest.raises(ValueError, match="unqualified .pth"):
         q.shared_site(tmp_path)
 
 
@@ -500,3 +500,55 @@ def test_editable_native_workflow_uses_pinned_modes():
     assert 'produce-editable | tee' in workflow
     assert 'consume-editable "$consumer" "$receipt"' in workflow
     assert "--network none" in workflow
+
+
+def test_shared_hooks_require_exact_bytes_and_companion(tmp_path, monkeypatch):
+    import hashlib
+
+    payloads = {"_virtualenv.pth": b"import _virtualenv", "_virtualenv.py": b"# fixture",
+                "a1_coverage.pth": b"# coverage fixture"}
+    pins = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    monkeypatch.setattr(q, "SHARED_HOOK_PINS", pins)
+    for name, data in payloads.items():
+        (tmp_path / name).write_bytes(data)
+    assert q.shared_hooks(tmp_path) == pins
+    (tmp_path / "a1_coverage.pth").write_bytes(b"# changed")
+    with pytest.raises(ValueError, match="shared hook hash mismatch: a1_coverage.pth"):
+        q.shared_hooks(tmp_path)
+    (tmp_path / "a1_coverage.pth").write_bytes(payloads["a1_coverage.pth"])
+    (tmp_path / "_virtualenv.pth").unlink()
+    with pytest.raises(ValueError, match="unpaired virtualenv hook"):
+        q.shared_hooks(tmp_path)
+
+
+def test_shared_hook_symlink_refused(tmp_path):
+    target = tmp_path / "target"
+    target.write_bytes(b"import _virtualenv")
+    (tmp_path / "_virtualenv.pth").symlink_to(target)
+    with pytest.raises(ValueError, match="unsafe shared hook"):
+        q.shared_hooks(tmp_path)
+
+
+def test_private_hook_install_copies_only_pinned_small_files(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import sys
+    import sysconfig
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    private = tmp_path / "private"
+    private.mkdir()
+    payloads = {"a1_coverage.pth": b"# fixture"}
+    (shared / "a1_coverage.pth").write_bytes(payloads["a1_coverage.pth"])
+    (shared / "dependency.py").write_bytes(b"# should not be copied")
+    pins = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    monkeypatch.setattr(sys, "argv", ["fixture", str(shared), json.dumps(pins)])
+    monkeypatch.setattr(sys, "prefix", str(private))
+    monkeypatch.setattr(sysconfig, "get_path", lambda name: str(private))
+    exec(q.PRIVATE_HOOK_INSTALL, {})
+    assert (private / "a1_coverage.pth").read_bytes() == payloads["a1_coverage.pth"]
+    assert (private / "_gateway_shared_runtime.pth").read_text() == str(shared) + "\n"
+    assert not (private / "dependency.py").exists()
+    with pytest.raises(FileExistsError):
+        exec(q.PRIVATE_HOOK_INSTALL, {})
