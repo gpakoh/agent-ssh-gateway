@@ -1639,6 +1639,16 @@ jobs:
           [[ "$MCP_ID" =~ ^[0-9a-f]{64}$ ]]
           echo "Smoke fixture mcp ID=$MCP_ID"
 
+          # Temporary #985 acceptance window: only this exact same-repo PR.
+          # Never pause a release. EXIT cleanup remains enabled if no fault
+          # is injected; container-local lifetime remains bounded at 900s.
+          if [[ "${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'test/smoke-runner-loss-985' }}" == "true" ]]; then
+            echo "Runner-loss acceptance window open (180s)"
+            sleep 180
+            echo "::error::Runner-loss acceptance window expired without injection"
+            exit 1
+          fi
+
           # `curl localhost:$port` (an earlier approach here) is exactly
           # the anti-pattern deploy-from-registry.sh's own smoke() already
           # documents and avoids: this job runs inside its own container on
