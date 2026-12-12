@@ -62,3 +62,30 @@ def test_trust_boundary_is_explicit_not_claimed_as_isolation() -> None:
     assert "not a security boundary" in security
     assert "out-of-repository runner admission controls" in security
     assert "registry credential" in security
+
+
+def test_smoke_probes_require_exact_http_200_and_record_ids(monkeypatch) -> None:
+    import http.client
+    import re
+    from types import SimpleNamespace
+
+    import pytest
+
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    for variable, role in (("GW_ID", "gateway"), ("MCP_ID", "mcp")):
+        assert f'echo "Smoke fixture {role} ID=${variable}"' in workflow
+        match = re.search(
+            rf'docker exec "\${variable}" python3 -c "([^"]+)"', workflow
+        )
+        assert match is not None
+        for status in (200, 201, 204, 301, 404, 503):
+            connection = SimpleNamespace(
+                request=lambda *_: None,
+                getresponse=lambda status=status: SimpleNamespace(status=status),
+            )
+            monkeypatch.setattr(
+                http.client, "HTTPConnection", lambda *_, connection=connection, **kw: connection
+            )
+            with pytest.raises(SystemExit) as result:
+                exec(match.group(1), {})  # noqa: S102
+            assert result.value.code == (status != 200)
