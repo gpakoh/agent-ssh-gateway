@@ -719,7 +719,14 @@ subsequent full snapshot still rejects unsafe link destinations and modes.
 The second native run exposed a rejected external link. The only allowed
 external links are named Python entrypoints resolving to the exact running
 base interpreter, independently checked as an owner-matched regular file
-on a read-only mount. A wrong or unknown target remains a refusal.
+on the same read-only filesystem as the container root. A wrong or unknown
+target remains a refusal. Native run 31618 and read-only inspection of the
+exact base image exposed mode 0717 on the root-owned CPython binary at
+`/opt/uv-python/cpython-3.11.18-linux-x86_64-gnu/bin/python3.11`.
+The root filesystem and interpreter filesystem must both be read-only;
+consumer attempts to open the interpreter for writing must fail. The
+mode exception is restricted to that exact base interpreter, never to
+files in the writable tmpfs dependency tree.
 
 Two separately owned source directories receive a bounded Git archive
 of actual application and selected tests. Distinct source identity

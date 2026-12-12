@@ -127,13 +127,20 @@ def test_only_exact_resolved_immutable_interpreter_link_admitted(tmp_path, monke
     bin_dir.chmod(0o700)
     interpreter = tmp_path / "real-python"
     interpreter.write_bytes(b"fixture")
-    interpreter.chmod(0o755)
+    interpreter.chmod(0o717)
     alias = tmp_path / "nominal-python"
     alias.symlink_to(interpreter)
     (bin_dir / "python").symlink_to(interpreter)
     monkeypatch.setattr(q.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    real_stat = Path.stat
+    def same_root_device(path, *args, **kwargs):
+        if path == Path("/"):
+            return SimpleNamespace(st_dev=real_stat(interpreter).st_dev)
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "stat", same_root_device)
     snapshot = q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=alias)
     assert snapshot["entries"] == 3
+    assert interpreter.stat().st_mode & 0o777 == 0o717
     (bin_dir / "python").unlink()
     wrong = tmp_path / "different-python"
     wrong.write_bytes(b"fixture")
@@ -150,6 +157,26 @@ def test_interpreter_mount_must_be_read_only(tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     runtime.chmod(0o700)
+    with pytest.raises(ValueError, match="not an immutable"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=interpreter)
+
+
+def test_interpreter_on_other_device_refused(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"fixture")
+    interpreter.chmod(0o717)
+    monkeypatch.setattr(q.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    real_stat = Path.stat
+    def other_root_device(path, *args, **kwargs):
+        if path == Path("/"):
+            return SimpleNamespace(st_dev=real_stat(interpreter).st_dev + 1)
+        return real_stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "stat", other_root_device)
     with pytest.raises(ValueError, match="not an immutable"):
         q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=interpreter)
 

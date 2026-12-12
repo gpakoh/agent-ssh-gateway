@@ -130,9 +130,15 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
     expected = interpreter.resolve(strict=True) if interpreter is not None else None
     if expected is not None:
         st = expected.stat()
+        # The admitted legacy runner image has mode 0717 on the binary.
+        # Its immutable root mount, not the file's write bits, is the
+        # effective protection. Never extend this exception to tmpfs files.
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
-                or st.st_mode & 0o022 or not os.statvfs(expected).f_flag & os.ST_RDONLY):
-            raise ValueError("base interpreter is not an immutable regular file")
+                or not os.statvfs("/").f_flag & os.ST_RDONLY
+                or not os.statvfs(expected).f_flag & os.ST_RDONLY
+                or st.st_dev != Path("/").stat().st_dev):
+            raise ValueError("base interpreter is not an immutable regular file"
+                             f": uid={st.st_uid} mode={stat.S_IMODE(st.st_mode):04o}")
     pending = [runtime]
     while pending:
         path = pending.pop()
@@ -205,6 +211,7 @@ def _consumer(source: Path, runtime: Path, label: str, uid: int,
            "COVERAGE_FILE": str(source / ".coverage"), "LC_ALL": "C.UTF-8"}
     python = str(runtime / "bin" / "python")
     probe = """
+import errno
 import importlib.metadata
 import os
 import pathlib
@@ -224,6 +231,12 @@ if previous:
 assert pathlib.Path(app.__file__).resolve().is_relative_to(root)
 assert pathlib.Path(pytest.__file__).resolve().is_relative_to(runtime)
 assert sys.prefix == runtime and IDENTITY == label
+# Test effective read-only base protection independently of its mode bits.
+try:
+    with open(pathlib.Path(sys.executable).resolve(), "ab"):
+        raise AssertionError("consumer can open the base interpreter for writing")
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
 try:
     importlib.metadata.distribution("agent-ssh-gateway")
 except importlib.metadata.PackageNotFoundError:
