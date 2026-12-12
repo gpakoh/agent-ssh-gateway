@@ -1,0 +1,72 @@
+name: CI dependency runtime qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ci-dependency-runtime-qualification.yml'
+      - 'scripts/qualify_ci_dependency_runtime.py'
+      - 'tests/test_ci_dependency_runtime_qualification.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  workflow_dispatch:
+jobs:
+  qualify-glibc311:
+    if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
+    runs-on: docker-e2e-ci
+    timeout-minutes: 18
+    container:
+      image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7
+      HTTP_PROXY: ${{ vars.CI_DOCKER_HTTP_PROXY }}
+      HTTPS_PROXY: ${{ vars.CI_DOCKER_HTTPS_PROXY }}
+      NO_PROXY: ${{ vars.CI_DOCKER_NO_PROXY }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Qualify two source consumers of one ephemeral dependency runtime
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Id}}' "$BASE")" = "$BASE"
+          scratch="$(mktemp -d)"
+          cidfile="$scratch/container.id"
+          cleanup() {
+            local rc="$?" id=""
+            trap - EXIT INT TERM HUP
+            if [ -f "$cidfile" ]; then
+              id="$(cat "$cidfile")"
+              if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+                if docker container inspect "$id" >/dev/null 2>&1; then
+                  docker container rm -f "$id" >/dev/null || rc=1
+                elif ! docker info >/dev/null 2>&1; then
+                  rc=1
+                fi
+              else
+                echo "::error::unexpected qualification container ID" >&2
+                rc=1
+              fi
+              rm -f -- "$cidfile" || rc=1
+            fi
+            rmdir -- "$scratch" || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap 'exit 129' HUP
+          # Exact existing local base, no build, no pull, no tag, no host
+          # mounts or Docker socket in the qualification container.
+          # The acquisition requires network access. The unprivileged
+          # consumers do not inherit acquisition proxy/config credentials.
+          git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+            tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
+            docker run --rm -i --cidfile "$cidfile" --pull never --network internal_net --read-only \
+              --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+              --security-opt no-new-privileges:true --user 0:0 \
+              --memory 3g --memory-swap 3g --cpus 2 --pids-limit 256 \
+              --tmpfs /tmp:rw,nosuid,nodev,exec,size=1g,mode=1777 \
+              --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
+              --entrypoint /usr/bin/timeout "$BASE" -k 10 900 \
+              /opt/python311/bin/python -B -c "$(git show "$GITHUB_SHA:scripts/qualify_ci_dependency_runtime.py")"

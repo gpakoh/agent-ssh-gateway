@@ -1,0 +1,146 @@
+"""Local guard regressions; native CI separately qualifies actual glibc runtime."""
+import io
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import qualify_ci_dependency_runtime as q
+
+
+@pytest.fixture(autouse=True)
+def private_fixture_modes(tmp_path):
+    # The verifier's shared checkout umask differs from the disposable
+    # producer's explicit 022. Exercise the latter, not relaxed modes.
+    previous = os.umask(0o022)
+    tmp_path.chmod(0o700)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def _archive(entries: list[tuple[str, bytes | None]]) -> io.BytesIO:
+    result = io.BytesIO()
+    with tarfile.open(fileobj=result, mode="w") as archive:
+        for name, content in entries:
+            member = tarfile.TarInfo(name)
+            if content is None:
+                member.type = tarfile.SYMTYPE
+                member.linkname = "/outside"
+                archive.addfile(member)
+            else:
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+    result.seek(0)
+    return result
+
+
+def test_source_scope_exact(tmp_path):
+    entries = [(name, b"fixture") for name in sorted(q.SOURCE_FILES)]
+    entries.append(("app/__init__.py", b""))
+    q.extract_source(_archive(entries), tmp_path)
+    assert (tmp_path / "uv.lock").read_bytes() == b"fixture"
+    assert (tmp_path / "app" / "__init__.py").is_file()
+
+
+@pytest.mark.parametrize("name", ["../outside", "/etc/passwd", "app/../outside",
+                                  "app//file", ".", "other.txt", "tests/unapproved.py"])
+def test_source_escape_and_unknown_paths_refused(tmp_path, name):
+    with pytest.raises(ValueError):
+        q.extract_source(_archive([(name, b"x")]), tmp_path)
+
+
+def test_source_link_refused(tmp_path):
+    with pytest.raises(ValueError, match="special entry"):
+        q.extract_source(_archive([("app/link", None)]), tmp_path)
+
+
+def test_duplicate_source_entry_refused(tmp_path):
+    with pytest.raises(ValueError, match="unsafe source archive"):
+        q.extract_source(_archive([("uv.lock", b"x"), ("uv.lock", b"y")]), tmp_path)
+
+
+def test_incomplete_source_refused(tmp_path):
+    with pytest.raises(ValueError, match="incomplete"):
+        q.extract_source(_archive([("uv.lock", b"x")]), tmp_path)
+
+
+def test_source_byte_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(q, "MAX_SOURCE_BYTES", 1)
+    with pytest.raises(ValueError, match="budget"):
+        q.extract_source(_archive([("uv.lock", b"xx")]), tmp_path)
+
+
+def test_runtime_snapshot_detects_same_size_mutation_and_inode_replacement(tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
+    module = runtime / "module.py"
+    module.write_bytes(b"x=1")
+    module.chmod(0o600)
+    before = q.runtime_snapshot(runtime, owner=os.geteuid())
+    assert q.runtime_snapshot(runtime, owner=os.geteuid()) == before
+    module.write_bytes(b"x=2")
+    assert q.runtime_snapshot(runtime, owner=os.geteuid()) != before
+    module.write_bytes(b"x=1")
+    replacement = runtime / "replacement"
+    replacement.write_bytes(b"x=1")
+    replacement.chmod(0o600)
+    replacement.replace(module)
+    assert q.runtime_snapshot(runtime, owner=os.geteuid()) != before
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "writable", "fifo"])
+def test_runtime_unsafe_entries_refused(tmp_path, kind):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"keep")
+    path = runtime / "entry"
+    if kind == "symlink":
+        path.symlink_to(outside)
+    elif kind == "hardlink":
+        os.link(outside, path)
+    elif kind == "writable":
+        path.touch()
+        path.chmod(0o666)
+    else:
+        os.mkfifo(path)
+    with pytest.raises(ValueError):
+        q.runtime_snapshot(runtime, owner=os.geteuid())
+    assert outside.read_bytes() == b"keep"
+
+
+def test_runtime_budget(tmp_path, monkeypatch):
+    (tmp_path / "module").write_bytes(b"xx")
+    (tmp_path / "module").chmod(0o600)
+    monkeypatch.setattr(q, "MAX_RUNTIME_BYTES", 1)
+    with pytest.raises(ValueError, match="byte budget"):
+        q.runtime_snapshot(tmp_path, owner=os.geteuid())
+
+
+def test_qualification_has_no_persistent_image_or_host_mount():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert q.BASE in workflow
+    assert "--pull never" in workflow
+    assert "--read-only" in workflow
+    assert "--rm -i" in workflow
+    assert "--cidfile" in workflow
+    assert "docker container rm -f \"$id\"" in workflow
+    assert "trap cleanup EXIT" in workflow
+    assert "--tmpfs /tmp:" in workflow
+    assert "--memory-swap 3g" in workflow
+    assert "docker build" not in workflow
+    assert "docker push" not in workflow
+    assert "--privileged" not in workflow
+    assert "--volume" not in workflow
+    assert "--mount" not in workflow
+    definition = yaml.safe_load(workflow)
+    script = definition["jobs"]["qualify-glibc311"]["steps"][1]["run"]
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=10)
