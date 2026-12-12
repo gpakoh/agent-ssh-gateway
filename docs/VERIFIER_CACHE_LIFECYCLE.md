@@ -808,6 +808,56 @@ includes eight repeated CPython 3.12.16 downloads (32.9 MiB each);
 the existing exact base contains only 3.11, so 3.12 is not silently
 substituted with the Alpine artifact.
 
+## Private editable metadata over shared dependencies (third qualification stage)
+
+The accepted stage-two run 31627 demonstrated one dependency install and
+two offline read-only consumers. It intentionally omitted the local project.
+The complete CI31628 baseline is 18 independent installs of 118 packages
+(2,106 dependency installs plus 18 editable installs), including ten
+CPython3.12 downloads. The local project metadata is material:
+`app.version.get_package_version()` reads installed package metadata.
+
+The editable qualification extends the same ephemeral volume and separate
+offline consumer contract. The producer obtains one universal
+setuptools84.2.1 wheel with the exact existing verifier editable backend
+SHA-256 pin, using pip hash enforcement. A bounded ownership, mode and
+single-link check and independent hash validation precede use, and the
+wheel digest is included in the graph/runtime receipt. The source must
+match the existing static setuptools.build_meta contract, with no build
+overrides, dynamic metadata or unqualified project entrypoints.
+
+Each consumer creates its own no-seed venv in private tmpfs; uv performs
+an actual offline no-deps editable install with only the pinned local
+backend wheel. The shared dependency directory is added via one path-only
+.pth in that private environment, never by copying the dependency tree
+or manufacturing package metadata. Native run 31634 correctly refused
+unprocessed shared .pth hooks. Read-only inspection of the existing verifier
+identified uv's _virtualenv.pth plus _virtualenv.py, and a1_coverage.pth.
+Only these exact SHA-256-pinned small startup files can be recreated in
+private site-packages, after verifying their content and type; the shared
+path-only .pth is processed before the coverage hook. Unknown, changed,
+unpaired or linked hooks fail closed. No general shared .pth execution is
+permitted. Full coverage subprocess equivalence remains a separate gate.
+Native run 31636 confirmed the pinned shared hooks, then refused the
+root orchestrator's chdir into a consumer-owned mode-0700 HOME before
+UID drop. Launch from the unrelated root-owned traversable scratch parent;
+keep HOME private and do not add DAC_OVERRIDE or relax its permissions. An isolated
+interpreter launched from an unrelated cwd must observe exactly the
+shared normalized distribution set plus the local project, no duplicate
+names, correct direct_url.json, source marker and package-version API,
+and pytest imported from the shared runtime. Tests run via the private
+interpreter. The complete shared snapshot and backend hash must still
+match after each consumer. Private venv allocated bytes are separately
+measured with an 8 MiB/2,000-entry postcondition, not an acquisition quota.
+
+This is still an experimental glibc 3.11 qualification; private metadata
+does not by itself establish equivalence of all CLI wrappers, uv run,
+coverage shards or full CI. The volume is disposable and not an admitted
+persistent layer. The accepted dependency-only mode remains available.
+Python 3.12 interpreter acquisition, full CI semantics, immutable
+publication, hard-runner-loss recovery, and comparable physical writes
+remain separate gates. The main CI workflow is unchanged.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

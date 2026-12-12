@@ -25,10 +25,12 @@ jobs:
       NO_PROXY: ${{ vars.CI_DOCKER_NO_PROXY }}
     steps:
       - uses: actions/checkout@v7
-      - name: Qualify one dependency volume across two offline read-only containers
+      - name: Qualify private editable projects over one offline read-only dependency volume
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Do not silently omit a tracked source-local build override from the bounded archive.
+          test -z "$(git ls-tree "$GITHUB_SHA" -- uv.toml setup.py setup.cfg)"
           test "$(docker image inspect --format '{{.Id}}' "$BASE")" = "$BASE"
           scratch="$(mktemp -d)"
           cidfile="$scratch/container.id"
@@ -105,7 +107,7 @@ jobs:
           source_archive | docker run "${common[@]}" --network internal_net \
             --mount "type=volume,source=$volume,target=/ci-dependency-store,volume-nocopy" \
             --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
-            "$BASE" -k 10 900 /opt/python311/bin/python -B -c "$code" produce | tee "$scratch/producer.log"
+            "$BASE" -k 10 900 /opt/python311/bin/python -B -c "$code" produce-editable | tee "$scratch/producer.log"
           cleanup_container
           mapfile -t receipts < <(grep -E '^CI_RUNTIME_VOLUME_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
           test "${#receipts[@]}" = 1
@@ -116,7 +118,7 @@ jobs:
               --mount "type=volume,source=$volume,target=/ci-dependency-store,readonly,volume-nocopy" \
               --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= --env ALL_PROXY= \
               --env http_proxy= --env https_proxy= --env no_proxy= --env all_proxy= \
-              "$BASE" -k 10 240 /opt/python311/bin/python -B -c "$code" consume "$consumer" "$receipt"
+              "$BASE" -k 10 300 /opt/python311/bin/python -B -c "$code" consume-editable "$consumer" "$receipt"
             cleanup_container
           done
           echo "CI_RUNTIME_VOLUME_REUSE_PASS $receipt"
