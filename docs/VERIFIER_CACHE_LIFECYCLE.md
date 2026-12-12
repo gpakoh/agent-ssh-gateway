@@ -954,6 +954,23 @@ native diagnostic fails closed. This can establish the expected hash from
 the pinned native base catalog, not a publisher signature or verification
 of the actual upstream archive. No real interpreter is downloaded here.
 
+Native checksum qualification 31654 succeeded and was independently
+accepted by Infra #956 event 77411. The exact catalog expected SHA-256
+is `ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20`.
+The dispatch-only `python312_interpreter_only` mode now streams that
+fixed HTTPS archive via the existing approved CI network, restricts
+redirect hosts to known release infrastructure, bounds compressed bytes,
+checks SHA-256 before extraction and applies the bounded archive parser.
+The producer observes the entire interpreter tree and exact ABI under an
+unprivileged UID. Two fresh network-none containers mount the same labeled
+disposable volume read-only and independently validate the producer receipt
+before executing the interpreter, check root EROFS and actual stdlib/ABI,
+create a private no-seed venv, and verify the full tree is unchanged.
+The exact existing cleanup contract removes the temporary volume. This mode
+qualifies the interpreter alone, not the managed dependency graph or full
+CI command equivalence. The ordinary PR path remains the accepted glibc311
+qualification. No permanent image or runtime admission is implied.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

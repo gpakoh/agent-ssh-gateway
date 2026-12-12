@@ -956,3 +956,93 @@ def test_negative_install_guard(tmp_path, kind):
     else:
         with pytest.raises(ValueError, match="unexpected installed data"):
             q.check_negative_install(install)
+
+
+@pytest.mark.parametrize("url", [
+    "http://releases.astral.sh/archive",
+    "https://evil.example/archive",
+    "https://github.com.evil.example/archive",
+    "https://user@github.com/archive",
+    "https://github.com:444/archive",
+    "https://github.com/archive#fragment",
+])
+def test_release_redirect_rejects_unqualified_hosts(url):
+    with pytest.raises(ValueError, match="unqualified Python release redirect"):
+        q.validate_release_url(url)
+
+
+def test_release_redirect_accepts_exact_https_release_hosts():
+    q.validate_release_url(q.PYTHON312_CATALOG_URL)
+    q.validate_release_url("https://release-assets.githubusercontent.com/asset?signature=fixture")
+
+
+@pytest.mark.parametrize("kind", ["valid", "wrong-hash", "too-large", "truncated", "encoded"])
+def test_acquire_python312_checks_stream_before_extraction(tmp_path, monkeypatch, kind):
+    import hashlib
+    import io
+
+    payload = b"fixture not an interpreter"
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(q, "PYTHON312_ARCHIVE_SHA256", digest if kind != "wrong-hash" else "0" * 64)
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": str(len(payload) + (1 if kind == "truncated" else 0))}
+        if kind == "encoded":
+            headers["Content-Encoding"] = "gzip"
+
+        def geturl(self):
+            return q.PYTHON312_CATALOG_URL
+
+    class Opener:
+        def open(self, request, timeout):
+            assert request.full_url == q.PYTHON312_CATALOG_URL
+            assert timeout == 30
+            return Response(payload)
+
+    monkeypatch.setattr(q.urllib.request, "build_opener", lambda *args: Opener())
+    if kind == "too-large":
+        monkeypatch.setattr(q, "MAX_PYTHON_ARCHIVE_BYTES", 1)
+    if kind == "valid":
+        assert q.acquire_python312_archive(tmp_path).read_bytes() == payload
+    else:
+        with pytest.raises(ValueError):
+            q.acquire_python312_archive(tmp_path)
+    assert not (tmp_path / "managed").exists()
+
+
+def test_interpreter_receipt_binds_archive_and_tree():
+    snapshot = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    receipt = q.interpreter_receipt(snapshot)
+    assert q.interpreter_receipt(dict(snapshot, sha256="d" * 64)) != receipt
+    with pytest.raises(ValueError):
+        q.interpreter_receipt(dict(snapshot, archive_sha256="a" * 64))
+
+
+def test_managed_consumer_refuses_receipt_before_execution(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    (store / "managed/python").mkdir(parents=True)
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    snapshot = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    monkeypatch.setattr(q, "managed_tree_snapshot", lambda *args: snapshot)
+    monkeypatch.setattr(q, "probe_managed_interpreter",
+                        lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
+    with pytest.raises(ValueError, match="producer receipt mismatch"):
+        q.managed_interpreter_phase("consume-python312", tmp_path, [], ["source-a", "0" * 64])
+
+
+def test_native_interpreter_mode_is_dispatch_only_and_readonly():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_interpreter_only" in workflow
+    section = workflow.split('if [ "$INTERPRETER_ONLY" = true ]; then', 1)[1].split(
+        'source_archive() {', 1)[0]
+    assert section.count("produce-python312") == 1
+    assert "--network none" in section and "readonly,volume-nocopy" in section
+    assert "consume-python312" in section and "source-a source-b" in section
