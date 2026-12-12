@@ -202,6 +202,9 @@ jobs:
           mapfile -t portable_receipts < <(grep -E '^CI_RUNTIME_PORTABLE_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
           test "${#portable_receipts[@]}" = 1
           portable_receipt="${portable_receipts[0]#CI_RUNTIME_PORTABLE_RECEIPT }"
+          mapfile -t publications < <(grep -E '^CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS [0-9a-f]{64} [0-9a-f]{64} [0-9a-f]{64}$' "$scratch/producer.log")
+          test "${#publications[@]}" = 1
+          [[ "${publications[0]}" == "CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS "*" $receipt $portable_receipt" ]]
           for consumer in source-a source-b; do
             test "$(volume_identity)" = "$volume local $owner"
             source_archive | docker run "${common[@]}" --network none \
