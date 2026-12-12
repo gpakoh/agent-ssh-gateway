@@ -39,6 +39,7 @@ from examples.mcp_server.agent_paths import managed_source_bundle_path
 from examples.mcp_server.agent_source_lifecycle import (
     SourceLifecycleError,
     source_directory_admission,
+    source_publication_admission,
 )
 from examples.mcp_server.agent_tasks import validate_base_ref
 from examples.mcp_server.source_publication_policy import (
@@ -84,6 +85,15 @@ def managed_source_admission(project: str, *, create: bool = False) -> Iterator[
     """Protect one publication or use of managed source from maintenance."""
     try:
         with source_directory_admission(project, create=create):
+            yield
+    except SourceLifecycleError as exc:
+        raise ManagedSourceBundleError(str(exc)) from exc
+
+
+@contextmanager
+def _managed_publication_admission(project: str) -> Iterator[None]:
+    try:
+        with source_publication_admission(project):
             yield
     except SourceLifecycleError as exc:
         raise ManagedSourceBundleError(str(exc)) from exc
@@ -805,7 +815,7 @@ def ensure_dirty_worktree_review_bundle(
         raise ManagedSourceBundleError(
             "dirty review snapshot requires a full local checkout"
         )
-    with managed_source_admission(project, create=True):
+    with _managed_publication_admission(project):
         return _publish_dirty_worktree_review_bundle(project, base_ref, project_root)
 
 
@@ -1005,7 +1015,7 @@ def ensure_managed_source_bundle(
     if bundle_raw is None:
         return None
 
-    with managed_source_admission(project, create=True):
+    with _managed_publication_admission(project):
         return _publish_managed_source_bundle(project, base_ref, Path(bundle_raw))
 
 
