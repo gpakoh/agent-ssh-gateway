@@ -188,7 +188,8 @@ def seal_runtime(runtime: Path, *, owner: int = 0) -> int:
 
 
 def runtime_snapshot(runtime: Path, *, owner: int = 0,
-                     interpreter: Path | None = None) -> dict[str, int | str]:
+                     interpreter: Path | None = None,
+                     managed_tree: Path | None = None) -> dict[str, int | str]:
     """Bind the entire private runtime, including modes, inode and contents.
 
     This is qualification evidence, not an admission receipt for a future image.
@@ -202,7 +203,23 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
     # the nominal /opt/python311/bin path because the base image uses aliases.
     # No other external runtime symlink is admitted.
     expected = interpreter.resolve(strict=True) if interpreter is not None else None
-    if expected is not None:
+    if managed_tree is not None:
+        # Only the exact separately verified interpreter in this same volume.
+        # The producer is still writable, but sealed and not exposed to consumers.
+        if (managed_tree != VOLUME_STORE / "managed/python"
+                or runtime != VOLUME_STORE / "runtime"
+                or managed_tree.resolve(strict=True) != managed_tree
+                or interpreter != managed_tree / "bin/python3.12"
+                or expected is None or not expected.is_relative_to(managed_tree)):
+            raise ValueError("unexpected managed interpreter boundary")
+        st = expected.stat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1
+                or st.st_mode & 0o022 or not st.st_mode & 0o111
+                or st.st_dev != root.st_dev
+                or bool(os.statvfs(expected).f_flag & os.ST_RDONLY)
+                != bool(os.statvfs(runtime).f_flag & os.ST_RDONLY)):
+            raise ValueError("unsafe managed interpreter target")
+    elif expected is not None:
         st = expected.stat()
         # The admitted legacy runner image has mode 0717 on the binary.
         # Its immutable root mount, not the file's write bits, is the
@@ -213,6 +230,7 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
                 or st.st_dev != Path("/").stat().st_dev):
             raise ValueError("base interpreter is not an immutable regular file"
                              f": uid={st.st_uid} mode={stat.S_IMODE(st.st_mode):04o}")
+    aliases = {"python", "python3", "python3.12" if managed_tree is not None else "python3.11"}
     pending = [runtime]
     while pending:
         path = pending.pop()
@@ -226,7 +244,7 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(runtime):
                 if (path.parent != runtime / "bin"
-                        or path.name not in {"python", "python3", "python3.11"}
+                        or path.name not in aliases
                         or expected is None or resolved != expected):
                     raise ValueError(f"runtime symlink escapes trusted boundary: {rel}")
             payload = link
@@ -285,6 +303,24 @@ except OSError as exc:
 else:
     os.close(fd)
     raise AssertionError("consumer can create an entry in the base interpreter directory")
+"""
+
+
+MANAGED_WRITE_PROBE = """
+base_dir = pathlib.Path(sys.executable).resolve().parent
+tree = pathlib.Path(runtime).parent / 'managed/python'
+assert base_dir.is_relative_to(tree)
+assert pathlib.Path(sys.base_prefix) == tree
+assert sys.version_info[:3] == (3, 12, 16)
+assert os.statvfs("/").f_flag & os.ST_RDONLY
+assert os.statvfs(base_dir).f_flag & os.ST_RDONLY
+assert base_dir.stat().st_dev == pathlib.Path(runtime).stat().st_dev
+try:
+    (base_dir / ".ci-runtime-write-probe").touch(exist_ok=False)
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
+else:
+    raise AssertionError("consumer can write managed interpreter")
 """
 
 
@@ -654,7 +690,8 @@ def private_allocated(private: Path) -> int:
 
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
               previous_source: Path | None, *, readonly: bool = False,
-              backend: Path | None = None, commands: bool = False) -> None:
+              backend: Path | None = None, commands: bool = False,
+              managed_tree: Path | None = None) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
     # this consumer. No pip/uv invocation or writable dependency tree.
     marker = source / "app" / "_ci_runtime_qualification_marker.py"
@@ -695,7 +732,7 @@ if previous:
 assert pathlib.Path(app.__file__).resolve().is_relative_to(root)
 assert pathlib.Path(pytest.__file__).resolve().is_relative_to(runtime)
 assert sys.prefix == runtime and IDENTITY == label
-""" + BASE_WRITE_PROBE + """
+""" + (BASE_WRITE_PROBE if managed_tree is None else MANAGED_WRITE_PROBE) + """
 try:
     importlib.metadata.distribution("agent-ssh-gateway")
 except importlib.metadata.PackageNotFoundError:
@@ -720,7 +757,10 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
           "1" if readonly else "0"],
          source, env, 30, consumer_uid=uid)
     if backend is not None:
-        python = str(private_editable(source, runtime, backend, uid, env, label))
+        python = str(private_editable(
+            source, runtime, backend, uid, env, label,
+            interpreter=PYTHON if managed_tree is None else managed_tree / "bin/python3.12",
+            python_version=BASE_PYTHON_VERSION if managed_tree is None else MANAGED_PYTHON_VERSION))
     if commands:
         if backend is None:
             raise ValueError("command qualification requires private editable")
@@ -734,7 +774,8 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
         raise ValueError("consumer created a separate environment")
 
 
-def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) -> tuple[dict[str, int | str], int]:
+def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path, *,
+                    managed_tree: Path | None = None) -> tuple[dict[str, int | str], int]:
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("existing CI uv unavailable")
@@ -756,7 +797,7 @@ def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) 
           "--no-config", "--no-cache", "--no-build", "--python", str(interpreter)],
          producer, env, 600)
     sealed_entries = seal_runtime(runtime)
-    before = runtime_snapshot(runtime, interpreter=interpreter)
+    before = runtime_snapshot(runtime, interpreter=interpreter, managed_tree=managed_tree)
     return before, sealed_entries
 
 
@@ -1253,6 +1294,99 @@ def managed_interpreter_phase(mode: str, root: Path, mounts: list[str], args: li
     print("CI_RUNTIME_PYTHON312_CONSUMER_PASS", label, expected, flush=True)
 
 
+def managed_dependency_identity(snapshot: dict[str, int | str]) -> dict[str, int | str]:
+    if set(snapshot) != {"sha256", "entries", "logical_bytes", "allocated_bytes"}:
+        raise ValueError("incomplete managed dependency snapshot")
+    digest = snapshot["sha256"]
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("invalid managed dependency digest")
+    for key, maximum in (("entries", MAX_RUNTIME_ENTRIES), ("logical_bytes", MAX_RUNTIME_BYTES),
+                         ("allocated_bytes", MAX_RUNTIME_BYTES)):
+        value = snapshot[key]
+        if type(value) is not int or not 0 < value <= maximum:
+            raise ValueError("invalid managed dependency budget")
+    return {k: v for k, v in snapshot.items() if k != "allocated_bytes"}
+
+
+def managed_dependency_receipt(source: Path, dependencies: dict[str, int | str],
+                               managed: dict[str, int | str], backend_hash: str) -> str:
+    if backend_hash != BACKEND_HASH:
+        raise ValueError("unqualified backend")
+    return hashlib.sha256(json.dumps({
+        "interpreter_receipt": interpreter_receipt(managed),
+        "dependencies": managed_dependency_identity(dependencies),
+        "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
+        "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+        "backend_sha256": backend_hash,
+        "install_mode": "managed-shared-deps-private-editable",
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def managed_dependency_phase(mode: str, root: Path, source: Path,
+                             mounts: list[str], args: list[str]) -> None:
+    store = VOLUME_STORE
+    tree = store / "managed/python"
+    python = tree / "bin/python3.12"
+    runtime = store / "runtime"
+    backend = store / "backend"
+    readonly = mode == "consume-managed-commands"
+    volume_mount_check(store, mounts, readonly=readonly)
+    editable_version(source)
+    if mode == "produce-managed-editable":
+        if args or any(store.iterdir()):
+            raise ValueError("managed dependency producer requires empty volume")
+        archive = acquire_python312_archive(root)
+        managed = unpack_python312_archive(archive, store / "managed", PYTHON312_ARCHIVE_SHA256)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "before managed ABI")
+        probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "after managed ABI")
+        deps, sealed = produce_runtime(root, source, runtime, python, managed_tree=tree)
+        build_hash = acquire_backend(root, runtime, backend)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "dependency production")
+        after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+        if managed_dependency_identity(deps) != managed_dependency_identity(after_deps):
+            raise ValueError("managed dependencies changed during backend acquisition")
+        receipt = managed_dependency_receipt(source, after_deps, managed, build_hash)
+        print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
+        print("CI_RUNTIME_MANAGED_DEPENDENCIES_PRODUCED", json.dumps({
+            "interpreter": managed, "runtime": after_deps, "sealed_entries": sealed,
+            "dependency_installations": 1, "interpreter_downloads": 1,
+        }, sort_keys=True), flush=True)
+        return
+    if not readonly or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+        raise ValueError("invalid managed dependency consumer phase")
+    label, expected = args
+    if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError("invalid managed dependency receipt")
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("managed dependency consumer network is not isolated")
+    if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
+        raise ValueError("managed dependency consumer inherited proxy configuration")
+    if ({p.name for p in store.iterdir()} != {"managed", "runtime", "backend"}
+            or {p.name for p in (store / "managed").iterdir()} != {"python"}):
+        raise ValueError("unexpected managed dependency volume entries")
+    probe_readonly_volume(store)
+    managed = managed_tree_snapshot(store)
+    deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+    build_hash = backend_digest(backend)
+    if managed_dependency_receipt(source, deps, managed, build_hash) != expected:
+        raise ValueError("managed dependency producer receipt mismatch")
+    uid = CONSUMER_UIDS[("source-a", "source-b").index(label)]
+    probe_managed_interpreter(root, tree, uid, readonly=True)
+    _consumer(source, runtime, label, uid, None, readonly=True,
+              backend=backend, commands=True, managed_tree=tree)
+    after_managed = managed_tree_snapshot(store)
+    verify_managed_unchanged(managed, after_managed, label)
+    after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+    if deps != after_deps:
+        print("CI_RUNTIME_MANAGED_DEPENDENCY_SNAPSHOT_DIFF", label,
+              json.dumps({"before": deps, "after": after_deps}, sort_keys=True), flush=True)
+    if managed_dependency_receipt(source, after_deps, after_managed,
+                                  backend_digest(backend)) != expected:
+        raise ValueError("managed dependency identity changed after consumer")
+    print("CI_RUNTIME_MANAGED_DEPENDENCY_CONSUMER_PASS", label, expected, flush=True)
+
+
 def catalog_checksum_diagnostic(diagnostic: str, fixture_sha256: str) -> str:
     """Fail closed unless uv explicitly reports a checksum mismatch."""
     if len(diagnostic) > 16384 or not re.search(
@@ -1384,6 +1518,9 @@ def main() -> None:
     source = root / "input"
     source.mkdir()
     extract_source(sys.stdin.buffer, source)
+    if len(sys.argv) > 1 and sys.argv[1] in ("produce-managed-editable", "consume-managed-commands"):
+        managed_dependency_phase(sys.argv[1], root, source, mounts, sys.argv[2:])
+        return
     if len(sys.argv) > 1:
         volume_phase(sys.argv[1], root, source, interpreter, mounts, sys.argv[2:])
         return

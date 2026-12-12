@@ -10,6 +10,10 @@ on:
       - 'Makefile'
   workflow_dispatch:
     inputs:
+      python312_dependencies:
+        description: Qualify managed Python and shared dependencies with canonical offline commands
+        type: boolean
+        default: false
       python312_interpreter_only:
         description: Qualify exact pinned CPython 3.12 interpreter with two offline consumers
         type: boolean
@@ -33,6 +37,7 @@ jobs:
       run:
         shell: bash
     env:
+      MANAGED_DEPS: ${{ github.event_name == 'workflow_dispatch' && inputs.python312_dependencies }}
       INTERPRETER_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.python312_interpreter_only }}
       CHECKSUM_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.python312_checksum_only }}
       CATALOG_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.python312_catalog_only }}
@@ -162,6 +167,27 @@ jobs:
             git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md Makefile app \
               tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py
           }
+          if [ "$MANAGED_DEPS" = true ]; then
+            source_archive | docker run "${common[@]}" --network internal_net \
+              --mount "type=volume,source=$volume,target=/ci-dependency-store,volume-nocopy" \
+              --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
+              "$BASE" -k 10 900 /opt/python311/bin/python -B -c "$code" produce-managed-editable | tee "$scratch/producer.log"
+            cleanup_container
+            mapfile -t receipts < <(grep -E '^CI_RUNTIME_VOLUME_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
+            test "${#receipts[@]}" = 1
+            receipt="${receipts[0]#CI_RUNTIME_VOLUME_RECEIPT }"
+            for consumer in source-a source-b; do
+              test "$(volume_identity)" = "$volume local $owner"
+              source_archive | docker run "${common[@]}" --network none \
+                --mount "type=volume,source=$volume,target=/ci-dependency-store,readonly,volume-nocopy" \
+                --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= --env ALL_PROXY= \
+                --env http_proxy= --env https_proxy= --env no_proxy= --env all_proxy= \
+                "$BASE" -k 10 420 /opt/python311/bin/python -B -c "$code" consume-managed-commands "$consumer" "$receipt"
+              cleanup_container
+            done
+            echo "CI_RUNTIME_MANAGED_DEPENDENCY_REUSE_PASS $receipt"
+            exit 0
+          fi
           source_archive | docker run "${common[@]}" --network internal_net \
             --mount "type=volume,source=$volume,target=/ci-dependency-store,volume-nocopy" \
             --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \

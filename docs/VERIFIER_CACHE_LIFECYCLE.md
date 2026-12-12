@@ -979,6 +979,22 @@ claiming the cause of the initial mismatch before observing it in CI.
 The ordinary PR path remains the accepted glibc311
 qualification. No permanent image or runtime admission is implied.
 
+The dispatch-only `python312_dependencies` experiment builds the full
+managed interpreter and locked dependency runtime in the same ephemeral
+volume, with exactly one pinned archive acquisition and one dependency
+sync. Runtime symlinks may resolve only to the exact separately verified
+managed interpreter within that volume; the legacy base-rootfs exception
+is not extended. A combined receipt binds both stable tree identities,
+lock, manifest, ABI, uv/base, and the verified backend wheel. The consumers
+verify that receipt before executing either interpreter or dependency code,
+then run the actual ABI/no-seed venv smoke, private editable installation,
+canonical bounded Makefile test-unit, coverage child/combine/report,
+Ruff/mypy and pip-audit launcher check. Both full trees and backend are
+verified again. Allocated-block measurements remain bounded and reported,
+not used as identity for this managed mode. Normal PR runs retain the
+existing glibc311 path until managed qualification succeeds; no persistent
+artifact or primary workflow switch is implied.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

@@ -1060,3 +1060,89 @@ def test_managed_identity_distinguishes_allocated_blocks_from_content(capsys):
             q.verify_managed_unchanged(before, changed, "fixture")
     with pytest.raises(ValueError, match="tree budget"):
         q.verify_managed_unchanged(before, dict(after, allocated_bytes=601 * 1024**2), "fixture")
+
+
+def test_managed_runtime_snapshot_allows_only_exact_interpreter(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    tree = store / "managed/python"
+    (tree / "bin").mkdir(parents=True)
+    python = tree / "bin/python3.12"
+    python.write_bytes(b"fixture")
+    python.chmod(0o755)
+    runtime = store / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin/python").symlink_to(python)
+    q.seal_runtime(runtime, owner=os.geteuid())
+    snap = q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+    assert snap["entries"] == 3
+    with pytest.raises(ValueError, match="boundary"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree.parent)
+    (runtime / "bin/python3.11").symlink_to(python)
+    with pytest.raises(ValueError, match="escapes"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+    (runtime / "bin/python3.11").unlink()
+    python.chmod(0o777)
+    with pytest.raises(ValueError, match="unsafe managed"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+
+
+def test_managed_dependency_receipt_binds_both_trees(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    (tmp_path / "uv.lock").write_text("lock")
+    tree = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    deps = {"sha256": "c" * 64, "entries": 5, "logical_bytes": 1000, "allocated_bytes": 4096}
+    receipt = q.managed_dependency_receipt(tmp_path, deps, tree, q.BACKEND_HASH)
+    assert q.managed_dependency_receipt(tmp_path, dict(deps, allocated_bytes=8192),
+                                        dict(tree, allocated_bytes=16384), q.BACKEND_HASH) == receipt
+    assert q.managed_dependency_receipt(tmp_path, dict(deps, sha256="d" * 64),
+                                        tree, q.BACKEND_HASH) != receipt
+    assert q.managed_dependency_receipt(tmp_path, deps, dict(tree, sha256="d" * 64),
+                                        q.BACKEND_HASH) != receipt
+    with pytest.raises(ValueError, match="backend"):
+        q.managed_dependency_receipt(tmp_path, deps, tree, "d" * 64)
+    with pytest.raises(ValueError, match="budget"):
+        q.managed_dependency_receipt(tmp_path, dict(deps, allocated_bytes=601 * 1024**2),
+                                     tree, q.BACKEND_HASH)
+    (tmp_path / "uv.lock").write_text("changed")
+    assert q.managed_dependency_receipt(tmp_path, deps, tree, q.BACKEND_HASH) != receipt
+
+
+def test_managed_dependency_consumer_checks_receipt_before_execution(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    (store / "managed/python").mkdir(parents=True)
+    (store / "runtime").mkdir()
+    (store / "backend").mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("manifest")
+    (source / "uv.lock").write_text("lock")
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "editable_version", lambda *args: "0.1.0")
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    tree = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    deps = {"sha256": "c" * 64, "entries": 5, "logical_bytes": 1000, "allocated_bytes": 4096}
+    monkeypatch.setattr(q, "managed_tree_snapshot", lambda *args: tree)
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: deps)
+    monkeypatch.setattr(q, "backend_digest", lambda *args: q.BACKEND_HASH)
+    monkeypatch.setattr(q, "probe_managed_interpreter",
+                        lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
+    monkeypatch.setattr(q, "_consumer", lambda *args, **kwargs: pytest.fail("unverified consumer"))
+    with pytest.raises(ValueError, match="producer receipt mismatch"):
+        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [], ["source-a", "0" * 64])
+
+
+def test_managed_dependencies_workflow_is_dispatch_only():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_dependencies" in workflow
+    section = workflow.split('if [ "$MANAGED_DEPS" = true ]; then', 1)[1].split("exit 0", 1)[0]
+    assert section.count("produce-managed-editable") == 1
+    assert "consume-managed-commands" in section
+    assert "--network none" in section and "readonly,volume-nocopy" in section
+    assert "source-a source-b" in section
