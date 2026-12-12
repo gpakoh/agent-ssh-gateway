@@ -763,6 +763,51 @@ remain acceptance gates. A successful fixture does not establish that
 CI already avoids reinstalling packages. Do not weaken existing CI or
 substitute a shared writable venv based on this evidence.
 
+## Independent read-only CI consumers (second qualification stage)
+
+The first stage was accepted in PR #1191, native run 31624: one install,
+two consumers, 28 tests each, 7,583 runtime entries and 263,372,800
+allocated tmpfs bytes. That result remains a same-container permission
+proof. The native qualifier now exercises the stronger separate-container
+boundary; the no-argument script mode preserves the first experiment.
+
+The producer creates one dependency-only runtime in an initially empty
+job-unique local Docker volume at a fixed absolute location. It emits
+a single receipt binding exact base, Python/libc/SOABI, uv, lock and
+manifest bytes, install mode and full runtime snapshot. There is no
+project installation in the volume. Two sequential, independently created
+containers mount the exact same volume read-only, with read-only rootfs,
+network none, cleared proxy configuration, private source tmpfs and
+distinct unprivileged UIDs. Each verifies the mount and loopback-only
+network, exact receipt before executing source, a root fresh-entry probe requiring EROFS, denied writes from its own
+unprivileged UID, and an unchanged full runtime after the real test subset.
+An unexpected nested mount, wrong mode/device, changed graph/receipt,
+unexpected volume entry or non-isolated network fails closed. No mutable
+dependency volume is exposed to either consumer.
+
+The job checks an exact local image, no new image or registry push, no
+host directory mount or Docker socket in any fixture container. A single
+fresh labelled local volume is created via existing native CI; normal
+exit and soft cancellation clean only the job's exact container ID and
+its matching volume name/driver/owner label, without force or prune.
+The volume is an ephemeral disk-backed artifact, not a tmpfs and not
+a published immutable image. Entry/byte budgets are validated after the
+locked install; these are not a hard filesystem quota during acquisition.
+Hard runner loss can leave the labelled volume behind; it must enter
+the existing Infra ownership/reaper process, not generic deletion.
+
+This stage qualifies cross-container reuse with a read-only mount and
+network isolation, not immutable image publication, concurrent production
+admission, or full project packaging equivalence. There is no persistent
+cache or production switch. The remaining gates are a reviewed
+content-addressed immutable dependency layer, source-independent
+project metadata/entrypoint semantics, CPython 3.12 pinned acquisition
+once, full suite equivalence, hard-cancel recovery, and comparable
+cold/warm physical I/O measurement. The observed CI31625 baseline
+includes eight repeated CPython 3.12.16 downloads (32.9 MiB each);
+the existing exact base contains only 3.11, so 3.12 is not silently
+substituted with the Alpine artifact.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

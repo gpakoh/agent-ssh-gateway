@@ -304,7 +304,126 @@ def test_qualification_has_no_persistent_image_or_host_mount():
     assert "docker push" not in workflow
     assert "--privileged" not in workflow
     assert "--volume" not in workflow
-    assert "--mount" not in workflow
+    assert "type=bind" not in workflow
+    assert "docker.sock" not in workflow
+    assert "--network none" in workflow
+    assert "target=/ci-dependency-store,readonly,volume-nocopy" in workflow
+    assert 'docker volume rm "$volume"' in workflow
+    assert 'docker volume rm -f' not in workflow
+    assert 'docker volume prune' not in workflow
+    assert 'test "$(volume_identity)" = "$volume local $owner"' in workflow
+    assert 'CI_RUNTIME_VOLUME_RECEIPT' in workflow
     definition = yaml.safe_load(workflow)
     script = definition["jobs"]["qualify-glibc311"]["steps"][1]["run"]
     subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=10)
+
+
+@pytest.mark.parametrize("kind", ["missing", "rw", "nested", "duplicate", "effective-rw", "root-device"])
+def test_volume_mount_fails_closed(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+
+    store = tmp_path / "store"
+    store.mkdir()
+    mount = f"31 20 8:1 / {store} ro - ext4 /dev/fixture rw"
+    rows = [mount]
+    if kind == "missing":
+        rows = []
+    elif kind == "rw":
+        rows = [mount.replace(" ro -", " rw -")]
+    elif kind == "nested":
+        rows.append(f"32 31 8:1 / {store}/runtime rw - ext4 /dev/fixture rw")
+    elif kind == "duplicate":
+        rows.append(mount)
+    monkeypatch.setattr(q.os, "statvfs", lambda _: SimpleNamespace(
+        f_flag=0 if kind == "effective-rw" else os.ST_RDONLY))
+    real_stat = Path.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if path == Path("/"):
+            return SimpleNamespace(st_dev=real_stat(store).st_dev +
+                                   (0 if kind == "root-device" else 1))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    with pytest.raises(ValueError):
+        q.volume_mount_check(store, rows, readonly=True)
+    if kind != "effective-rw" and kind != "root-device":
+        q.volume_mount_check(store, [mount], readonly=True)
+
+
+def test_volume_receipt_binds_lock_manifest_and_runtime(tmp_path):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    snapshot = {"sha256": "a" * 64, "entries": 10, "allocated_bytes": 100}
+    interpreter = Path("/opt/python311/bin/python")
+    before = q.volume_receipt(tmp_path, snapshot, interpreter)
+    assert q.volume_receipt(tmp_path, snapshot, interpreter) == before
+    assert q.volume_receipt(tmp_path, dict(snapshot, entries=11), interpreter) != before
+    assert q.volume_receipt(tmp_path, snapshot, Path("/other/python")) != before
+    (tmp_path / "uv.lock").write_text("different")
+    assert q.volume_receipt(tmp_path, snapshot, interpreter) != before
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("different")
+    assert q.volume_receipt(tmp_path, snapshot, interpreter) != before
+
+
+@pytest.mark.parametrize("kind", ["network", "proxy", "receipt", "extra-entry"])
+def test_volume_consumer_refuses_before_execution(tmp_path, monkeypatch, kind):
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "runtime").mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "uv.lock").write_text("lock")
+    (source / "pyproject.toml").write_text("manifest")
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *a, **kw: None)
+    monkeypatch.setattr(q.socket, "if_nameindex",
+                        lambda: [(1, "lo"), (2, "eth0")] if kind == "network" else [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    if kind == "proxy":
+        monkeypatch.setenv("HTTP_PROXY", "fixture")
+    if kind == "extra-entry":
+        (store / "unexpected").touch()
+    snapshot = {"sha256": "a" * 64, "entries": 10}
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *a, **kw: snapshot)
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *a: None)
+    monkeypatch.setattr(q, "_consumer", lambda *a, **kw: pytest.fail("unsafe consumer executed"))
+    expected = q.volume_receipt(source, snapshot, q.PYTHON)
+    if kind == "receipt":
+        expected = "0" * 64
+    with pytest.raises(ValueError):
+        q.volume_phase("consume", tmp_path, source, q.PYTHON, [], ["source-a", expected])
+
+
+def test_volume_producer_refuses_nonempty_store(tmp_path, monkeypatch):
+    (tmp_path / "existing").touch()
+    monkeypatch.setattr(q, "VOLUME_STORE", tmp_path)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *a, **kw: None)
+    monkeypatch.setattr(q, "produce_runtime", lambda *a, **kw: pytest.fail("overwrote volume"))
+    with pytest.raises(ValueError, match="empty private volume"):
+        q.volume_phase("produce", tmp_path, tmp_path, q.PYTHON, [], [])
+
+@pytest.mark.parametrize("error", [30, 13, 1, 26, 17])
+def test_root_volume_write_probe_requires_erofs(tmp_path, monkeypatch, error):
+    def denied(path, flags, mode):
+        assert path == tmp_path / ".ci-runtime-write-probe"
+        assert flags == os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        assert mode == 0o600
+        raise OSError(error, "fixture")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q.os, "open", denied)
+        if error == 30:
+            q.probe_readonly_volume(tmp_path)
+        else:
+            with pytest.raises(ValueError, match="did not return EROFS"):
+                q.probe_readonly_volume(tmp_path)
+
+
+def test_root_volume_write_probe_rejects_actual_writable_path(tmp_path):
+    with pytest.raises(ValueError, match="accepted a write"):
+        q.probe_readonly_volume(tmp_path)
+    assert (tmp_path / ".ci-runtime-write-probe").is_file()
