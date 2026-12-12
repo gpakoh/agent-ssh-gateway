@@ -552,3 +552,20 @@ def test_private_hook_install_copies_only_pinned_small_files(tmp_path, monkeypat
     assert not (private / "dependency.py").exists()
     with pytest.raises(FileExistsError):
         exec(q.PRIVATE_HOOK_INSTALL, {})
+
+
+@pytest.mark.parametrize("mode,accepted", [(0o755, True), (0o700, False), (0o777, False)])
+def test_editable_launch_cwd_does_not_enter_private_home(tmp_path, mode, accepted):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    scratch.chmod(mode)
+    source = scratch / "source"
+    source.mkdir()
+    home = source / ".qualification-home"
+    home.mkdir(mode=0o700)
+    if accepted:
+        assert q.editable_launch_cwd(source, owner=os.geteuid()) == scratch
+        assert home.stat().st_mode & 0o777 == 0o700
+    else:
+        with pytest.raises(ValueError, match="trusted traversable scratch"):
+            q.editable_launch_cwd(source, owner=os.geteuid())

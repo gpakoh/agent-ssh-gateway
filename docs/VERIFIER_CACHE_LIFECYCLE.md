@@ -837,7 +837,11 @@ Only these exact SHA-256-pinned small startup files can be recreated in
 private site-packages, after verifying their content and type; the shared
 path-only .pth is processed before the coverage hook. Unknown, changed,
 unpaired or linked hooks fail closed. No general shared .pth execution is
-permitted. Full coverage subprocess equivalence remains a separate gate. An isolated
+permitted. Full coverage subprocess equivalence remains a separate gate.
+Native run 31636 confirmed the pinned shared hooks, then refused the
+root orchestrator's chdir into a consumer-owned mode-0700 HOME before
+UID drop. Launch from the unrelated root-owned traversable scratch parent;
+keep HOME private and do not add DAC_OVERRIDE or relax its permissions. An isolated
 interpreter launched from an unrelated cwd must observe exactly the
 shared normalized distribution set plus the local project, no duplicate
 names, correct direct_url.json, source marker and package-version API,

@@ -357,6 +357,16 @@ def distribution_set(python: Path, cwd: Path, env: dict[str, str], uid: int) -> 
     return value
 
 
+def editable_launch_cwd(source: Path, *, owner: int = 0) -> Path:
+    cwd = source.parent
+    observed = cwd.lstat()
+    if (not cwd.is_absolute() or cwd.resolve(strict=True) != cwd
+            or not stat.S_ISDIR(observed.st_mode) or observed.st_uid != owner
+            or observed.st_mode & 0o022 or not observed.st_mode & 0o001):
+        raise ValueError("editable requires trusted traversable scratch parent")
+    return cwd
+
+
 def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
                      env: dict[str, str], label: str) -> Path:
     version = editable_version(source)
@@ -366,30 +376,34 @@ def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
     backend_digest(backend)
     private = source / ".venv"
     home = Path(env["HOME"])
+    # subprocess chdir precedes UID drop on this base; root deliberately
+    # lacks DAC_OVERRIDE and must not enter the private mode-0700 HOME.
+    # The unrelated root-owned scratch parent is traversable, not writable.
+    cwd = editable_launch_cwd(source)
     uv = shutil.which("uv")
     if not uv or subprocess.check_output([uv, "--version"], text=True, timeout=10).split()[:2] != ["uv", UV_VERSION]:
         raise ValueError("unexpected editable uv toolchain")
     if private.exists() or private.is_symlink():
         raise ValueError("private environment already exists")
-    baseline = distribution_set(runtime / "bin/python", home, env, uid)
+    baseline = distribution_set(runtime / "bin/python", cwd, env, uid)
     if not baseline or any(pair[0] == PROJECT_NAME for pair in baseline):
         raise ValueError("shared environment contains project or is empty")
     offline = dict(env, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
                    UV_NO_PROGRESS="1", UV_CACHE_DIR=str(home / "uv-cache"))
     _run([str(PYTHON), "-B", "-m", "venv", "--without-pip", str(private)],
-         home, offline, 60, consumer_uid=uid)
+         cwd, offline, 60, consumer_uid=uid)
     python = private / "bin/python"
     _run([uv, "pip", "install", "--offline", "--no-cache", "--no-config",
           "--no-index", "--no-deps", "--link-mode", "copy", "--find-links",
           str(backend), "--python", str(python), "--editable", str(source)],
-         home, offline, 120, consumer_uid=uid)
+         cwd, offline, 120, consumer_uid=uid)
     # Recreate only the verified startup hooks in private site-packages.
     # The root orchestrator never writes consumer-owned paths.
     hooks = shared_hooks(site)
     _run([str(python), "-I", "-B", "-c", PRIVATE_HOOK_INSTALL, str(site),
-          json.dumps(hooks, sort_keys=True)], home, offline, 30, consumer_uid=uid)
+          json.dumps(hooks, sort_keys=True)], cwd, offline, 30, consumer_uid=uid)
     expected = sorted([*baseline, [PROJECT_NAME, version]])
-    if distribution_set(python, home, offline, uid) != expected:
+    if distribution_set(python, cwd, offline, uid) != expected:
         raise ValueError("private editable distribution set differs")
     probe = """
 import importlib.metadata as m
@@ -412,7 +426,7 @@ assert sys.prefix == str(private) and IDENTITY == label
 print('CI_RUNTIME_EDITABLE_METADATA_PASS', label, version, flush=True)
 """
     _run([str(python), "-I", "-B", "-c", probe, str(source), str(runtime),
-          str(private), version, label], home, offline, 30, consumer_uid=uid)
+          str(private), version, label], cwd, offline, 30, consumer_uid=uid)
     print("CI_RUNTIME_PRIVATE_HOOKS_PASS", label, json.dumps(hooks, sort_keys=True), flush=True)
     return python
 
