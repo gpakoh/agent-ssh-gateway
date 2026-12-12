@@ -176,13 +176,16 @@ jobs:
             mapfile -t receipts < <(grep -E '^CI_RUNTIME_VOLUME_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
             test "${#receipts[@]}" = 1
             receipt="${receipts[0]#CI_RUNTIME_VOLUME_RECEIPT }"
+            mapfile -t portable_receipts < <(grep -E '^CI_RUNTIME_PORTABLE_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
+            test "${#portable_receipts[@]}" = 1
+            portable_receipt="${portable_receipts[0]#CI_RUNTIME_PORTABLE_RECEIPT }"
             for consumer in source-a source-b; do
               test "$(volume_identity)" = "$volume local $owner"
               source_archive | docker run "${common[@]}" --network none \
                 --mount "type=volume,source=$volume,target=/ci-dependency-store,readonly,volume-nocopy" \
                 --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= --env ALL_PROXY= \
                 --env http_proxy= --env https_proxy= --env no_proxy= --env all_proxy= \
-                "$BASE" -k 10 420 /opt/python311/bin/python -B -c "$code" consume-managed-commands "$consumer" "$receipt"
+                "$BASE" -k 10 420 /opt/python311/bin/python -B -c "$code" consume-managed-commands "$consumer" "$receipt" "$portable_receipt"
               cleanup_container
             done
             echo "CI_RUNTIME_MANAGED_DEPENDENCY_REUSE_PASS $receipt"
@@ -196,13 +199,16 @@ jobs:
           mapfile -t receipts < <(grep -E '^CI_RUNTIME_VOLUME_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
           test "${#receipts[@]}" = 1
           receipt="${receipts[0]#CI_RUNTIME_VOLUME_RECEIPT }"
+          mapfile -t portable_receipts < <(grep -E '^CI_RUNTIME_PORTABLE_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
+          test "${#portable_receipts[@]}" = 1
+          portable_receipt="${portable_receipts[0]#CI_RUNTIME_PORTABLE_RECEIPT }"
           for consumer in source-a source-b; do
             test "$(volume_identity)" = "$volume local $owner"
             source_archive | docker run "${common[@]}" --network none \
               --mount "type=volume,source=$volume,target=/ci-dependency-store,readonly,volume-nocopy" \
               --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= --env ALL_PROXY= \
               --env http_proxy= --env https_proxy= --env no_proxy= --env all_proxy= \
-              "$BASE" -k 10 420 /opt/python311/bin/python -B -c "$code" consume-commands "$consumer" "$receipt"
+              "$BASE" -k 10 420 /opt/python311/bin/python -B -c "$code" consume-commands "$consumer" "$receipt" "$portable_receipt"
             cleanup_container
           done
           echo "CI_RUNTIME_VOLUME_REUSE_PASS $receipt"

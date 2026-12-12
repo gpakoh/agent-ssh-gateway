@@ -190,11 +190,25 @@ def seal_runtime(runtime: Path, *, owner: int = 0) -> int:
 def runtime_snapshot(runtime: Path, *, owner: int = 0,
                      interpreter: Path | None = None,
                      managed_tree: Path | None = None) -> dict[str, int | str]:
-    """Bind the entire private runtime, including modes, inode and contents.
+    """Bind the local tree, including inode identity and allocation evidence."""
+    return _runtime_snapshots(runtime, owner=owner, interpreter=interpreter,
+                              managed_tree=managed_tree)[0]
 
-    This is qualification evidence, not an admission receipt for a future image.
-    """
+
+def portable_tree_sha256(runtime: Path, *, owner: int = 0,
+                         interpreter: Path | None = None,
+                         managed_tree: Path | None = None) -> str:
+    """Observe portable content, never a substitute for a local mount lease."""
+    return _runtime_snapshots(runtime, owner=owner, interpreter=interpreter,
+                              managed_tree=managed_tree)[1]
+
+
+def _runtime_snapshots(runtime: Path, *, owner: int,
+                       interpreter: Path | None,
+                       managed_tree: Path | None) -> tuple[dict[str, int | str], str]:
+    """Use one validated traversal for both identity domains."""
     digest = hashlib.sha256()
+    portable = hashlib.sha256(b"gateway-ci-runtime-tree-v1\x00")
     count = logical = allocated = 0
     root = runtime.lstat()
     if not stat.S_ISDIR(root.st_mode):
@@ -274,8 +288,15 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
             [rel, st.st_mode, st.st_uid, st.st_gid, st.st_ino, st.st_size, payload],
             separators=(",", ":"), ensure_ascii=True,
         ).encode())
-    return {"sha256": digest.hexdigest(), "entries": count,
-            "logical_bytes": logical, "allocated_bytes": allocated}
+        # Directory sizes and inode numbers are filesystem-local. Regular
+        # file lengths, modes, numeric ownership and exact link text are not.
+        portable.update(json.dumps(
+            [rel, st.st_mode, st.st_uid, st.st_gid,
+             st.st_size if stat.S_ISREG(st.st_mode) else None, payload],
+            separators=(",", ":"), ensure_ascii=True,
+        ).encode())
+    return ({"sha256": digest.hexdigest(), "entries": count,
+             "logical_bytes": logical, "allocated_bytes": allocated}, portable.hexdigest())
 
 
 def _run(args: list[str], cwd: Path, env: dict[str, str], timeout: int,
@@ -864,6 +885,43 @@ def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Pa
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def portable_artifact_receipt(source: Path, runtime_sha256: str, backend_hash: str, *,
+                              target_version: str,
+                              managed_sha256: str | None = None) -> str:
+    """Content identity for the fixed mount layout; not publication authority."""
+    profile = abi_profile(target_version)
+    if backend_hash != BACKEND_HASH:
+        raise ValueError("unqualified portable backend")
+    if re.fullmatch(r"[0-9a-f]{64}", runtime_sha256) is None:
+        raise ValueError("invalid portable runtime digest")
+    managed = None
+    if target_version == MANAGED_PYTHON_VERSION:
+        if managed_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", managed_sha256) is None:
+            raise ValueError("missing portable managed interpreter digest")
+        managed = {"tree_sha256": managed_sha256, "archive_sha256": PYTHON312_ARCHIVE_SHA256,
+                   "path": str(VOLUME_STORE / "managed/python")}
+    elif managed_sha256 is not None:
+        raise ValueError("unexpected portable managed interpreter on base ABI")
+    payload = {"schema": "gateway-ci-portable-artifact-v1", "base": BASE, "uv": UV_VERSION,
+               "abi": profile, "runtime_path": str(VOLUME_STORE / "runtime"),
+               "runtime_sha256": runtime_sha256, "managed": managed,
+               "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
+               "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+               "backend_sha256": backend_hash, "build_contract": BUILD_CONTRACT,
+               "install_mode": "shared-deps-private-editable"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def observe_portable_artifact(source: Path, runtime: Path, interpreter: Path,
+                              backend_hash: str, *, managed_tree: Path | None = None) -> str:
+    runtime_hash = portable_tree_sha256(runtime, interpreter=interpreter, managed_tree=managed_tree)
+    managed_hash = portable_tree_sha256(managed_tree) if managed_tree is not None else None
+    return portable_artifact_receipt(
+        source, runtime_hash, backend_hash, managed_sha256=managed_hash,
+        target_version=MANAGED_PYTHON_VERSION if managed_tree is not None else BASE_PYTHON_VERSION,
+    )
+
+
 def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
                  mounts: list[str], args: list[str]) -> None:
     store = VOLUME_STORE
@@ -884,12 +942,16 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
         build_hash = acquire_backend(root, runtime, backend) if editable else None
         receipt = volume_receipt(source, before, interpreter, build_hash)
         print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
+        if build_hash is not None:
+            print("CI_RUNTIME_PORTABLE_RECEIPT",
+                  observe_portable_artifact(source, runtime, interpreter, build_hash), flush=True)
         print(json.dumps({"result": "CI_RUNTIME_VOLUME_PRODUCED", "runtime": before,
                           "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
         return
-    if mode != "consume" or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+    if mode != "consume" or len(args) != (3 if commands else 2) or args[0] not in ("source-a", "source-b"):
         raise ValueError("invalid volume phase")
-    label, expected = args
+    label, expected = args[:2]
+    expected_portable = args[2] if commands else None
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
         raise ValueError("invalid producer receipt")
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
@@ -903,12 +965,20 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     build_hash = backend_digest(backend) if editable else None
     if volume_receipt(source, before, interpreter, build_hash) != expected:
         raise ValueError("producer receipt mismatch")
+    if commands and (build_hash is None or observe_portable_artifact(
+            source, runtime, interpreter, build_hash) != expected_portable):
+        raise ValueError("portable artifact receipt mismatch")
     _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
               None, readonly=True, backend=backend if editable else None, commands=commands)
     after = runtime_snapshot(runtime, interpreter=interpreter)
     after_build = backend_digest(backend) if editable else None
     if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
         raise ValueError("dependency runtime changed after isolated consumer")
+    if commands:
+        if after_build is None or observe_portable_artifact(
+                source, runtime, interpreter, after_build) != expected_portable:
+            raise ValueError("portable artifact changed after consumer")
+        print("CI_RUNTIME_PORTABLE_CONSUMER_PASS", label, expected_portable, flush=True)
     print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
 
@@ -1348,14 +1418,16 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
             raise ValueError("managed dependencies changed during backend acquisition")
         receipt = managed_dependency_receipt(source, after_deps, managed, build_hash)
         print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
+        print("CI_RUNTIME_PORTABLE_RECEIPT", observe_portable_artifact(
+            source, runtime, python, build_hash, managed_tree=tree), flush=True)
         print("CI_RUNTIME_MANAGED_DEPENDENCIES_PRODUCED", json.dumps({
             "interpreter": managed, "runtime": after_deps, "sealed_entries": sealed,
             "dependency_installations": 1, "interpreter_downloads": 1,
         }, sort_keys=True), flush=True)
         return
-    if not readonly or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+    if not readonly or len(args) != 3 or args[0] not in ("source-a", "source-b"):
         raise ValueError("invalid managed dependency consumer phase")
-    label, expected = args
+    label, expected, expected_portable = args
     if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
         raise ValueError("invalid managed dependency receipt")
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
@@ -1371,6 +1443,9 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
     build_hash = backend_digest(backend)
     if managed_dependency_receipt(source, deps, managed, build_hash) != expected:
         raise ValueError("managed dependency producer receipt mismatch")
+    if observe_portable_artifact(source, runtime, python, build_hash,
+                                 managed_tree=tree) != expected_portable:
+        raise ValueError("portable managed artifact receipt mismatch")
     uid = CONSUMER_UIDS[("source-a", "source-b").index(label)]
     probe_managed_interpreter(root, tree, uid, readonly=True)
     _consumer(source, runtime, label, uid, None, readonly=True,
@@ -1384,6 +1459,10 @@ def managed_dependency_phase(mode: str, root: Path, source: Path,
     if managed_dependency_receipt(source, after_deps, after_managed,
                                   backend_digest(backend)) != expected:
         raise ValueError("managed dependency identity changed after consumer")
+    if observe_portable_artifact(source, runtime, python, backend_digest(backend),
+                                 managed_tree=tree) != expected_portable:
+        raise ValueError("portable managed artifact changed after consumer")
+    print("CI_RUNTIME_PORTABLE_CONSUMER_PASS", label, expected_portable, flush=True)
     print("CI_RUNTIME_MANAGED_DEPENDENCY_CONSUMER_PASS", label, expected, flush=True)
 
 
