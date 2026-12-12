@@ -935,3 +935,24 @@ def test_native_checksum_mode_is_dispatch_only_and_isolated():
     assert "--network none" in section
     assert "--read-only" in section and "noexec,size=32m" in section
     assert "checksum312" in section and "--mount" not in section
+
+
+@pytest.mark.parametrize("kind", ["bookkeeping", "interpreter", "nonempty-temp", "link", "exec"])
+def test_negative_install_guard(tmp_path, kind):
+    install = tmp_path / "install"
+    install.mkdir()
+    (install / ".temp").mkdir()
+    (install / ".lock").touch()
+    if kind == "interpreter":
+        (install / q.PYTHON312_KEY).mkdir()
+    elif kind == "nonempty-temp":
+        (install / ".temp" / "fixture.txt").write_text("data")
+    elif kind == "link":
+        (install / "link").symlink_to(tmp_path)
+    elif kind == "exec":
+        (install / ".lock").chmod(0o755)
+    if kind == "bookkeeping":
+        q.check_negative_install(install)
+    else:
+        with pytest.raises(ValueError, match="unexpected installed data"):
+            q.check_negative_install(install)

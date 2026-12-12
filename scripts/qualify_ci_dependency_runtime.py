@@ -1073,6 +1073,26 @@ def catalog_checksum_diagnostic(diagnostic: str, fixture_sha256: str) -> str:
     return expected[0]
 
 
+def check_negative_install(install: Path) -> None:
+    # A failed uv install may leave its bookkeeping directories.
+    # Report bounded metadata only; never tolerate any interpreter tree.
+    entries = sorted(install.iterdir())
+    if len(entries) > 16:
+        raise ValueError("negative fixture install inventory exceeds budget")
+    print("CI_RUNTIME_NEGATIVE_INSTALL_ENTRIES", json.dumps([
+        [p.name, stat.S_IFMT(p.lstat().st_mode), p.lstat().st_size]
+        for p in entries
+    ]), flush=True)
+    for p in entries:
+        st = p.lstat()
+        if stat.S_ISDIR(st.st_mode) and p.name == ".temp" and not any(p.iterdir()):
+            continue
+        if (stat.S_ISREG(st.st_mode) and p.name in {".gitignore", ".lock", "CACHEDIR.TAG"}
+                and st.st_nlink == 1 and st.st_size <= 4096 and not st.st_mode & 0o111):
+            continue
+        raise ValueError("negative fixture left unexpected installed data")
+
+
 def discover_native_checksum(uv: str, url: str, env: dict[str, str]) -> None:
     if url != PYTHON312_CATALOG_URL:
         raise ValueError("native catalog release changed")
@@ -1110,9 +1130,7 @@ def discover_native_checksum(uv: str, url: str, env: dict[str, str]) -> None:
         print(diagnostic[:16384], flush=True)
         if result.returncode == 0:
             raise ValueError("native uv unexpectedly accepted negative fixture")
-        if any(p.is_dir() or p.is_symlink() or p.name not in {".gitignore", ".lock"}
-               for p in install.iterdir()):
-            raise ValueError("negative fixture left unexpected installed data")
+        check_negative_install(install)
         expected = catalog_checksum_diagnostic(diagnostic, fixture_sha256)
         print("CI_RUNTIME_PYTHON312_NATIVE_CHECKSUM_PASS", json.dumps({
             "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
