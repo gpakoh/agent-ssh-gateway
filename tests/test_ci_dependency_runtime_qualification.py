@@ -1202,3 +1202,115 @@ def test_portable_artifact_receipt_binds_inputs(tmp_path):
                                     target_version=q.BASE_PYTHON_VERSION)
     (tmp_path / "uv.lock").write_text("changed")
     assert base != q.portable_artifact_receipt(*args, target_version=q.BASE_PYTHON_VERSION)
+
+
+def test_publication_key_is_input_identity_not_content(tmp_path):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    key = q.publication_key(tmp_path)
+    assert len(key) == 64
+    (tmp_path / "app.py").write_text("source-only change")
+    assert q.publication_key(tmp_path) == key
+    (tmp_path / "uv.lock").write_text("changed")
+    assert q.publication_key(tmp_path) != key
+
+
+def _publication_fixture(store):
+    (store / "runtime").mkdir()
+    (store / "backend").mkdir()
+    (store / "runtime/payload").write_bytes(b"fixture")
+    return "a" * 64, "b" * 64
+
+
+def test_single_flight_concurrent_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    started = Event()
+    release = Event()
+    barrier = Barrier(2)
+    calls = []
+
+    def build():
+        calls.append("build")
+        started.set()
+        assert release.wait(5)
+        return _publication_fixture(tmp_path)
+
+    def observe():
+        assert (tmp_path / "runtime/payload").read_bytes() == b"fixture"
+        return "a" * 64, "b" * 64
+
+    def request():
+        barrier.wait(timeout=5)
+        return q.publish_once(tmp_path, "c" * 64, build, observe, timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(request) for _ in range(2)]
+        try:
+            assert started.wait(5)
+            assert not (tmp_path / "publication.json").exists()
+        finally:
+            release.set()
+        results = [future.result(timeout=5) for future in futures]
+    assert calls == ["build"]
+    assert sorted(result[0] for result in results) == ["published", "reused"]
+    assert all(result[1:] == ("a" * 64, "b" * 64) for result in results)
+    assert q.read_publication(tmp_path, "c" * 64) == ("a" * 64, "b" * 64)
+
+
+def test_failed_publication_never_rebuilds_partial_tree(tmp_path):
+    def interrupted():
+        (tmp_path / "runtime").mkdir()
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        q.publish_once(tmp_path, "c" * 64, interrupted, lambda: ("a" * 64, "b" * 64))
+    assert not (tmp_path / "publication.json").exists()
+    with pytest.raises(ValueError, match="incomplete"):
+        q.publish_once(tmp_path, "c" * 64, lambda: pytest.fail("rebuilt partial tree"),
+                       lambda: pytest.fail("observed incomplete tree"))
+    assert (tmp_path / "runtime").is_dir()
+
+
+def test_publication_reuse_refuses_key_and_content_drift(tmp_path):
+    key = "c" * 64
+    q.publish_once(tmp_path, key, lambda: _publication_fixture(tmp_path),
+                   lambda: pytest.fail("cold observe"))
+    original = (tmp_path / "publication.json").read_bytes()
+    with pytest.raises(ValueError, match="key"):
+        q.publish_once(tmp_path, "d" * 64, lambda: pytest.fail("second build"),
+                       lambda: pytest.fail("wrong key"))
+    with pytest.raises(ValueError, match="receipt"):
+        q.publish_once(tmp_path, key, lambda: pytest.fail("second build"),
+                       lambda: ("a" * 64, "d" * 64))
+    assert (tmp_path / "publication.json").read_bytes() == original
+
+
+def test_publication_lock_timeout_does_not_enter_builder(tmp_path):
+    import fcntl
+
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError, match="publication"):
+            q.publish_once(tmp_path, "c" * 64, lambda: pytest.fail("unlocked build"),
+                           lambda: pytest.fail("unlocked observe"), timeout=0.05)
+    finally:
+        os.close(fd)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["symlink", "oversize", "writable", "hardlink"])
+def test_publication_refuses_unsafe_marker(tmp_path, kind):
+    _publication_fixture(tmp_path)
+    marker = tmp_path / "publication.json"
+    if kind == "symlink":
+        marker.symlink_to(tmp_path / "runtime/payload")
+    else:
+        marker.write_bytes(b"x" * (4097 if kind == "oversize" else 10))
+        marker.chmod(0o644 if kind == "writable" else 0o444)
+        if kind == "hardlink":
+            os.link(marker, tmp_path / "backend/alias")
+    with pytest.raises((ValueError, OSError)):
+        q.read_publication(tmp_path, "c" * 64)

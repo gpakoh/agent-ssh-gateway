@@ -7,6 +7,7 @@ No persistent cache, source installation, image build or runtime promotion.
 from __future__ import annotations
 
 import errno
+import fcntl
 import gzip
 import hashlib
 import http.client
@@ -24,10 +25,14 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import IO, BinaryIO
 
 BASE = "sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7"
@@ -922,6 +927,187 @@ def observe_portable_artifact(source: Path, runtime: Path, interpreter: Path,
     )
 
 
+PUBLICATION_SCHEMA = "gateway-ci-runtime-publication-v1"
+PUBLICATION_MARKER = "publication.json"
+PUBLICATION_PAYLOAD = {"runtime", "backend"}
+PUBLICATION_MAX_BYTES = 4096
+
+
+def publication_key(source: Path) -> str:
+    """Versioned producer inputs, not an observed artifact identity."""
+    payload = {
+        "schema": PUBLICATION_SCHEMA, "trust_domain": PROJECT_NAME,
+        "base": BASE, "abi": abi_profile(BASE_PYTHON_VERSION), "uv": UV_VERSION,
+        "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
+        "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+        "backend_sha256": BACKEND_HASH, "build_contract": BUILD_CONTRACT,
+        "runtime_path": str(VOLUME_STORE / "runtime"),
+        "backend_path": str(VOLUME_STORE / "backend"),
+        "install_recipe": "frozen-dev-dependency-only-copy-no-build-no-cache-no-config",
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _publication_directory(store: Path) -> int:
+    fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _check_publication_directory(store, fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_publication_directory(store: Path, fd: int) -> None:
+    st = os.fstat(fd)
+    current = store.lstat()
+    if (not stat.S_ISDIR(current.st_mode) or st.st_uid != os.geteuid()
+            or st.st_mode & 0o022 or (st.st_dev, st.st_ino) != (current.st_dev, current.st_ino)):
+        raise ValueError("unsafe or changed publication directory")
+
+
+def _publication_entries(fd: int) -> set[str]:
+    names = set()
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            names.add(entry.name)
+            if len(names) > 3:
+                raise ValueError("publication entry budget exceeded")
+    return names
+
+
+def _publication_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _read_publication(fd: int, key: str) -> tuple[str, str]:
+    if _publication_entries(fd) != PUBLICATION_PAYLOAD | {PUBLICATION_MARKER}:
+        raise ValueError("incomplete or unexpected publication entries")
+    marker_fd = os.open(PUBLICATION_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(marker_fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.geteuid() or st.st_dev != os.fstat(fd).st_dev
+                or st.st_mode & 0o222 or not 0 < st.st_size <= PUBLICATION_MAX_BYTES):
+            raise ValueError("unsafe publication marker")
+        raw = handle.read(PUBLICATION_MAX_BYTES + 1)
+        after = os.stat(PUBLICATION_MARKER, dir_fd=fd, follow_symlinks=False)
+        if (len(raw) != st.st_size or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError("publication marker changed")
+    payload = json.loads(raw)
+    if (not isinstance(payload, dict) or set(payload) != {"schema", "key", "local", "portable"}
+            or payload["schema"] != PUBLICATION_SCHEMA or payload["key"] != key
+            or not _publication_digest(key)):
+        raise ValueError("publication schema or key mismatch")
+    local, portable = payload["local"], payload["portable"]
+    if not _publication_digest(local) or not _publication_digest(portable):
+        raise ValueError("invalid publication receipt")
+    return str(local), str(portable)
+
+
+def read_publication(store: Path, key: str) -> tuple[str, str]:
+    fd = _publication_directory(store)
+    try:
+        result = _read_publication(fd, key)
+        _check_publication_directory(store, fd)
+        return result
+    finally:
+        os.close(fd)
+
+
+def publish_once(store: Path, key: str, build: Callable[[], tuple[str, str]],
+                 observe: Callable[[], tuple[str, str]], *,
+                 timeout: float = 720) -> tuple[str, str, str]:
+    """Cooperating producers on one disposable local volume; never repair or prune.
+
+    The volume directory itself is the stable lock inode. The marker is
+    published last; partial payload or pending marker is not a cache miss.
+    This is not a distributed lease or a power-loss durability guarantee.
+    """
+    if not _publication_digest(key) or not 0 < timeout <= 720:
+        raise ValueError("invalid publication key or timeout")
+    fd = _publication_directory(store)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("publication lock timeout") from None
+                time.sleep(min(0.05, remaining))
+        _check_publication_directory(store, fd)
+        if _publication_entries(fd):
+            receipts = _read_publication(fd, key)
+            if observe() != receipts:
+                raise ValueError("observed publication receipt mismatch")
+            _check_publication_directory(store, fd)
+            return "reused", *receipts
+        local, portable = build()
+        _check_publication_directory(store, fd)
+        if _publication_entries(fd) != PUBLICATION_PAYLOAD:
+            raise ValueError("incomplete publication payload")
+        if not _publication_digest(local) or not _publication_digest(portable):
+            raise ValueError("invalid publication receipt")
+        pending = ".publication.pending"
+        marker_fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o444, dir_fd=fd)
+        with os.fdopen(marker_fd, "wb") as handle:
+            handle.write(json.dumps({"schema": PUBLICATION_SCHEMA, "key": key,
+                                     "local": local, "portable": portable},
+                                    sort_keys=True, separators=(",", ":")).encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(pending, PUBLICATION_MARKER, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+        _check_publication_directory(store, fd)
+        if _read_publication(fd, key) != (local, portable):
+            raise ValueError("publication receipt changed")
+        return "published", local, portable
+    finally:
+        os.close(fd)
+
+
+def qualify_single_flight(root: Path, source: Path, interpreter: Path) -> None:
+    store = VOLUME_STORE
+    runtime, backend = store / "runtime", store / "backend"
+    key = publication_key(source)
+    barrier = Barrier(2)
+
+    def observe() -> tuple[str, str]:
+        snapshot = runtime_snapshot(runtime, interpreter=interpreter)
+        build_hash = backend_digest(backend)
+        return (volume_receipt(source, snapshot, interpreter, build_hash),
+                observe_portable_artifact(source, runtime, interpreter, build_hash))
+
+    def build() -> tuple[str, str]:
+        before, sealed = produce_runtime(root, source, runtime, interpreter)
+        build_hash = acquire_backend(root, runtime, backend)
+        local = volume_receipt(source, before, interpreter, build_hash)
+        portable = observe_portable_artifact(source, runtime, interpreter, build_hash)
+        print(json.dumps({"result": "CI_RUNTIME_VOLUME_PRODUCED", "runtime": before,
+                          "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
+        return local, portable
+
+    def request() -> tuple[str, str, str]:
+        barrier.wait(timeout=10)
+        return publish_once(store, key, build, observe)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(request) for _ in range(2)]
+        results = [future.result() for future in futures]
+    if (sorted(result[0] for result in results) != ["published", "reused"]
+            or results[0][1:] != results[1][1:]):
+        raise ValueError("single-flight publication qualification failed")
+    _, local, portable = results[0]
+    print("CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS", key, local, portable, flush=True)
+    print("CI_RUNTIME_VOLUME_RECEIPT", local, flush=True)
+    print("CI_RUNTIME_PORTABLE_RECEIPT", portable, flush=True)
+
+
 def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
                  mounts: list[str], args: list[str]) -> None:
     store = VOLUME_STORE
@@ -938,13 +1124,12 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     if mode == "produce":
         if args or any(store.iterdir()):
             raise ValueError("producer requires an empty private volume")
+        if editable:
+            qualify_single_flight(root, source, interpreter)
+            return
         before, sealed = produce_runtime(root, source, runtime, interpreter)
-        build_hash = acquire_backend(root, runtime, backend) if editable else None
-        receipt = volume_receipt(source, before, interpreter, build_hash)
+        receipt = volume_receipt(source, before, interpreter)
         print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
-        if build_hash is not None:
-            print("CI_RUNTIME_PORTABLE_RECEIPT",
-                  observe_portable_artifact(source, runtime, interpreter, build_hash), flush=True)
         print(json.dumps({"result": "CI_RUNTIME_VOLUME_PRODUCED", "runtime": before,
                           "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
         return
@@ -958,7 +1143,11 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
         raise ValueError("consumer network is not isolated")
     if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
         raise ValueError("consumer inherited proxy configuration")
-    if set(x.name for x in store.iterdir()) != ({"runtime", "backend"} if editable else {"runtime"}):
+    if editable:
+        published = read_publication(store, publication_key(source))
+        if published[0] != expected or (commands and published[1] != expected_portable):
+            raise ValueError("publication receipt mismatch")
+    elif set(x.name for x in store.iterdir()) != {"runtime"}:
         raise ValueError("unexpected volume entries")
     probe_readonly_volume(store)
     before = runtime_snapshot(runtime, interpreter=interpreter)
@@ -974,6 +1163,8 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     after_build = backend_digest(backend) if editable else None
     if after != before or volume_receipt(source, after, interpreter, after_build) != expected:
         raise ValueError("dependency runtime changed after isolated consumer")
+    if editable and read_publication(store, publication_key(source)) != published:
+        raise ValueError("publication changed after consumer")
     if commands:
         if after_build is None or observe_portable_artifact(
                 source, runtime, interpreter, after_build) != expected_portable:
