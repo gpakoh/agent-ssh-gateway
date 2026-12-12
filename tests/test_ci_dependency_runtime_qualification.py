@@ -1110,9 +1110,8 @@ def test_managed_dependency_receipt_binds_both_trees(tmp_path):
 
 def test_managed_dependency_consumer_checks_receipt_before_execution(tmp_path, monkeypatch):
     store = tmp_path / "store"
-    (store / "managed/python").mkdir(parents=True)
-    (store / "runtime").mkdir()
-    (store / "backend").mkdir()
+    store.mkdir()
+    store.chmod(0o700)
     source = tmp_path / "source"
     source.mkdir()
     (source / "pyproject.toml").write_text("manifest")
@@ -1133,10 +1132,27 @@ def test_managed_dependency_consumer_checks_receipt_before_execution(tmp_path, m
     monkeypatch.setattr(q, "probe_managed_interpreter",
                         lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
     monkeypatch.setattr(q, "_consumer", lambda *args, **kwargs: pytest.fail("unverified consumer"))
-    with pytest.raises(ValueError, match="producer receipt mismatch"):
+    local = q.managed_dependency_receipt(source, deps, tree, q.BACKEND_HASH)
+
+    def build():
+        (store / "managed/python").mkdir(parents=True)
+        (store / "managed").chmod(0o755)
+        (store / "runtime").mkdir()
+        (store / "runtime").chmod(0o755)
+        (store / "backend").mkdir()
+        (store / "backend").chmod(0o755)
+        return local, "0" * 64
+
+    q.publish_once(store, q.publication_key(source, target_version=q.MANAGED_PYTHON_VERSION),
+                   build, lambda: (local, "0" * 64), target_version=q.MANAGED_PYTHON_VERSION)
+    with pytest.raises(ValueError, match="publication receipt mismatch"):
         q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [],
                                    ["source-a", "0" * 64, "0" * 64])
-    local = q.managed_dependency_receipt(source, deps, tree, q.BACKEND_HASH)
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: dict(deps, sha256="d" * 64))
+    with pytest.raises(ValueError, match="producer receipt mismatch"):
+        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [],
+                                   ["source-a", local, "0" * 64])
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: deps)
     monkeypatch.setattr(q, "observe_portable_artifact", lambda *args, **kwargs: "a" * 64)
     with pytest.raises(ValueError, match="portable managed artifact receipt mismatch"):
         q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [],
@@ -1149,6 +1165,7 @@ def test_managed_dependencies_workflow_is_dispatch_only():
     assert "github.event_name == 'workflow_dispatch' && inputs.python312_dependencies" in workflow
     section = workflow.split('if [ "$MANAGED_DEPS" = true ]; then', 1)[1].split("exit 0", 1)[0]
     assert section.count("produce-managed-editable") == 1
+    assert "CI_RUNTIME_PUBLICATION_SINGLE_FLIGHT_PASS" in section
     assert "consume-managed-commands" in section
     assert '"$receipt" "$portable_receipt"' in section
     assert "--network none" in section and "readonly,volume-nocopy" in section
@@ -1217,7 +1234,9 @@ def test_publication_key_is_input_identity_not_content(tmp_path):
 
 def _publication_fixture(store):
     (store / "runtime").mkdir()
+    (store / "runtime").chmod(0o755)
     (store / "backend").mkdir()
+    (store / "backend").chmod(0o755)
     (store / "runtime/payload").write_bytes(b"fixture")
     return "a" * 64, "b" * 64
 
@@ -1314,3 +1333,112 @@ def test_publication_refuses_unsafe_marker(tmp_path, kind):
             os.link(marker, tmp_path / "backend/alias")
     with pytest.raises((ValueError, OSError)):
         q.read_publication(tmp_path, "c" * 64)
+
+
+def test_managed_publication_key_and_layout(tmp_path, monkeypatch):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    base = q.publication_key(tmp_path)
+    managed = q.publication_key(tmp_path, target_version=q.MANAGED_PYTHON_VERSION)
+    assert managed != base
+    monkeypatch.setattr(q, "PYTHON312_ARCHIVE_SHA256", "d" * 64)
+    assert q.publication_key(tmp_path, target_version=q.MANAGED_PYTHON_VERSION) != managed
+    assert q.publication_key(tmp_path) == base
+    store = tmp_path / "store"
+    store.mkdir()
+    store.chmod(0o700)
+
+    def build():
+        (store / "managed/python").mkdir(parents=True)
+        (store / "managed").chmod(0o755)
+        return _publication_fixture(store)
+
+    result = q.publish_once(store, managed, build, lambda: ("a" * 64, "b" * 64),
+                            target_version=q.MANAGED_PYTHON_VERSION)
+    assert result == ("published", "a" * 64, "b" * 64)
+    assert q.read_publication(store, managed, target_version=q.MANAGED_PYTHON_VERSION) == result[1:]
+    with pytest.raises(ValueError, match="entries"):
+        q.read_publication(store, managed)
+    assert q.publish_once(store, managed, lambda: pytest.fail("second managed build"),
+                          lambda: result[1:], target_version=q.MANAGED_PYTHON_VERSION)[0] == "reused"
+    with pytest.raises(ValueError, match="receipt"):
+        q.publish_once(store, managed, lambda: pytest.fail("second managed build"),
+                       lambda: ("c" * 64, "b" * 64), target_version=q.MANAGED_PYTHON_VERSION)
+    (store / "managed/unknown").mkdir()
+    with pytest.raises(ValueError, match="managed publication entries"):
+        q.publish_once(store, managed, lambda: pytest.fail("second managed build"),
+                       lambda: pytest.fail("observed unexpected entries"),
+                       target_version=q.MANAGED_PYTHON_VERSION)
+
+
+def test_failed_empty_build_records_intent_before_execution(tmp_path):
+    def interrupted():
+        assert (tmp_path / ".publication.pending").is_file()
+        raise RuntimeError("before first payload")
+
+    with pytest.raises(RuntimeError, match="before first payload"):
+        q.publish_once(tmp_path, "c" * 64, interrupted, lambda: ("a" * 64, "b" * 64))
+    assert {p.name for p in tmp_path.iterdir()} == {".publication.pending"}
+    with pytest.raises(ValueError, match="incomplete"):
+        q.publish_once(tmp_path, "c" * 64, lambda: pytest.fail("restarted unknown producer"),
+                       lambda: pytest.fail("admitted pending publication"))
+
+
+def test_process_exit_before_first_payload_refuses_restart(tmp_path):
+    import sys
+
+    child = subprocess.run(
+        [sys.executable, "-c",
+         "import os,sys; from pathlib import Path; "
+         "from scripts import qualify_ci_dependency_runtime as q; "
+         "q.publish_once(Path(sys.argv[1]), 'c'*64, lambda: os._exit(37), lambda: ('a'*64,'b'*64))",
+         str(tmp_path)], timeout=15, capture_output=True)
+    assert child.returncode == 37, child.stderr
+    assert {p.name for p in tmp_path.iterdir()} == {".publication.pending"}
+    with pytest.raises(ValueError, match="incomplete"):
+        q.publish_once(tmp_path, "c" * 64, lambda: pytest.fail("restarted unknown producer"),
+                       lambda: pytest.fail("admitted pending publication"), timeout=1)
+
+
+def test_completed_publication_survives_process_exit(tmp_path):
+    import sys
+
+    code = """
+import sys
+from pathlib import Path
+from scripts import qualify_ci_dependency_runtime as q
+store = Path(sys.argv[1])
+def build():
+    (store / 'runtime').mkdir()
+    (store / 'runtime').chmod(0o755)
+    (store / 'backend').mkdir()
+    (store / 'backend').chmod(0o755)
+    return 'a'*64, 'b'*64
+assert q.publish_once(store, 'c'*64, build, lambda: ('a'*64, 'b'*64))[0] == 'published'
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path)],
+                            timeout=15, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / ".publication.pending").exists()
+    assert q.publish_once(tmp_path, "c" * 64, lambda: pytest.fail("rebuilt published payload"),
+                          lambda: ("a" * 64, "b" * 64), timeout=1) == ("reused", "a" * 64, "b" * 64)
+
+
+def test_publication_refuses_symlink_payload_before_marker(tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    store.chmod(0o700)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def build():
+        (store / "runtime").symlink_to(outside, target_is_directory=True)
+        (store / "backend").mkdir()
+        (store / "backend").chmod(0o755)
+        return "a" * 64, "b" * 64
+
+    with pytest.raises(ValueError, match="payload directory"):
+        q.publish_once(store, "c" * 64, build, lambda: pytest.fail("unsafe observe"))
+    assert not (store / "publication.json").exists()
+    assert (store / ".publication.pending").is_file()
+    assert not list(outside.iterdir())
