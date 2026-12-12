@@ -9,6 +9,11 @@ on:
       - 'uv.lock'
       - 'Makefile'
   workflow_dispatch:
+    inputs:
+      python312_catalog_only:
+        description: Observe exact native CPython 3.12 download catalog without installing
+        type: boolean
+        default: false
 jobs:
   qualify-glibc311:
     if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
@@ -20,6 +25,7 @@ jobs:
       run:
         shell: bash
     env:
+      CATALOG_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.python312_catalog_only }}
       BASE: sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7
       HTTP_PROXY: ${{ vars.CI_DOCKER_HTTP_PROXY }}
       HTTPS_PROXY: ${{ vars.CI_DOCKER_HTTPS_PROXY }}
@@ -87,6 +93,16 @@ jobs:
           trap 'exit 143' TERM
           trap 'exit 129' HUP
           docker info >/dev/null
+          if [ "$CATALOG_ONLY" = true ]; then
+            code="$(git show "$GITHUB_SHA:scripts/qualify_ci_dependency_runtime.py")"
+            docker run --rm -i --cidfile "$cidfile" --pull never --read-only \
+              --cap-drop ALL --security-opt no-new-privileges:true --user 0:0 \
+              --network none --memory 256m --memory-swap 256m --cpus 1 --pids-limit 64 \
+              --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777 \
+              --entrypoint /usr/bin/timeout "$BASE" -k 5 60 /opt/python311/bin/python -B -c "$code" catalog312
+            cleanup_container
+            exit 0
+          fi
           if docker volume inspect "$volume" >/dev/null 2>&1; then
             echo "::error::qualification volume already exists" >&2
             exit 1

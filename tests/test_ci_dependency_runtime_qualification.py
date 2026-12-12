@@ -642,3 +642,54 @@ def test_private_cli_install_binds_entrypoints_before_any_write(tmp_path, monkey
         assert f"from {module} import {function}" in wrapper.read_text()
         assert wrapper.stat().st_mode & 0o777 == 0o755
     assert (private / "bin/ruff").readlink() == runtime / "bin/ruff"
+
+
+def _catalog_row():
+    return {"key": q.PYTHON312_KEY, "version": "3.12.16", "implementation": "cpython",
+            "os": "linux", "arch": "x86_64", "libc": "gnu", "variant": "default",
+            "path": None, "symlink": None,
+            "url": "https://releases.astral.sh/github/python-build-standalone/releases/download/"
+                   "20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"}
+
+
+def test_python312_catalog_exact_native_entry():
+    row = _catalog_row()
+    assert q.select_python312_catalog([{"key": "other"}, row]) == row["url"]
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate", "version", "arch", "libc",
+                                  "variant", "local", "foreign", "date", "query", "http"])
+def test_python312_catalog_rejects_unqualified_entries(kind):
+    row = _catalog_row()
+    rows = [row]
+    if kind == "missing":
+        rows = []
+    elif kind == "duplicate":
+        rows.append(dict(row))
+    elif kind in {"version", "arch", "libc", "variant"}:
+        row[kind] = "unexpected"
+    elif kind == "local":
+        row["path"] = "/tmp/python"
+    elif kind == "foreign":
+        row["url"] = row["url"].replace("releases.astral.sh", "example.invalid")
+    elif kind == "date":
+        row["url"] = row["url"].replace("%2B20261201", "%2B20261101")
+    elif kind == "query":
+        row["url"] += "?mirror=1"
+    else:
+        row["url"] = row["url"].replace("https://", "http://")
+    with pytest.raises(ValueError):
+        q.select_python312_catalog(rows)
+
+
+def test_native_catalog_mode_never_applies_to_pull_request():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_catalog_only" in workflow
+    assert 'if [ "$CATALOG_ONLY" = true ]; then' in workflow
+    start = workflow.index('if [ "$CATALOG_ONLY" = true ]; then')
+    end = workflow.index("volume_intent=1", start)
+    discovery = workflow[start:end]
+    assert "--network none" in discovery and "--cap-drop ALL" in discovery
+    assert "catalog312" in discovery and "exit 0" in discovery
+    assert "--mount" not in discovery and "docker volume create" not in discovery

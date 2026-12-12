@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import stat
@@ -794,6 +795,57 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
 
+PYTHON312_KEY = "cpython-3.12.16-linux-x86_64-gnu"
+
+
+def select_python312_catalog(rows: object) -> str:
+    """Select one exact native catalog entry, never a caller-provided mirror."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid native Python catalog")
+    matches = [row for row in rows if row.get("key") == PYTHON312_KEY]
+    if len(matches) != 1:
+        raise ValueError("native Python 3.12 catalog entry is missing or ambiguous")
+    row = matches[0]
+    expected = {"version": "3.12.16", "implementation": "cpython", "os": "linux",
+                "arch": "x86_64", "libc": "gnu", "variant": "default",
+                "path": None, "symlink": None}
+    if any(key not in row or row[key] != value for key, value in expected.items()):
+        raise ValueError("native Python catalog identity mismatch")
+    url = row.get("url")
+    # uv's catalog can use the Astral release redirector or original release
+    # origin. Require the exact version, arch, archive form and same build date.
+    pattern = (r"https://(?:releases\.astral\.sh/github/python-build-standalone|"
+               r"github\.com/astral-sh/python-build-standalone)/releases/download/"
+               r"([0-9]{8})/cpython-3\.12\.16(?:%2B|\+)\1-x86_64-unknown-linux-gnu"
+               r"-install_only(?:_stripped)?\.tar\.gz")
+    if not isinstance(url, str) or re.fullmatch(pattern, url) is None:
+        raise ValueError("unqualified native Python catalog URL")
+    return url
+
+
+def discover_python312_catalog() -> None:
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("catalog discovery requires network none")
+    uv = shutil.which("uv")
+    if not uv:
+        raise ValueError("missing native uv")
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp"}
+    version = subprocess.check_output([uv, "--version"], env=env, text=True, timeout=10)
+    if version.split()[:2] != ["uv", UV_VERSION]:
+        raise ValueError("unexpected native uv version")
+    raw = subprocess.check_output(
+        [uv, "python", "list", "3.12.16", "--only-downloads", "--show-urls",
+         "--output-format", "json", "--offline", "--no-config", "--no-cache"],
+        env=env, timeout=30)
+    if len(raw) > 65536:
+        raise ValueError("native Python catalog output exceeds budget")
+    url = select_python312_catalog(json.loads(raw))
+    print("CI_RUNTIME_PYTHON312_CATALOG_PASS", json.dumps({
+        "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
+        "archive_sha256_verified": False, "installed": False,
+    }, sort_keys=True), flush=True)
+
+
 def main() -> None:
     if (os.geteuid() != 0 or sys.version_info[:3] != (3, 11, 18)
             or platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc"
@@ -805,6 +857,9 @@ def main() -> None:
     interpreter = PYTHON.resolve(strict=True)
     if Path(sys.executable).resolve(strict=True) != interpreter:
         raise ValueError("running interpreter differs from admitted base")
+    if sys.argv[1:] == ["catalog312"]:
+        discover_python312_catalog()
+        return
     os.umask(0o022)
     # The container owns the tmpfs lifetime; no root traversal of consumer-
     # owned directories on exit (CAP_DAC_OVERRIDE is deliberately absent).

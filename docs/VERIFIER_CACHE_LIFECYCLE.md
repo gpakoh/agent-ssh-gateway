@@ -892,6 +892,21 @@ available; the primary CI workflow and its required contexts stay
 unchanged. Full source/CLI scope, Python3.12, immutable publication,
 hard cancellation and comparable physical writes remain gates.
 
+## Native CPython 3.12 catalog discovery (fifth stage)
+
+Before acquiring an interpreter, the explicit workflow-dispatch-only
+`python312_catalog_only` mode observes the built-in catalog of the exact
+native uv 0.13.7 in the already qualified base. The host uv 0.12.0 does
+not have the required CPython 3.12.16 catalog entry. Discovery uses a
+network-none, read-only container and a bounded disposable tmpfs, no
+volume or interpreter installation. It validates one exact default
+CPython 3.12.16 Linux x86_64 glibc entry and an official Astral HTTPS
+archive URL. Unknown versions, identities, mirrors, duplicate entries
+or mismatched build dates fail closed. Normal PR runs cannot select
+this mode. The URL observation is not an archive checksum, and does
+not authorize download or runtime admission. Independently confirm the
+published checksum and pin it before the next acquisition experiment.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only
