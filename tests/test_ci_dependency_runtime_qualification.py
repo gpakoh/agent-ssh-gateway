@@ -116,6 +116,49 @@ def test_runtime_unsafe_entries_refused(tmp_path, kind):
     assert outside.read_bytes() == b"keep"
 
 
+def test_producer_seals_only_private_writable_modes(tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o775)
+    module = runtime / "module"
+    module.write_bytes(b"fixture")
+    module.chmod(0o775)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"keep")
+    outside.chmod(0o666)
+    link = runtime / "link"
+    link.symlink_to(outside)
+    assert q.seal_runtime(runtime, owner=os.geteuid()) == 2
+    assert runtime.stat().st_mode & 0o777 == 0o755
+    assert module.stat().st_mode & 0o777 == 0o755
+    assert outside.stat().st_mode & 0o777 == 0o666
+    assert link.is_symlink()
+    with pytest.raises(ValueError, match="symlink escapes"):
+        q.runtime_snapshot(runtime, owner=os.geteuid())
+    link.unlink()
+    assert q.seal_runtime(runtime, owner=os.geteuid()) == 0
+    assert q.runtime_snapshot(runtime, owner=os.geteuid())["logical_bytes"] == 7
+
+
+@pytest.mark.parametrize("kind", ["hardlink", "fifo"])
+def test_seal_preflight_prevents_partial_mutation(tmp_path, kind):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o775)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"keep")
+    outside.chmod(0o666)
+    path = runtime / "unsafe"
+    if kind == "hardlink":
+        os.link(outside, path)
+    else:
+        os.mkfifo(path)
+    with pytest.raises(ValueError, match="runtime seal"):
+        q.seal_runtime(runtime, owner=os.geteuid())
+    assert runtime.stat().st_mode & 0o777 == 0o775
+    assert outside.stat().st_mode & 0o777 == 0o666
+
+
 def test_runtime_budget(tmp_path, monkeypatch):
     (tmp_path / "module").write_bytes(b"xx")
     (tmp_path / "module").chmod(0o600)

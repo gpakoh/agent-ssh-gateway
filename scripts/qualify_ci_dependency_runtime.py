@@ -70,6 +70,49 @@ def extract_source(stream: BinaryIO, destination: Path) -> None:
         raise ValueError("source archive incomplete")
 
 
+def seal_runtime(runtime: Path, *, owner: int = 0) -> int:
+    """Remove group/other write bits from the freshly produced private tree.
+
+    No consumer has started. Preflight the entire tree first; never chmod a
+    symlink, foreign file/device, hardlinked file, or special entry. This is
+    producer-side mode normalization, not an admission of arbitrary old data.
+    """
+    root = runtime.lstat()
+    if not stat.S_ISDIR(root.st_mode):
+        raise ValueError("runtime root is not a directory")
+    pending = [runtime]
+    changes: list[tuple[Path, os.stat_result]] = []
+    count = logical = 0
+    while pending:
+        path = pending.pop()
+        st = path.lstat()
+        count += 1
+        if count > MAX_RUNTIME_ENTRIES or st.st_uid != owner or st.st_dev != root.st_dev:
+            raise ValueError("runtime seal ownership/device/entry budget")
+        if stat.S_ISLNK(st.st_mode):
+            continue  # runtime_snapshot separately qualifies link destinations
+        if stat.S_ISDIR(st.st_mode):
+            pending.extend(path.iterdir())
+        elif stat.S_ISREG(st.st_mode):
+            if st.st_nlink != 1:
+                raise ValueError("runtime seal hardlinked file")
+            logical += st.st_size
+            if logical > MAX_RUNTIME_BYTES:
+                raise ValueError("runtime seal byte budget")
+        else:
+            raise ValueError("runtime seal special entry")
+        if st.st_mode & 0o022:
+            changes.append((path, st))
+    for path, observed in changes:
+        current = path.lstat()
+        if (current.st_dev, current.st_ino, current.st_uid, current.st_mode, current.st_nlink) != (
+            observed.st_dev, observed.st_ino, observed.st_uid, observed.st_mode, observed.st_nlink
+        ):
+            raise ValueError("runtime entry changed before seal")
+        os.chmod(path, stat.S_IMODE(current.st_mode) & ~0o022, follow_symlinks=False)
+    return len(changes)
+
+
 def runtime_snapshot(runtime: Path, *, owner: int = 0) -> dict[str, int | str]:
     """Bind the entire private runtime, including modes, inode and contents.
 
@@ -236,6 +279,7 @@ def main() -> None:
     _run([uv, "sync", "--frozen", "--extra", "dev", "--no-install-project",
           "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
          producer, env, 600)
+    sealed_entries = seal_runtime(runtime)
     before = runtime_snapshot(runtime)
     previous = None
     for label, uid in zip(("source-a", "source-b"), CONSUMER_UIDS, strict=True):
@@ -249,7 +293,7 @@ def main() -> None:
                       "base_local_image": BASE, "python": platform.python_version(),
                       "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
                       "uv": UV_VERSION, "runtime": before, "consumers": 2,
-                      "dependency_installations": 1,
+                      "dependency_installations": 1, "sealed_entries": sealed_entries,
                       "lock_sha256": hashlib.sha256((producer / "uv.lock").read_bytes()).hexdigest(),
                       "manifest_sha256": hashlib.sha256((producer / "pyproject.toml").read_bytes()).hexdigest(),
                       "rootfs_read_only": True, "runtime_mount_read_only": False,

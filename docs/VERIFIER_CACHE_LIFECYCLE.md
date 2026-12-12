@@ -710,7 +710,12 @@ has read-only rootfs, bounded tmpfs, memory/CPU/PID and process limits,
 and no-new-privileges. The producer uses the existing UV 0.13.7 and
 glibc CPython 3.11.18 to install exactly one dependency-only runtime from
 the locked manifest and dev extra, with no project install, no build
-from sdist, no user configuration and no persistent cache.
+from sdist, no user configuration and no persistent cache. The first
+native run exposed group/other writable modes in the freshly installed
+runtime. Before any consumer starts, a bounded producer-only preflight
+checks every entry's ownership/device/type and single-link regular files,
+then removes only group/other write bits. Links are never chmod'ed; the
+subsequent full snapshot still rejects unsafe link destinations and modes.
 
 Two separately owned source directories receive a bounded Git archive
 of actual application and selected tests. Distinct source identity
