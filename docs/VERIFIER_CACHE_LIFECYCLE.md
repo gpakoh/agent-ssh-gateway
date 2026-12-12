@@ -858,6 +858,40 @@ Python 3.12 interpreter acquisition, full CI semantics, immutable
 publication, hard-runner-loss recovery, and comparable physical writes
 remain separate gates. The main CI workflow is unchanged.
 
+## Canonical CI command qualification (fourth stage)
+
+PR #1193 accepted private editable metadata (native31638: 88 KiB per
+private venv, one project install per consumer, shared dependencies
+unchanged). That experiment used the private interpreter directly.
+Actual locked verifier console scripts for pytest, coverage, mypy and
+pip-audit embed an absolute environment interpreter. Placing the shared
+bin directory on PATH would select the wrong interpreter. Ruff is a
+native ELF executable, not an ordinary Python console script.
+
+The command qualifier validates the four exact console entrypoint
+metadata values, then creates small private wrappers with the private
+interpreter and a prefix assertion. It links only the verified regular
+root-owned, executable, read-only shared Ruff ELF; no shared bin fallback
+and no binary copy. The private command environment sets
+UV_PROJECT_ENVIRONMENT, VIRTUAL_ENV, UV_NO_SYNC, UV_FROZEN, UV_OFFLINE
+and disables Python downloads. These settings are exercised by real uv
+commands, not only tested as strings. Each consumer verifies the exact
+distribution graph and private interpreter before and after the commands.
+
+The existing Makefile is included in the bounded Git archive. The
+qualification runs its canonical test-unit recipe on the two tracked
+test files, with the existing CI shard coverage floor override of zero
+and an exact 28-test JUnit result. A separate actual subprocess starts
+coverage via the pinned startup hook, then the private coverage command
+combines that data with the unit data and must report 100 percent for
+the small source identity marker. Ruff and mypy check the selected
+files; pip-audit --version tests the launcher only (no network audit).
+This is a bounded command-semantics proof, not a full suite or overall
+69 percent coverage proof. The previous editable-only mode remains
+available; the primary CI workflow and its required contexts stay
+unchanged. Full source/CLI scope, Python3.12, immutable publication,
+hard cancellation and comparable physical writes remain gates.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

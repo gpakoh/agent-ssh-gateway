@@ -498,7 +498,8 @@ def test_editable_native_workflow_uses_pinned_modes():
                 ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
     assert 'git ls-tree "$GITHUB_SHA" -- uv.toml setup.py setup.cfg' in workflow
     assert 'produce-editable | tee' in workflow
-    assert 'consume-editable "$consumer" "$receipt"' in workflow
+    assert 'consume-commands "$consumer" "$receipt"' in workflow
+    assert "README.md Makefile app" in workflow
     assert "--network none" in workflow
 
 
@@ -569,3 +570,75 @@ def test_editable_launch_cwd_does_not_enter_private_home(tmp_path, mode, accepte
     else:
         with pytest.raises(ValueError, match="trusted traversable scratch"):
             q.editable_launch_cwd(source, owner=os.geteuid())
+
+
+def test_command_env_never_falls_back_to_shared_bin(tmp_path):
+    private = tmp_path / "source/.venv"
+    uv = Path("/usr/local/bin/uv")
+    env = q.command_env({"PATH": "/shared/bin", "HOME": str(tmp_path / "home")}, private, uv)
+    assert env["PATH"].split(":") == [str(private / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    assert env["UV_NO_SYNC"] == env["UV_FROZEN"] == env["UV_OFFLINE"] == "1"
+    assert env["UV_PROJECT_ENVIRONMENT"] == env["VIRTUAL_ENV"] == str(private)
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
+
+
+@pytest.mark.parametrize("kind", ["valid", "writable", "not-elf", "link", "rw-mount"])
+def test_shared_ruff_requires_regular_executable_readonly_elf(tmp_path, monkeypatch, kind):
+    from types import SimpleNamespace
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    binary = runtime / "bin/ruff"
+    if kind == "link":
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"\x7fELF")
+        outside.chmod(0o755)
+        binary.symlink_to(outside)
+    else:
+        binary.write_bytes(b"not elf" if kind == "not-elf" else b"\x7fELFfixture")
+        binary.chmod(0o777 if kind == "writable" else 0o755)
+    monkeypatch.setattr(q.os, "statvfs", lambda _: SimpleNamespace(
+        f_flag=0 if kind == "rw-mount" else os.ST_RDONLY))
+    if kind == "valid":
+        assert q.check_shared_ruff(runtime, owner=os.geteuid()) == binary
+    else:
+        with pytest.raises(ValueError):
+            q.check_shared_ruff(runtime, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("kind", ["valid", "changed", "duplicate", "existing"])
+def test_private_cli_install_binds_entrypoints_before_any_write(tmp_path, monkeypatch, kind):
+    import importlib.metadata
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    private = tmp_path / "private"
+    (private / "bin").mkdir(parents=True)
+    runtime = tmp_path / "runtime"
+    entries = [SimpleNamespace(name=name, value=target)
+               for name, target in q.CI_ENTRYPOINTS.items()]
+    if kind == "changed":
+        entries[0].value = "wrong:main"
+    elif kind == "duplicate":
+        entries.append(entries[0])
+    elif kind == "existing":
+        (private / "bin/pip-audit").touch()
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **kwargs: entries)
+    monkeypatch.setattr(sys, "prefix", str(private))
+    monkeypatch.setattr(sys, "executable", str(private / "bin/python"))
+    monkeypatch.setattr(sys, "argv", ["fixture", json.dumps(q.CI_ENTRYPOINTS), str(runtime)])
+    if kind != "valid":
+        with pytest.raises(AssertionError):
+            exec(q.PRIVATE_CLI_INSTALL, {})
+        assert set(p.name for p in (private / "bin").iterdir()) == (
+            {"pip-audit"} if kind == "existing" else set())
+        return
+    exec(q.PRIVATE_CLI_INSTALL, {})
+    for name, target in q.CI_ENTRYPOINTS.items():
+        wrapper = private / "bin" / name
+        module, function = target.split(":")
+        assert wrapper.read_text().startswith(f"#!{private / 'bin/python'} -B\n")
+        assert f"from {module} import {function}" in wrapper.read_text()
+        assert wrapper.stat().st_mode & 0o777 == 0o755
+    assert (private / "bin/ruff").readlink() == runtime / "bin/ruff"
