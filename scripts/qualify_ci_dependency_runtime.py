@@ -113,7 +113,8 @@ def seal_runtime(runtime: Path, *, owner: int = 0) -> int:
     return len(changes)
 
 
-def runtime_snapshot(runtime: Path, *, owner: int = 0) -> dict[str, int | str]:
+def runtime_snapshot(runtime: Path, *, owner: int = 0,
+                     interpreter: Path | None = None) -> dict[str, int | str]:
     """Bind the entire private runtime, including modes, inode and contents.
 
     This is qualification evidence, not an admission receipt for a future image.
@@ -123,6 +124,15 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0) -> dict[str, int | str]:
     root = runtime.lstat()
     if not stat.S_ISDIR(root.st_mode):
         raise ValueError("runtime root is not a directory")
+    # Resolve the admitted interpreter once. Its real target can be outside
+    # the nominal /opt/python311/bin path because the base image uses aliases.
+    # No other external runtime symlink is admitted.
+    expected = interpreter.resolve(strict=True) if interpreter is not None else None
+    if expected is not None:
+        st = expected.stat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
+                or st.st_mode & 0o022 or not os.statvfs(expected).f_flag & os.ST_RDONLY):
+            raise ValueError("base interpreter is not an immutable regular file")
     pending = [runtime]
     while pending:
         path = pending.pop()
@@ -134,11 +144,11 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0) -> dict[str, int | str]:
         if stat.S_ISLNK(st.st_mode):
             link = os.readlink(path)
             resolved = path.resolve(strict=True)
-            if not (resolved.is_relative_to(runtime)
-                    or (path.parent == runtime / "bin" and path.name.startswith("python")
-                        and resolved.is_relative_to(PYTHON.parent)
-                        and os.statvfs(resolved).f_flag & os.ST_RDONLY)):
-                raise ValueError("runtime symlink escapes trusted boundary")
+            if not resolved.is_relative_to(runtime):
+                if (path.parent != runtime / "bin"
+                        or path.name not in {"python", "python3", "python3.11"}
+                        or expected is None or resolved != expected):
+                    raise ValueError(f"runtime symlink escapes trusted boundary: {rel}")
             payload = link
         else:
             if st.st_mode & 0o022:
@@ -250,6 +260,9 @@ def main() -> None:
     mounts = Path("/proc/self/mountinfo").read_text().splitlines()
     if not any(row.split()[4] == "/tmp" and " - tmpfs " in row for row in mounts):
         raise ValueError("qualification requires disposable tmpfs")
+    interpreter = PYTHON.resolve(strict=True)
+    if Path(sys.executable).resolve(strict=True) != interpreter:
+        raise ValueError("running interpreter differs from admitted base")
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("existing CI uv unavailable")
@@ -280,19 +293,20 @@ def main() -> None:
           "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
          producer, env, 600)
     sealed_entries = seal_runtime(runtime)
-    before = runtime_snapshot(runtime)
+    before = runtime_snapshot(runtime, interpreter=interpreter)
     previous = None
     for label, uid in zip(("source-a", "source-b"), CONSUMER_UIDS, strict=True):
         private = root / label
         shutil.copytree(source, private)
         _consumer(private, runtime, label, uid, previous)
         previous = private
-        if runtime_snapshot(runtime) != before:
+        if runtime_snapshot(runtime, interpreter=interpreter) != before:
             raise ValueError("dependency runtime changed after consumer")
     print(json.dumps({"result": "CI_RUNTIME_REUSE_QUALIFICATION_PASS",
                       "base_local_image": BASE, "python": platform.python_version(),
                       "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
                       "uv": UV_VERSION, "runtime": before, "consumers": 2,
+                      "base_interpreter": str(interpreter),
                       "dependency_installations": 1, "sealed_entries": sealed_entries,
                       "lock_sha256": hashlib.sha256((producer / "uv.lock").read_bytes()).hexdigest(),
                       "manifest_sha256": hashlib.sha256((producer / "pyproject.toml").read_bytes()).hexdigest(),

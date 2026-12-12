@@ -716,6 +716,10 @@ runtime. Before any consumer starts, a bounded producer-only preflight
 checks every entry's ownership/device/type and single-link regular files,
 then removes only group/other write bits. Links are never chmod'ed; the
 subsequent full snapshot still rejects unsafe link destinations and modes.
+The second native run exposed a rejected external link. The only allowed
+external links are named Python entrypoints resolving to the exact running
+base interpreter, independently checked as an owner-matched regular file
+on a read-only mount. A wrong or unknown target remains a refusal.
 
 Two separately owned source directories receive a bounded Git archive
 of actual application and selected tests. Distinct source identity

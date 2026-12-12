@@ -116,6 +116,44 @@ def test_runtime_unsafe_entries_refused(tmp_path, kind):
     assert outside.read_bytes() == b"keep"
 
 
+def test_only_exact_resolved_immutable_interpreter_link_admitted(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
+    bin_dir = runtime / "bin"
+    bin_dir.mkdir()
+    bin_dir.chmod(0o700)
+    interpreter = tmp_path / "real-python"
+    interpreter.write_bytes(b"fixture")
+    interpreter.chmod(0o755)
+    alias = tmp_path / "nominal-python"
+    alias.symlink_to(interpreter)
+    (bin_dir / "python").symlink_to(interpreter)
+    monkeypatch.setattr(q.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    snapshot = q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=alias)
+    assert snapshot["entries"] == 3
+    (bin_dir / "python").unlink()
+    wrong = tmp_path / "different-python"
+    wrong.write_bytes(b"fixture")
+    wrong.chmod(0o755)
+    (bin_dir / "python").symlink_to(wrong)
+    with pytest.raises(ValueError, match="bin/python"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=alias)
+
+
+def test_interpreter_mount_must_be_read_only(tmp_path):
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"fixture")
+    interpreter.chmod(0o755)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
+    with pytest.raises(ValueError, match="not an immutable"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=interpreter)
+
+
 def test_producer_seals_only_private_writable_modes(tmp_path):
     runtime = tmp_path / "runtime"
     runtime.mkdir()
