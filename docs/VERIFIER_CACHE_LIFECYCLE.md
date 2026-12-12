@@ -892,6 +892,109 @@ available; the primary CI workflow and its required contexts stay
 unchanged. Full source/CLI scope, Python3.12, immutable publication,
 hard cancellation and comparable physical writes remain gates.
 
+## Native CPython 3.12 catalog discovery (fifth stage)
+
+Before acquiring an interpreter, the explicit workflow-dispatch-only
+`python312_catalog_only` mode observes the built-in catalog of the exact
+native uv 0.13.7 in the already qualified base. The host uv 0.12.0 does
+not have the required CPython 3.12.16 catalog entry. Discovery uses a
+network-none, read-only container and a bounded disposable tmpfs, no
+volume or interpreter installation. It validates one exact default
+CPython 3.12.16 Linux x86_64 glibc entry and an official Astral HTTPS
+archive URL. Unknown versions, identities, mirrors, duplicate entries
+or mismatched build dates fail closed. Normal PR runs cannot select
+this mode. The URL observation is not an archive checksum, and does
+not authorize download or runtime admission. Independently confirm the
+published checksum and pin it before the next acquisition experiment.
+
+The native catalog run 31649 observed the exact Astral release build
+`20261026` and archive `cpython-3.12.16+20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz`.
+The independently trusted archive checksum is still a blocking prerequisite.
+A separate pure local extraction helper now requires a reviewed SHA-256,
+opens one regular single-link owned file without following symlinks, hashes
+before extraction and checks file identity again at completion. It accepts
+only a fresh private destination and the `python/` hierarchy, bounds the
+compressed file to 64 MiB, total decompressed tar to 320 MiB, regular-file
+payload to 256 MiB and entries (including implicit directories) to 20,000. Unknown/special/sparse
+or hardlinked entries, unsafe permissions, duplicate paths, non-directory
+ancestors, escaping/unresolved symlinks and invalid trailing gzip/tar data
+fail closed. Links are created only after regular files; modes are sealed
+on the fresh tree and a full content/inode snapshot is returned. A failed
+extraction retains at most a bounded disposable partial tree; it is not an
+admission receipt. No interpreter is executed by this helper. The fixtures
+are not upstream archive bytes, so actual archive layout and budgets must
+still pass native qualification. No download or producer/consumer switch
+is wired until the independent pin and ABI contract are verified.
+
+The receipt schema now binds an explicit target ABI, not the version of
+Python running the orchestrator. The accepted base profile is CPython
+3.11.18/x86_64/glibc 2.35/cpython-311-x86_64-linux-gnu; the intended
+managed profile is CPython 3.12.16 on the same host ABI with the 312 SOABI.
+The base launcher verifies its actual ABI. A managed receipt requires an
+exact observed ABI, independently reviewed archive SHA-256, and bounded
+full interpreter-tree identity separately from the dependency snapshot.
+Missing, mismatching or cross-profile evidence is refused. The producer
+and private venv creation take an explicit interpreter, and the shared
+site path is selected by the exact target version. These are preparation
+contracts only: the native workflow still executes the existing 3.11
+path. No managed interpreter execution, mount admission or acquisition
+is wired until the upstream pin is established and actual qualification
+passes. Synthetic receipt tests do not attest the upstream tree.
+
+The explicit dispatch-only `python312_checksum_only` experiment uses
+an offline local file mirror with a tiny gzip tar containing a single
+non-executable text marker. It retains the native uv built-in catalog,
+requires a rejected install and an explicit expected/actual checksum
+mismatch, compares the actual checksum with the locally computed fixture
+hash, and checks for absence of installed interpreter data. A third-party
+lock record is corroboration only, never the trusted pin by itself.
+The isolated container has a read-only rootfs, no network, no capabilities,
+no executable tmpfs and no persistent volume. A missing or ambiguous
+native diagnostic fails closed. This can establish the expected hash from
+the pinned native base catalog, not a publisher signature or verification
+of the actual upstream archive. No real interpreter is downloaded here.
+
+Native checksum qualification 31654 succeeded and was independently
+accepted by Infra #956 event 77411. The exact catalog expected SHA-256
+is `ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20`.
+The dispatch-only `python312_interpreter_only` mode now streams that
+fixed HTTPS archive via the existing approved CI network, restricts
+redirect hosts to known release infrastructure, bounds compressed bytes,
+checks SHA-256 before extraction and applies the bounded archive parser.
+The producer observes the entire interpreter tree and exact ABI under an
+unprivileged UID. Two fresh network-none containers mount the same labeled
+disposable volume read-only and independently validate the producer receipt
+before executing the interpreter, check root EROFS and actual stdlib/ABI,
+create a private no-seed venv, and verify the full tree is unchanged.
+The exact existing cleanup contract removes the temporary volume. This mode
+qualifies the interpreter alone, not the managed dependency graph or full
+CI command equivalence. Native 31655 downloaded and hash-verified the
+real 34,505,639-byte archive and passed the producer ABI probe, but the
+post-probe aggregate snapshot comparison failed. The interpreter receipt
+now separates bounded allocated-block accounting from stable identity
+(content, inode, mode, owner, logical bytes and entry count). Every
+before/after difference is logged; any stable identity change still fails.
+This avoids treating writeback allocation as a content change, without
+claiming the cause of the initial mismatch before observing it in CI.
+The ordinary PR path remains the accepted glibc311
+qualification. No permanent image or runtime admission is implied.
+
+The dispatch-only `python312_dependencies` experiment builds the full
+managed interpreter and locked dependency runtime in the same ephemeral
+volume, with exactly one pinned archive acquisition and one dependency
+sync. Runtime symlinks may resolve only to the exact separately verified
+managed interpreter within that volume; the legacy base-rootfs exception
+is not extended. A combined receipt binds both stable tree identities,
+lock, manifest, ABI, uv/base, and the verified backend wheel. The consumers
+verify that receipt before executing either interpreter or dependency code,
+then run the actual ABI/no-seed venv smoke, private editable installation,
+canonical bounded Makefile test-unit, coverage child/combine/report,
+Ruff/mypy and pip-audit launcher check. Both full trees and backend are
+verified again. Allocated-block measurements remain bounded and reported,
+not used as identity for this managed mode. Normal PR runs retain the
+existing glibc311 path until managed qualification succeeds; no persistent
+artifact or primary workflow switch is implied.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only

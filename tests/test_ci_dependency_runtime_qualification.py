@@ -642,3 +642,507 @@ def test_private_cli_install_binds_entrypoints_before_any_write(tmp_path, monkey
         assert f"from {module} import {function}" in wrapper.read_text()
         assert wrapper.stat().st_mode & 0o777 == 0o755
     assert (private / "bin/ruff").readlink() == runtime / "bin/ruff"
+
+
+def _catalog_row():
+    return {"key": q.PYTHON312_KEY, "version": "3.12.16", "implementation": "cpython",
+            "os": "linux", "arch": "x86_64", "libc": "gnu", "variant": "default",
+            "path": None, "symlink": None,
+            "url": "https://releases.astral.sh/github/python-build-standalone/releases/download/"
+                   "20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"}
+
+
+def test_python312_catalog_exact_native_entry():
+    row = _catalog_row()
+    assert q.select_python312_catalog([{"key": "other"}, row]) == row["url"]
+
+
+@pytest.mark.parametrize("kind", ["missing", "duplicate", "version", "arch", "libc",
+                                  "variant", "local", "foreign", "date", "query", "http"])
+def test_python312_catalog_rejects_unqualified_entries(kind):
+    row = _catalog_row()
+    rows = [row]
+    if kind == "missing":
+        rows = []
+    elif kind == "duplicate":
+        rows.append(dict(row))
+    elif kind in {"version", "arch", "libc", "variant"}:
+        row[kind] = "unexpected"
+    elif kind == "local":
+        row["path"] = "/tmp/python"
+    elif kind == "foreign":
+        row["url"] = row["url"].replace("releases.astral.sh", "example.invalid")
+    elif kind == "date":
+        row["url"] = row["url"].replace("%2B20261201", "%2B20261101")
+    elif kind == "query":
+        row["url"] += "?mirror=1"
+    else:
+        row["url"] = row["url"].replace("https://", "http://")
+    with pytest.raises(ValueError):
+        q.select_python312_catalog(rows)
+
+
+def test_native_catalog_mode_never_applies_to_pull_request():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_catalog_only" in workflow
+    assert 'if [ "$CATALOG_ONLY" = true ]; then' in workflow
+    start = workflow.index('if [ "$CATALOG_ONLY" = true ]; then')
+    end = workflow.index("volume_intent=1", start)
+    discovery = workflow[start:end]
+    assert "--network none" in discovery and "--cap-drop ALL" in discovery
+    assert "catalog312" in discovery and "exit 0" in discovery
+    assert "--mount" not in discovery and "docker volume create" not in discovery
+
+
+def _python_archive(tmp_path, extra=(), *, baseline=True):
+    import hashlib
+
+    path = tmp_path / "python.tar.gz"
+    entries = [
+        ("python", "dir", "", 0o755),
+        ("python/bin/python3.12", "file", b"fixture not executable code", 0o755),
+        ("python/bin/python3", "link", "python3.12", 0o777),
+        ("python/lib/python3.12/os.py", "file", b"# fixture", 0o644),
+        ("python/lib/alias", "link", "../bin/python3", 0o777),
+    ] if baseline else []
+    with tarfile.open(path, "w:gz") as archive:
+        for name, kind, value, mode in [*entries, *extra]:
+            member = tarfile.TarInfo(name)
+            member.mode = mode
+            if kind == "dir":
+                member.type = tarfile.DIRTYPE
+            elif kind in {"link", "hardlink"}:
+                member.type = tarfile.SYMTYPE if kind == "link" else tarfile.LNKTYPE
+                member.linkname = value
+            elif kind == "fifo":
+                member.type = tarfile.FIFOTYPE
+            else:
+                member.size = len(value)
+                archive.addfile(member, io.BytesIO(value))
+                continue
+            archive.addfile(member)
+    path.chmod(0o600)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_python_archive_verified_before_extraction(tmp_path):
+    archive, digest = _python_archive(tmp_path)
+    destination = tmp_path / "unpacked"
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        q.unpack_python312_archive(archive, destination, "0" * 64, owner=os.geteuid())
+    assert not destination.exists()
+    with pytest.raises(ValueError, match="missing reviewed"):
+        q.unpack_python312_archive(archive, destination, "", owner=os.geteuid())
+    assert not destination.exists()
+    receipt = q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+    tree = destination / "python"
+    assert receipt["archive_sha256"] == digest
+    assert receipt["sha256"] == q.runtime_snapshot(tree, owner=os.geteuid())["sha256"]
+    assert (tree / "lib/alias").resolve() == tree / "bin/python3.12"
+    assert (tree / "bin/python3.12").read_bytes() == b"fixture not executable code"
+    assert (tree / "bin/python3.12").stat().st_mode & 0o777 == 0o755
+    with pytest.raises(ValueError, match="fresh"):
+        q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("extra", [
+    ("../escape", "file", b"x", 0o644),
+    ("/python/escape", "file", b"x", 0o644),
+    ("python/../escape", "file", b"x", 0o644),
+    ("other/file", "file", b"x", 0o644),
+    ("python/bin/python3.12", "file", b"duplicate", 0o755),
+    ("python/bin/python3/child", "file", b"x", 0o644),
+    ("python/bin/escape", "link", "../../../escape", 0o777),
+    ("python/bin/escape", "link", "/etc/passwd", 0o777),
+    ("python/bin/broken", "link", "missing", 0o777),
+    ("python/bin/loop", "link", "loop", 0o777),
+    ("python/bin/hardlink", "hardlink", "python/bin/python3.12", 0o644),
+    ("python/bin/fifo", "fifo", "", 0o644),
+    ("python/bin/setuid", "file", b"x", 0o4755),
+])
+def test_python_archive_unsafe_entries_refused(tmp_path, extra):
+    archive, digest = _python_archive(tmp_path, [extra])
+    with pytest.raises(ValueError, match="member path|ancestor|symlink|special or hardlinked|member metadata"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+    assert not (tmp_path / "escape").exists()
+
+
+@pytest.mark.parametrize("limit", ["MAX_PYTHON_ARCHIVE_BYTES", "MAX_PYTHON_TAR_BYTES",
+                                   "MAX_PYTHON_TREE_BYTES", "MAX_PYTHON_TREE_ENTRIES"])
+def test_python_archive_bounded(tmp_path, monkeypatch, limit):
+    archive, digest = _python_archive(tmp_path)
+    monkeypatch.setattr(q, limit, 1)
+    with pytest.raises((ValueError, tarfile.ReadError)):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_refuses_linked_input_and_untrusted_parent(tmp_path):
+    archive, digest = _python_archive(tmp_path)
+    linked = tmp_path / "linked"
+    linked.symlink_to(archive)
+    with pytest.raises(OSError):
+        q.unpack_python312_archive(linked, tmp_path / "unpacked", digest, owner=os.geteuid())
+    os.link(archive, tmp_path / "hardlink")
+    with pytest.raises(ValueError, match="unsafe Python archive file"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+    (tmp_path / "hardlink").unlink()
+    parent = tmp_path / "writable"
+    parent.mkdir(mode=0o777)
+    parent.chmod(0o777)
+    with pytest.raises(ValueError, match="untrusted"):
+        q.unpack_python312_archive(archive, parent / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_requires_interpreter_and_stdlib(tmp_path):
+    archive, digest = _python_archive(tmp_path, [
+        ("python/bin/python3.12", "file", b"x", 0o755)
+    ], baseline=False)
+    with pytest.raises(ValueError, match="standard library"):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+@pytest.mark.parametrize("kind", ["hidden-tar", "gzip-trailer", "trailing-budget"])
+def test_python_archive_rejects_bad_trailing_stream(tmp_path, monkeypatch, kind):
+    import gzip
+    import hashlib
+
+    archive, _ = _python_archive(tmp_path)
+    compressed = archive.read_bytes()
+    plain = gzip.decompress(compressed)
+    if kind == "gzip-trailer":
+        compressed = compressed[:-1] + bytes([compressed[-1] ^ 0xff])
+    elif kind == "hidden-tar":
+        compressed = gzip.compress(plain + b"hidden data")
+    else:
+        compressed = gzip.compress(plain + b"\x00" * 65536)
+        monkeypatch.setattr(q, "MAX_PYTHON_TAR_BYTES", len(plain) + 1024)
+    archive.write_bytes(compressed)
+    digest = hashlib.sha256(compressed).hexdigest()
+    with pytest.raises((ValueError, EOFError, OSError, tarfile.ReadError)):
+        q.unpack_python312_archive(archive, tmp_path / "unpacked", digest, owner=os.geteuid())
+
+
+def test_python_archive_counts_implicit_directories_before_writing(tmp_path, monkeypatch):
+    archive, digest = _python_archive(tmp_path, [
+        ("python/a/b/c/d/file", "file", b"x", 0o644)
+    ], baseline=False)
+    monkeypatch.setattr(q, "MAX_PYTHON_TREE_ENTRIES", 5)
+    destination = tmp_path / "unpacked"
+    with pytest.raises(ValueError, match="entry budget"):
+        q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize("version,minor", [("3.11.18", "311"), ("3.12.16", "312")])
+def test_target_abi_requires_exact_version_and_platform(version, minor):
+    profile = q.abi_profile(version)
+    assert profile["soabi"] == f"cpython-{minor}-x86_64-linux-gnu"
+    assert q.validate_target_abi(profile, version) == profile
+    for field in profile:
+        with pytest.raises(ValueError, match="ABI mismatch"):
+            q.validate_target_abi(dict(profile, **{field: "different"}), version)
+    with pytest.raises(ValueError, match="unqualified"):
+        q.abi_profile("3.12.15")
+
+
+def _managed_tree_receipt():
+    return {"archive_sha256": "a" * 64, "sha256": "b" * 64,
+            "entries": 100, "logical_bytes": 1000, "allocated_bytes": 8192}
+
+
+def test_managed_receipt_is_distinct_from_base_and_binds_tree(tmp_path, monkeypatch):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    dependencies = {"sha256": "c" * 64}
+    # The receipt binds the target, not the Python used to run this test.
+    monkeypatch.setattr(q.platform, "python_version", lambda: "different")
+    base = q.volume_receipt(tmp_path, dependencies, q.PYTHON)
+    managed = _managed_tree_receipt()
+    kwargs = {"target_version": q.MANAGED_PYTHON_VERSION,
+              "observed_abi": q.abi_profile(q.MANAGED_PYTHON_VERSION),
+              "interpreter_snapshot": managed,
+              "reviewed_archive_sha256": managed["archive_sha256"]}
+    receipt = q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs)
+    assert receipt != base
+    monkeypatch.setattr(q.platform, "python_version", lambda: "3.11.18")
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) == receipt
+    kwargs["interpreter_snapshot"] = dict(managed, sha256="d" * 64)
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) != receipt
+    kwargs["interpreter_snapshot"] = dict(managed, archive_sha256="e" * 64)
+    kwargs["reviewed_archive_sha256"] = "e" * 64
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) != receipt
+
+
+@pytest.mark.parametrize("missing", ["observed_abi", "interpreter_snapshot", "reviewed_archive_sha256"])
+def test_managed_receipt_requires_complete_evidence(tmp_path, missing):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    kwargs = {"target_version": q.MANAGED_PYTHON_VERSION,
+              "observed_abi": q.abi_profile(q.MANAGED_PYTHON_VERSION),
+              "interpreter_snapshot": _managed_tree_receipt(),
+              "reviewed_archive_sha256": "a" * 64}
+    del kwargs[missing]
+    with pytest.raises(ValueError, match="missing"):
+        q.volume_receipt(tmp_path, {}, q.PYTHON, **kwargs)
+    with pytest.raises(ValueError, match="on base ABI"):
+        q.volume_receipt(tmp_path, {}, q.PYTHON, interpreter_snapshot=_managed_tree_receipt())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("archive_sha256", "d" * 64), ("sha256", "bad"), ("sha256", 42),
+    ("entries", True), ("entries", 20001), ("logical_bytes", 0),
+    ("logical_bytes", 257 * 1024**2), ("allocated_bytes", -1),
+    ("allocated_bytes", 601 * 1024**2),
+])
+def test_managed_interpreter_receipt_rejects_invalid_identity(field, value):
+    with pytest.raises(ValueError, match="managed interpreter"):
+        q.managed_interpreter_identity(dict(_managed_tree_receipt(), **{field: value}), "a" * 64)
+
+
+def test_shared_site_is_selected_by_exact_target_version(tmp_path):
+    site311 = tmp_path / "lib/python3.11/site-packages"
+    site312 = tmp_path / "lib/python3.12/site-packages"
+    site311.mkdir(parents=True)
+    site312.mkdir(parents=True)
+    assert q.shared_site(tmp_path) == site311
+    assert q.shared_site(tmp_path, q.MANAGED_PYTHON_VERSION) == site312
+    with pytest.raises(ValueError, match="unqualified"):
+        q.shared_site(tmp_path, "3.13.0")
+
+
+def test_catalog_checksum_requires_exact_native_mismatch():
+    actual = "a" * 64
+    diagnostic = f"SHA256 checksum mismatch\nExpected: {q.PYTHON312_CROSSCHECK}\nActual: {actual}"
+    assert q.catalog_checksum_diagnostic(diagnostic, actual) == q.PYTHON312_CROSSCHECK
+    for bad in (
+        diagnostic.replace("mismatch", "unavailable"),
+        diagnostic.replace(q.PYTHON312_CROSSCHECK, "b" * 64),
+        diagnostic.replace(actual, "b" * 64),
+        diagnostic + f"\nExpected: {q.PYTHON312_CROSSCHECK}",
+        diagnostic.replace("Actual:", "Unknown:"),
+    ):
+        with pytest.raises(ValueError):
+            q.catalog_checksum_diagnostic(bad, actual)
+
+
+def test_native_checksum_mode_is_dispatch_only_and_isolated():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_checksum_only" in workflow
+    section = workflow.split('if [ "$CHECKSUM_ONLY" = true ]; then', 1)[1].split(
+        'if [ "$CATALOG_ONLY" = true ]; then', 1)[0]
+    assert "--network none" in section
+    assert "--read-only" in section and "noexec,size=32m" in section
+    assert "checksum312" in section and "--mount" not in section
+
+
+@pytest.mark.parametrize("kind", ["bookkeeping", "interpreter", "nonempty-temp", "link", "exec"])
+def test_negative_install_guard(tmp_path, kind):
+    install = tmp_path / "install"
+    install.mkdir()
+    (install / ".temp").mkdir()
+    (install / ".lock").touch()
+    if kind == "interpreter":
+        (install / q.PYTHON312_KEY).mkdir()
+    elif kind == "nonempty-temp":
+        (install / ".temp" / "fixture.txt").write_text("data")
+    elif kind == "link":
+        (install / "link").symlink_to(tmp_path)
+    elif kind == "exec":
+        (install / ".lock").chmod(0o755)
+    if kind == "bookkeeping":
+        q.check_negative_install(install)
+    else:
+        with pytest.raises(ValueError, match="unexpected installed data"):
+            q.check_negative_install(install)
+
+
+@pytest.mark.parametrize("url", [
+    "http://releases.astral.sh/archive",
+    "https://evil.example/archive",
+    "https://github.com.evil.example/archive",
+    "https://user@github.com/archive",
+    "https://github.com:444/archive",
+    "https://github.com/archive#fragment",
+])
+def test_release_redirect_rejects_unqualified_hosts(url):
+    with pytest.raises(ValueError, match="unqualified Python release redirect"):
+        q.validate_release_url(url)
+
+
+def test_release_redirect_accepts_exact_https_release_hosts():
+    q.validate_release_url(q.PYTHON312_CATALOG_URL)
+    q.validate_release_url("https://release-assets.githubusercontent.com/asset?signature=fixture")
+
+
+@pytest.mark.parametrize("kind", ["valid", "wrong-hash", "too-large", "truncated", "encoded"])
+def test_acquire_python312_checks_stream_before_extraction(tmp_path, monkeypatch, kind):
+    import hashlib
+    import io
+
+    payload = b"fixture not an interpreter"
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(q, "PYTHON312_ARCHIVE_SHA256", digest if kind != "wrong-hash" else "0" * 64)
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": str(len(payload) + (1 if kind == "truncated" else 0))}
+        if kind == "encoded":
+            headers["Content-Encoding"] = "gzip"
+
+        def geturl(self):
+            return q.PYTHON312_CATALOG_URL
+
+    class Opener:
+        def open(self, request, timeout):
+            assert request.full_url == q.PYTHON312_CATALOG_URL
+            assert timeout == 30
+            return Response(payload)
+
+    monkeypatch.setattr(q.urllib.request, "build_opener", lambda *args: Opener())
+    if kind == "too-large":
+        monkeypatch.setattr(q, "MAX_PYTHON_ARCHIVE_BYTES", 1)
+    if kind == "valid":
+        assert q.acquire_python312_archive(tmp_path).read_bytes() == payload
+    else:
+        with pytest.raises(ValueError):
+            q.acquire_python312_archive(tmp_path)
+    assert not (tmp_path / "managed").exists()
+
+
+def test_interpreter_receipt_binds_archive_and_tree():
+    snapshot = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    receipt = q.interpreter_receipt(snapshot)
+    assert q.interpreter_receipt(dict(snapshot, sha256="d" * 64)) != receipt
+    with pytest.raises(ValueError):
+        q.interpreter_receipt(dict(snapshot, archive_sha256="a" * 64))
+
+
+def test_managed_consumer_refuses_receipt_before_execution(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    (store / "managed/python").mkdir(parents=True)
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    snapshot = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    monkeypatch.setattr(q, "managed_tree_snapshot", lambda *args: snapshot)
+    monkeypatch.setattr(q, "probe_managed_interpreter",
+                        lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
+    with pytest.raises(ValueError, match="producer receipt mismatch"):
+        q.managed_interpreter_phase("consume-python312", tmp_path, [], ["source-a", "0" * 64])
+
+
+def test_native_interpreter_mode_is_dispatch_only_and_readonly():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_interpreter_only" in workflow
+    section = workflow.split('if [ "$INTERPRETER_ONLY" = true ]; then', 1)[1].split(
+        'source_archive() {', 1)[0]
+    assert section.count("produce-python312") == 1
+    assert "--network none" in section and "readonly,volume-nocopy" in section
+    assert "consume-python312" in section and "source-a source-b" in section
+
+
+def test_managed_identity_distinguishes_allocated_blocks_from_content(capsys):
+    before = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    after = dict(before, allocated_bytes=16384)
+    q.verify_managed_unchanged(before, after, "fixture")
+    assert q.interpreter_receipt(before) == q.interpreter_receipt(after)
+    assert "CI_RUNTIME_PYTHON312_SNAPSHOT_DIFF fixture" in capsys.readouterr().out
+    for changed in (dict(after, sha256="d" * 64), dict(after, entries=101),
+                    dict(after, logical_bytes=1001)):
+        with pytest.raises(ValueError, match="identity changed"):
+            q.verify_managed_unchanged(before, changed, "fixture")
+    with pytest.raises(ValueError, match="tree budget"):
+        q.verify_managed_unchanged(before, dict(after, allocated_bytes=601 * 1024**2), "fixture")
+
+
+def test_managed_runtime_snapshot_allows_only_exact_interpreter(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    tree = store / "managed/python"
+    (tree / "bin").mkdir(parents=True)
+    python = tree / "bin/python3.12"
+    python.write_bytes(b"fixture")
+    python.chmod(0o755)
+    runtime = store / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin/python").symlink_to(python)
+    q.seal_runtime(runtime, owner=os.geteuid())
+    snap = q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+    assert snap["entries"] == 3
+    with pytest.raises(ValueError, match="boundary"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree.parent)
+    (runtime / "bin/python3.11").symlink_to(python)
+    with pytest.raises(ValueError, match="escapes"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+    (runtime / "bin/python3.11").unlink()
+    python.chmod(0o777)
+    with pytest.raises(ValueError, match="unsafe managed"):
+        q.runtime_snapshot(runtime, owner=os.geteuid(), interpreter=python, managed_tree=tree)
+
+
+def test_managed_dependency_receipt_binds_both_trees(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    (tmp_path / "uv.lock").write_text("lock")
+    tree = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    deps = {"sha256": "c" * 64, "entries": 5, "logical_bytes": 1000, "allocated_bytes": 4096}
+    receipt = q.managed_dependency_receipt(tmp_path, deps, tree, q.BACKEND_HASH)
+    assert q.managed_dependency_receipt(tmp_path, dict(deps, allocated_bytes=8192),
+                                        dict(tree, allocated_bytes=16384), q.BACKEND_HASH) == receipt
+    assert q.managed_dependency_receipt(tmp_path, dict(deps, sha256="d" * 64),
+                                        tree, q.BACKEND_HASH) != receipt
+    assert q.managed_dependency_receipt(tmp_path, deps, dict(tree, sha256="d" * 64),
+                                        q.BACKEND_HASH) != receipt
+    with pytest.raises(ValueError, match="backend"):
+        q.managed_dependency_receipt(tmp_path, deps, tree, "d" * 64)
+    with pytest.raises(ValueError, match="budget"):
+        q.managed_dependency_receipt(tmp_path, dict(deps, allocated_bytes=601 * 1024**2),
+                                     tree, q.BACKEND_HASH)
+    (tmp_path / "uv.lock").write_text("changed")
+    assert q.managed_dependency_receipt(tmp_path, deps, tree, q.BACKEND_HASH) != receipt
+
+
+def test_managed_dependency_consumer_checks_receipt_before_execution(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    (store / "managed/python").mkdir(parents=True)
+    (store / "runtime").mkdir()
+    (store / "backend").mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pyproject.toml").write_text("manifest")
+    (source / "uv.lock").write_text("lock")
+    monkeypatch.setattr(q, "VOLUME_STORE", store)
+    monkeypatch.setattr(q, "editable_version", lambda *args: "0.1.0")
+    monkeypatch.setattr(q, "volume_mount_check", lambda *args, **kwargs: None)
+    monkeypatch.setattr(q, "probe_readonly_volume", lambda *args: None)
+    monkeypatch.setattr(q.socket, "if_nameindex", lambda: [(1, "lo")])
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+    tree = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    deps = {"sha256": "c" * 64, "entries": 5, "logical_bytes": 1000, "allocated_bytes": 4096}
+    monkeypatch.setattr(q, "managed_tree_snapshot", lambda *args: tree)
+    monkeypatch.setattr(q, "runtime_snapshot", lambda *args, **kwargs: deps)
+    monkeypatch.setattr(q, "backend_digest", lambda *args: q.BACKEND_HASH)
+    monkeypatch.setattr(q, "probe_managed_interpreter",
+                        lambda *args, **kwargs: pytest.fail("unverified interpreter executed"))
+    monkeypatch.setattr(q, "_consumer", lambda *args, **kwargs: pytest.fail("unverified consumer"))
+    with pytest.raises(ValueError, match="producer receipt mismatch"):
+        q.managed_dependency_phase("consume-managed-commands", tmp_path, source, [], ["source-a", "0" * 64])
+
+
+def test_managed_dependencies_workflow_is_dispatch_only():
+    workflow = (Path(__file__).resolve().parents[1] /
+                ".github/workflows/ci-dependency-runtime-qualification.yml").read_text()
+    assert "github.event_name == 'workflow_dispatch' && inputs.python312_dependencies" in workflow
+    section = workflow.split('if [ "$MANAGED_DEPS" = true ]; then', 1)[1].split("exit 0", 1)[0]
+    assert section.count("produce-managed-editable") == 1
+    assert "consume-managed-commands" in section
+    assert "--network none" in section and "readonly,volume-nocopy" in section
+    assert "source-a source-b" in section

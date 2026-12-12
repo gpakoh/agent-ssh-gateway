@@ -7,10 +7,15 @@ No persistent cache, source installation, image build or runtime promotion.
 from __future__ import annotations
 
 import errno
+import gzip
 import hashlib
+import http.client
+import io
 import json
 import os
 import platform
+import posixpath
+import re
 import shutil
 import socket
 import stat
@@ -20,11 +25,15 @@ import sysconfig
 import tarfile
 import tempfile
 import tomllib
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO, BinaryIO
 
 BASE = "sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7"
 PYTHON = Path("/opt/python311/bin/python")
+BASE_PYTHON_VERSION = "3.11.18"
+MANAGED_PYTHON_VERSION = "3.12.16"
 UV_VERSION = "0.13.7"
 VOLUME_STORE = Path("/ci-dependency-store")
 BACKEND_WHEEL = "setuptools-84.2.1-py3-none-any.whl"
@@ -46,6 +55,56 @@ MAX_SOURCE_BYTES = 32 * 1024**2
 MAX_SOURCE_ENTRIES = 4000
 MAX_RUNTIME_BYTES = 600 * 1024**2
 MAX_RUNTIME_ENTRIES = 30000
+
+
+def abi_profile(version: str) -> dict[str, str]:
+    """The two exact target ABIs; the orchestrator version is not a cache key."""
+    if version not in (BASE_PYTHON_VERSION, MANAGED_PYTHON_VERSION):
+        raise ValueError("unqualified Python target version")
+    minor = "311" if version == BASE_PYTHON_VERSION else "312"
+    return {"implementation": "cpython", "version": version, "machine": "x86_64",
+            "libc": "glibc", "libc_version": "2.35",
+            "soabi": f"cpython-{minor}-x86_64-linux-gnu"}
+
+
+def validate_target_abi(observed: object, version: str) -> dict[str, str]:
+    expected = abi_profile(version)
+    if observed != expected:
+        raise ValueError("target Python ABI mismatch")
+    return expected
+
+
+def current_abi() -> dict[str, str]:
+    libc, libc_version = platform.libc_ver()
+    return {"implementation": sys.implementation.name,
+            "version": platform.python_version(), "machine": platform.machine(),
+            "libc": libc, "libc_version": libc_version,
+            "soabi": str(sysconfig.get_config_var("SOABI"))}
+
+
+def managed_interpreter_identity(snapshot: dict[str, int | str] | None,
+                                 reviewed_sha256: str | None) -> dict[str, int | str]:
+    """Bind the entire extracted interpreter separately from dependencies.
+
+    This is identity validation, not authorization to execute a downloaded
+    interpreter. Native acquisition must supply a reviewed pin and observe
+    the tree on the actual mount; this helper does not acquire or run it.
+    """
+    if (reviewed_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", reviewed_sha256) is None
+            or snapshot is None or set(snapshot) != {
+                "archive_sha256", "sha256", "entries", "logical_bytes", "allocated_bytes"}
+            or snapshot["archive_sha256"] != reviewed_sha256):
+        raise ValueError("missing exact managed interpreter archive identity")
+    tree_hash = snapshot["sha256"]
+    if not isinstance(tree_hash, str) or re.fullmatch(r"[0-9a-f]{64}", tree_hash) is None:
+        raise ValueError("invalid managed interpreter tree digest")
+    for key, maximum in (("entries", MAX_PYTHON_TREE_ENTRIES),
+                         ("logical_bytes", MAX_PYTHON_TREE_BYTES),
+                         ("allocated_bytes", MAX_RUNTIME_BYTES)):
+        value = snapshot[key]
+        if type(value) is not int or not 0 < value <= maximum:
+            raise ValueError("invalid managed interpreter tree budget")
+    return dict(snapshot)
 
 
 def extract_source(stream: BinaryIO, destination: Path) -> None:
@@ -129,7 +188,8 @@ def seal_runtime(runtime: Path, *, owner: int = 0) -> int:
 
 
 def runtime_snapshot(runtime: Path, *, owner: int = 0,
-                     interpreter: Path | None = None) -> dict[str, int | str]:
+                     interpreter: Path | None = None,
+                     managed_tree: Path | None = None) -> dict[str, int | str]:
     """Bind the entire private runtime, including modes, inode and contents.
 
     This is qualification evidence, not an admission receipt for a future image.
@@ -143,7 +203,23 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
     # the nominal /opt/python311/bin path because the base image uses aliases.
     # No other external runtime symlink is admitted.
     expected = interpreter.resolve(strict=True) if interpreter is not None else None
-    if expected is not None:
+    if managed_tree is not None:
+        # Only the exact separately verified interpreter in this same volume.
+        # The producer is still writable, but sealed and not exposed to consumers.
+        if (managed_tree != VOLUME_STORE / "managed/python"
+                or runtime != VOLUME_STORE / "runtime"
+                or managed_tree.resolve(strict=True) != managed_tree
+                or interpreter != managed_tree / "bin/python3.12"
+                or expected is None or not expected.is_relative_to(managed_tree)):
+            raise ValueError("unexpected managed interpreter boundary")
+        st = expected.stat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1
+                or st.st_mode & 0o022 or not st.st_mode & 0o111
+                or st.st_dev != root.st_dev
+                or bool(os.statvfs(expected).f_flag & os.ST_RDONLY)
+                != bool(os.statvfs(runtime).f_flag & os.ST_RDONLY)):
+            raise ValueError("unsafe managed interpreter target")
+    elif expected is not None:
         st = expected.stat()
         # The admitted legacy runner image has mode 0717 on the binary.
         # Its immutable root mount, not the file's write bits, is the
@@ -154,6 +230,7 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
                 or st.st_dev != Path("/").stat().st_dev):
             raise ValueError("base interpreter is not an immutable regular file"
                              f": uid={st.st_uid} mode={stat.S_IMODE(st.st_mode):04o}")
+    aliases = {"python", "python3", "python3.12" if managed_tree is not None else "python3.11"}
     pending = [runtime]
     while pending:
         path = pending.pop()
@@ -167,7 +244,7 @@ def runtime_snapshot(runtime: Path, *, owner: int = 0,
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(runtime):
                 if (path.parent != runtime / "bin"
-                        or path.name not in {"python", "python3", "python3.11"}
+                        or path.name not in aliases
                         or expected is None or resolved != expected):
                     raise ValueError(f"runtime symlink escapes trusted boundary: {rel}")
             payload = link
@@ -226,6 +303,24 @@ except OSError as exc:
 else:
     os.close(fd)
     raise AssertionError("consumer can create an entry in the base interpreter directory")
+"""
+
+
+MANAGED_WRITE_PROBE = """
+base_dir = pathlib.Path(sys.executable).resolve().parent
+tree = pathlib.Path(runtime).parent / 'managed/python'
+assert base_dir.is_relative_to(tree)
+assert pathlib.Path(sys.base_prefix) == tree
+assert sys.version_info[:3] == (3, 12, 16)
+assert os.statvfs("/").f_flag & os.ST_RDONLY
+assert os.statvfs(base_dir).f_flag & os.ST_RDONLY
+assert base_dir.stat().st_dev == pathlib.Path(runtime).stat().st_dev
+try:
+    (base_dir / ".ci-runtime-write-probe").touch(exist_ok=False)
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
+else:
+    raise AssertionError("consumer can write managed interpreter")
 """
 
 
@@ -304,8 +399,10 @@ def shared_hooks(site: Path) -> dict[str, str]:
     return pins
 
 
-def shared_site(runtime: Path) -> Path:
-    site = runtime / "lib/python3.11/site-packages"
+def shared_site(runtime: Path, version: str = BASE_PYTHON_VERSION) -> Path:
+    profile = abi_profile(version)
+    minor = ".".join(profile["version"].split(".")[:2])
+    site = runtime / f"lib/python{minor}/site-packages"
     if site.resolve(strict=True) != site or not site.is_dir():
         raise ValueError("unexpected shared site path")
     shared_hooks(site)
@@ -368,9 +465,10 @@ def editable_launch_cwd(source: Path, *, owner: int = 0) -> Path:
 
 
 def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
-                     env: dict[str, str], label: str) -> Path:
+                     env: dict[str, str], label: str, *, interpreter: Path = PYTHON,
+                     python_version: str = BASE_PYTHON_VERSION) -> Path:
     version = editable_version(source)
-    site = shared_site(runtime)
+    site = shared_site(runtime, python_version)
     if not os.statvfs(site).f_flag & os.ST_RDONLY or not os.statvfs(backend).f_flag & os.ST_RDONLY:
         raise ValueError("editable requires read-only artifacts")
     backend_digest(backend)
@@ -390,7 +488,7 @@ def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
         raise ValueError("shared environment contains project or is empty")
     offline = dict(env, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
                    UV_NO_PROGRESS="1", UV_CACHE_DIR=str(home / "uv-cache"))
-    _run([str(PYTHON), "-B", "-m", "venv", "--without-pip", str(private)],
+    _run([str(interpreter), "-B", "-m", "venv", "--without-pip", str(private)],
          cwd, offline, 60, consumer_uid=uid)
     python = private / "bin/python"
     _run([uv, "pip", "install", "--offline", "--no-cache", "--no-config",
@@ -592,7 +690,8 @@ def private_allocated(private: Path) -> int:
 
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
               previous_source: Path | None, *, readonly: bool = False,
-              backend: Path | None = None, commands: bool = False) -> None:
+              backend: Path | None = None, commands: bool = False,
+              managed_tree: Path | None = None) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
     # this consumer. No pip/uv invocation or writable dependency tree.
     marker = source / "app" / "_ci_runtime_qualification_marker.py"
@@ -633,7 +732,7 @@ if previous:
 assert pathlib.Path(app.__file__).resolve().is_relative_to(root)
 assert pathlib.Path(pytest.__file__).resolve().is_relative_to(runtime)
 assert sys.prefix == runtime and IDENTITY == label
-""" + BASE_WRITE_PROBE + """
+""" + (BASE_WRITE_PROBE if managed_tree is None else MANAGED_WRITE_PROBE) + """
 try:
     importlib.metadata.distribution("agent-ssh-gateway")
 except importlib.metadata.PackageNotFoundError:
@@ -658,7 +757,10 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
           "1" if readonly else "0"],
          source, env, 30, consumer_uid=uid)
     if backend is not None:
-        python = str(private_editable(source, runtime, backend, uid, env, label))
+        python = str(private_editable(
+            source, runtime, backend, uid, env, label,
+            interpreter=PYTHON if managed_tree is None else managed_tree / "bin/python3.12",
+            python_version=BASE_PYTHON_VERSION if managed_tree is None else MANAGED_PYTHON_VERSION))
     if commands:
         if backend is None:
             raise ValueError("command qualification requires private editable")
@@ -672,7 +774,8 @@ print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
         raise ValueError("consumer created a separate environment")
 
 
-def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) -> tuple[dict[str, int | str], int]:
+def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path, *,
+                    managed_tree: Path | None = None) -> tuple[dict[str, int | str], int]:
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("existing CI uv unavailable")
@@ -691,10 +794,10 @@ def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) 
         if key in os.environ:
             env[key] = os.environ[key]
     _run([uv, "sync", "--frozen", "--extra", "dev", "--no-install-project",
-          "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
+          "--no-config", "--no-cache", "--no-build", "--python", str(interpreter)],
          producer, env, 600)
     sealed_entries = seal_runtime(runtime)
-    before = runtime_snapshot(runtime, interpreter=interpreter)
+    before = runtime_snapshot(runtime, interpreter=interpreter, managed_tree=managed_tree)
     return before, sealed_entries
 
 
@@ -734,12 +837,27 @@ def probe_readonly_volume(store: Path) -> None:
 
 
 def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Path,
-                   backend: str | None = None) -> str:
-    payload = {"base": BASE, "interpreter": str(interpreter), "python": platform.python_version(),
-               "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
+                   backend: str | None = None, *, target_version: str = BASE_PYTHON_VERSION,
+                   observed_abi: dict[str, str] | None = None,
+                   interpreter_snapshot: dict[str, int | str] | None = None,
+                   reviewed_archive_sha256: str | None = None) -> str:
+    profile = abi_profile(target_version)
+    if observed_abi is not None:
+        validate_target_abi(observed_abi, target_version)
+    if target_version == MANAGED_PYTHON_VERSION:
+        if observed_abi is None:
+            raise ValueError("missing observed managed Python ABI")
+        managed = managed_interpreter_identity(interpreter_snapshot, reviewed_archive_sha256)
+    else:
+        if interpreter_snapshot is not None or reviewed_archive_sha256 is not None:
+            raise ValueError("managed interpreter identity on base ABI")
+        managed = None
+    payload = {"base": BASE, "interpreter": str(interpreter), "abi": profile,
                "uv": UV_VERSION, "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
                "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
                "snapshot": snapshot, "install_mode": "dependency-only-dev-no-build"}
+    if managed is not None:
+        payload["managed_interpreter"] = managed
     if backend is not None:
         payload["backend_sha256"] = backend
         payload["install_mode"] = "shared-deps-private-editable"
@@ -794,25 +912,615 @@ def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
     print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
 
+PYTHON312_KEY = "cpython-3.12.16-linux-x86_64-gnu"
+
+
+# Bounds apply before decompression, during tar parsing (including headers
+# and PAX metadata), and to the extracted regular-file payload separately.
+MAX_PYTHON_ARCHIVE_BYTES = 64 * 1024**2
+MAX_PYTHON_TAR_BYTES = 320 * 1024**2
+MAX_PYTHON_TREE_BYTES = 256 * 1024**2
+MAX_PYTHON_TREE_ENTRIES = 20000
+
+
+class BoundedTarReader(io.RawIOBase):
+    def __init__(self, stream: gzip.GzipFile, limit: int):
+        super().__init__()
+        self.stream = stream
+        self.remaining = limit
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            raise ValueError("unbounded Python tar read")
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise ValueError("Python tar expansion budget exceeded")
+        return data
+
+
+def _archive_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def unpack_python312_archive(archive_path: Path, destination: Path,
+                             expected_sha256: str, *, owner: int = 0) -> dict[str, int | str]:
+    """Prepare a fresh interpreter tree; never acquire or execute an interpreter.
+
+    The caller must supply a separately reviewed, exact upstream pin. A failure
+    retains only the disposable partial destination, not an admitted runtime.
+    """
+    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("missing reviewed Python archive SHA-256")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Python archive destination must be fresh")
+    parent = destination.parent
+    parent_stat = parent.lstat()
+    if (parent.resolve(strict=True) != parent or not stat.S_ISDIR(parent_stat.st_mode)
+            or parent_stat.st_uid != owner or parent_stat.st_mode & 0o022):
+        raise ValueError("untrusted Python archive destination parent")
+    fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        observed = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != owner
+                or observed.st_nlink != 1 or observed.st_mode & 0o022
+                or not 0 < observed.st_size <= MAX_PYTHON_ARCHIVE_BYTES):
+            raise ValueError("unsafe Python archive file")
+        if hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha256:
+            raise ValueError("Python archive SHA-256 mismatch")
+        if _archive_identity(os.fstat(handle.fileno())) != _archive_identity(observed):
+            raise ValueError("Python archive changed before extraction")
+        handle.seek(0)
+        destination.mkdir(mode=0o755)
+        destination.chmod(0o755)
+        seen: dict[str, str] = {}
+        nodes: set[Path] = set()
+        links: list[tuple[Path, str]] = []
+        total = 0
+        with gzip.GzipFile(fileobj=handle, mode="rb") as decompressed:
+            reader = BoundedTarReader(decompressed, MAX_PYTHON_TAR_BYTES)
+            with tarfile.open(fileobj=reader, mode="r|") as archive:
+                for member in archive:
+                    name = member.name
+                    path = Path(name)
+                    if (not path.parts or path.parts[0] != "python"
+                            or path.is_absolute() or path.as_posix() != name.rstrip("/")
+                            or ".." in path.parts or name in seen or len(name) > 1024
+                            or "\\" in name or "\x00" in name
+                            or len(path.parts) > 32):
+                        raise ValueError("unsafe Python archive member path")
+                    # Count implicit directories before creating them as well.
+                    nodes.update((path, *(a for a in path.parents if a.parts)))
+                    if len(nodes) > MAX_PYTHON_TREE_ENTRIES:
+                        raise ValueError("Python archive entry budget exceeded")
+                    if any(seen.get(a.as_posix()) in {"file", "link"} for a in path.parents):
+                        raise ValueError("Python archive member has non-directory ancestor")
+                    target = destination / path
+                    if member.mode & 0o7000 or member.sparse is not None or member.size < 0:
+                        raise ValueError("unsafe Python archive member metadata")
+                    if member.isdir():
+                        if member.size:
+                            raise ValueError("Python archive directory has payload")
+                        target.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        seen[name] = "dir"
+                    elif member.isfile():
+                        total += member.size
+                        if total > MAX_PYTHON_TREE_BYTES:
+                            raise ValueError("Python archive payload budget exceeded")
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        payload = archive.extractfile(member)
+                        if payload is None:
+                            raise ValueError("Python archive payload missing")
+                        with payload, target.open("xb") as output:
+                            shutil.copyfileobj(payload, output, length=65536)
+                        if target.stat().st_size != member.size:
+                            raise ValueError("Python archive payload length mismatch")
+                        target.chmod(0o755 if member.mode & 0o111 else 0o644)
+                        seen[name] = "file"
+                    elif member.issym():
+                        link = member.linkname
+                        resolved = posixpath.normpath(posixpath.join(path.parent.as_posix(), link))
+                        if (member.size or not link or len(link) > 1024
+                                or link.startswith("/") or "\\" in link or "\x00" in link
+                                or not (resolved == "python" or resolved.startswith("python/"))
+                                or target.exists() or target.is_symlink()):
+                            raise ValueError("unsafe Python archive symlink")
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                        links.append((target, link))
+                        seen[name] = "link"
+                    else:
+                        raise ValueError("Python archive special or hardlinked entry")
+                # Drain the tar stream buffer before closing; a zero header
+                # must not conceal a second payload in already-read bytes.
+                while chunk := archive.fileobj.read(65536):
+                    if any(chunk):
+                        raise ValueError("nonzero trailing Python tar data")
+            # Consume remaining bytes to validate the gzip trailer and bound
+            # any hidden trailing decompression, even after the tar terminator.
+            while chunk := reader.read(65536):
+                if any(chunk):
+                    raise ValueError("nonzero trailing Python tar data")
+        for target, link in links:
+            target.symlink_to(link)
+        tree = destination / "python"
+        for target, _ in links:
+            try:
+                resolved_path = target.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError("unresolved Python archive symlink") from exc
+            if not resolved_path.is_relative_to(tree):
+                raise ValueError("Python archive symlink escapes interpreter tree")
+        executable = tree / "bin/python3.12"
+        if (not executable.is_file() or not executable.resolve(strict=True).is_relative_to(tree)
+                or not executable.stat().st_mode & 0o111):
+            raise ValueError("Python archive lacks executable interpreter")
+        if not (tree / "lib/python3.12/os.py").is_file():
+            raise ValueError("Python archive lacks standard library")
+        if (_archive_identity(os.fstat(handle.fileno())) != _archive_identity(observed)
+                or _archive_identity(archive_path.lstat()) != _archive_identity(observed)):
+            raise ValueError("Python archive changed during extraction")
+        # Inherited default ACLs can widen mkdir modes despite umask.
+        # Normalize only the freshly extracted, preflighted private tree.
+        seal_runtime(tree, owner=owner)
+        snapshot = runtime_snapshot(tree, owner=owner)
+        return {"archive_sha256": expected_sha256, **snapshot}
+
+
+def select_python312_catalog(rows: object) -> str:
+    """Select one exact native catalog entry, never a caller-provided mirror."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid native Python catalog")
+    matches = [row for row in rows if row.get("key") == PYTHON312_KEY]
+    if len(matches) != 1:
+        raise ValueError("native Python 3.12 catalog entry is missing or ambiguous")
+    row = matches[0]
+    expected = {"version": "3.12.16", "implementation": "cpython", "os": "linux",
+                "arch": "x86_64", "libc": "gnu", "variant": "default",
+                "path": None, "symlink": None}
+    if any(key not in row or row[key] != value for key, value in expected.items()):
+        raise ValueError("native Python catalog identity mismatch")
+    url = row.get("url")
+    # uv's catalog can use the Astral release redirector or original release
+    # origin. Require the exact version, arch, archive form and same build date.
+    pattern = (r"https://(?:releases\.astral\.sh/github/python-build-standalone|"
+               r"github\.com/astral-sh/python-build-standalone)/releases/download/"
+               r"([0-9]{8})/cpython-3\.12\.16(?:%2B|\+)\1-x86_64-unknown-linux-gnu"
+               r"-install_only(?:_stripped)?\.tar\.gz")
+    if not isinstance(url, str) or re.fullmatch(pattern, url) is None:
+        raise ValueError("unqualified native Python catalog URL")
+    return url
+
+
+PYTHON312_CATALOG_URL = (
+    "https://releases.astral.sh/github/python-build-standalone/releases/download/"
+    "20261026/cpython-3.12.16%2B20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+)
+# Untrusted corroboration only. The diagnostic must independently reveal the
+# expected digest from the existing native uv built-in download catalog.
+PYTHON312_CROSSCHECK = "ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20"
+
+
+# Pin confirmed by native uv's own negative checksum diagnostic in CI31654
+# and accepted by the runner owner (Infra #956 event 77411).
+PYTHON312_ARCHIVE_SHA256 = PYTHON312_CROSSCHECK
+RELEASE_HOSTS = frozenset({"releases.astral.sh", "github.com",
+                           "release-assets.githubusercontent.com", "objects.githubusercontent.com"})
+
+
+def validate_release_url(url: str) -> None:
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme != "https" or parts.hostname not in RELEASE_HOSTS
+            or parts.username is not None or parts.password is not None
+            or parts.port not in (None, 443) or parts.fragment):
+        raise ValueError("unqualified Python release redirect")
+
+
+class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes],
+                         code: int, msg: str, headers: http.client.HTTPMessage,
+                         newurl: str) -> urllib.request.Request | None:
+        validate_release_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def acquire_python312_archive(root: Path) -> Path:
+    """Acquire one exact pinned artifact via the existing CI network."""
+    validate_release_url(PYTHON312_CATALOG_URL)
+    path = root / "python312.tar.gz"
+    opener = urllib.request.build_opener(ReleaseRedirect())
+    request = urllib.request.Request(PYTHON312_CATALOG_URL, headers={
+        "User-Agent": "gateway-ci-runtime-qualification/1",
+        "Accept-Encoding": "identity",
+    })
+    total = 0
+    digest = hashlib.sha256()
+    with opener.open(request, timeout=30) as response:
+        validate_release_url(response.geturl())
+        if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+            raise ValueError("unexpected Python release response")
+        length = response.headers.get("Content-Length")
+        if length is not None and (not length.isdecimal() or not 0 < int(length) <= MAX_PYTHON_ARCHIVE_BYTES):
+            raise ValueError("Python archive transfer budget exceeded")
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            while chunk := response.read(65536):
+                total += len(chunk)
+                if total > MAX_PYTHON_ARCHIVE_BYTES:
+                    raise ValueError("Python archive transfer budget exceeded")
+                digest.update(chunk)
+                output.write(chunk)
+    if total == 0 or (length is not None and total != int(length)):
+        raise ValueError("Python archive transfer length mismatch")
+    if digest.hexdigest() != PYTHON312_ARCHIVE_SHA256:
+        raise ValueError("Python archive download SHA-256 mismatch")
+    print("CI_RUNTIME_PYTHON312_DOWNLOAD_PASS", total, digest.hexdigest(), flush=True)
+    return path
+
+
+def managed_tree_snapshot(store: Path) -> dict[str, int | str]:
+    tree = store / "managed" / "python"
+    return managed_interpreter_identity({
+        "archive_sha256": PYTHON312_ARCHIVE_SHA256,
+        **runtime_snapshot(tree),
+    }, PYTHON312_ARCHIVE_SHA256)
+
+
+def stable_managed_identity(snapshot: dict[str, int | str]) -> dict[str, int | str]:
+    identity = managed_interpreter_identity(snapshot, PYTHON312_ARCHIVE_SHA256)
+    # st_blocks is accounting, not content identity. Delayed allocation,
+    # writeback and filesystem bookkeeping may change it without a write
+    # to the file by a consumer. Keep its bounded measurement in evidence.
+    del identity["allocated_bytes"]
+    return identity
+
+
+def verify_managed_unchanged(before: dict[str, int | str], after: dict[str, int | str],
+                             phase: str) -> None:
+    if before != after:
+        print("CI_RUNTIME_PYTHON312_SNAPSHOT_DIFF", phase,
+              json.dumps({"before": before, "after": after}, sort_keys=True), flush=True)
+    if stable_managed_identity(before) != stable_managed_identity(after):
+        raise ValueError(f"managed interpreter identity changed during {phase}")
+
+
+def interpreter_receipt(snapshot: dict[str, int | str]) -> str:
+    payload = {"base": BASE, "uv": UV_VERSION, "url": PYTHON312_CATALOG_URL,
+               "abi": abi_profile(MANAGED_PYTHON_VERSION),
+               "interpreter": stable_managed_identity(snapshot)}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+MANAGED_ABI_PROBE = """
+import ctypes
+import json
+import os
+import pathlib
+import platform
+import sqlite3
+import ssl
+import sys
+import sysconfig
+tree = pathlib.Path(sys.argv[1])
+assert os.geteuid() == int(sys.argv[2]) == os.getegid()
+assert pathlib.Path(sys.executable).resolve().is_relative_to(tree)
+assert pathlib.Path(sys.base_prefix) == tree
+assert pathlib.Path(ssl.__file__).resolve().is_relative_to(tree)
+assert sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,)
+assert ctypes.CDLL(None)
+libc, libc_version = platform.libc_ver()
+print(json.dumps({'implementation': sys.implementation.name,
+                  'version': platform.python_version(), 'machine': platform.machine(),
+                  'libc': libc, 'libc_version': libc_version,
+                  'soabi': sysconfig.get_config_var('SOABI')}, sort_keys=True))
+"""
+
+
+def probe_managed_interpreter(root: Path, tree: Path, uid: int, *, readonly: bool) -> None:
+    python = tree / "bin/python3.12"
+    home = root / "managed-home"
+    home.mkdir(mode=0o700)
+    os.chown(home, uid, uid)
+    env = {"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin",
+           "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    raw = subprocess.check_output(
+        [str(python), "-I", "-B", "-c", MANAGED_ABI_PROBE, str(tree), str(uid)],
+        cwd=root, env=env, user=uid, group=uid, extra_groups=[], timeout=30)
+    validate_target_abi(json.loads(raw), MANAGED_PYTHON_VERSION)
+    if readonly:
+        private = home / "venv"
+        _run([str(python), "-B", "-m", "venv", "--without-pip", str(private)],
+             root, env, 60, consumer_uid=uid)
+        probe = """
+import errno, os, pathlib, socket, sys
+tree, private = map(pathlib.Path, sys.argv[1:3])
+assert sys.prefix == str(private) and sys.base_prefix == str(tree)
+assert sys.version_info[:3] == (3, 12, 16)
+assert os.geteuid() == int(sys.argv[3])
+assert pathlib.Path(sys.executable).resolve().is_relative_to(tree)
+assert os.statvfs(tree).f_flag & os.ST_RDONLY
+assert {name for _, name in socket.if_nameindex()} == {'lo'}
+try:
+    (tree / 'consumer-write-probe').touch(exist_ok=False)
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)
+else:
+    raise AssertionError('managed interpreter write accepted')
+"""
+        _run([str(private / "bin/python"), "-I", "-B", "-c", probe,
+              str(tree), str(private), str(uid)], root, env, 30, consumer_uid=uid)
+        # Root deliberately lacks DAC_OVERRIDE; measure no private HOME
+        # from here. The consumer's tmpfs is removed with its container.
+    print("CI_RUNTIME_PYTHON312_ABI_PASS", uid, json.dumps(abi_profile(MANAGED_PYTHON_VERSION)),
+          flush=True)
+
+
+def managed_interpreter_phase(mode: str, root: Path, mounts: list[str], args: list[str]) -> None:
+    store = VOLUME_STORE
+    tree = store / "managed" / "python"
+    readonly = mode == "consume-python312"
+    volume_mount_check(store, mounts, readonly=readonly)
+    if mode == "produce-python312":
+        if args or any(store.iterdir()):
+            raise ValueError("managed producer requires empty private volume")
+        path = acquire_python312_archive(root)
+        before = unpack_python312_archive(path, store / "managed", PYTHON312_ARCHIVE_SHA256)
+        verify_managed_unchanged(before, managed_tree_snapshot(store), "before ABI probe")
+        probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
+        after = managed_tree_snapshot(store)
+        verify_managed_unchanged(before, after, "producer ABI probe")
+        receipt = interpreter_receipt(after)
+        print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
+        print("CI_RUNTIME_PYTHON312_PRODUCED", json.dumps(after, sort_keys=True), flush=True)
+        return
+    if not readonly or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+        raise ValueError("invalid managed consumer phase")
+    label, expected = args
+    if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError("invalid managed receipt")
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("managed consumer network is not isolated")
+    if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
+        raise ValueError("managed consumer inherited proxy configuration")
+    if ({p.name for p in store.iterdir()} != {"managed"}
+            or {p.name for p in (store / "managed").iterdir()} != {"python"}):
+        raise ValueError("unexpected managed volume entries")
+    probe_readonly_volume(store)
+    before = managed_tree_snapshot(store)
+    if interpreter_receipt(before) != expected:
+        raise ValueError("managed interpreter producer receipt mismatch")
+    probe_managed_interpreter(root, tree, CONSUMER_UIDS[("source-a", "source-b").index(label)], readonly=True)
+    verify_managed_unchanged(before, managed_tree_snapshot(store), label)
+    print("CI_RUNTIME_PYTHON312_CONSUMER_PASS", label, expected, flush=True)
+
+
+def managed_dependency_identity(snapshot: dict[str, int | str]) -> dict[str, int | str]:
+    if set(snapshot) != {"sha256", "entries", "logical_bytes", "allocated_bytes"}:
+        raise ValueError("incomplete managed dependency snapshot")
+    digest = snapshot["sha256"]
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError("invalid managed dependency digest")
+    for key, maximum in (("entries", MAX_RUNTIME_ENTRIES), ("logical_bytes", MAX_RUNTIME_BYTES),
+                         ("allocated_bytes", MAX_RUNTIME_BYTES)):
+        value = snapshot[key]
+        if type(value) is not int or not 0 < value <= maximum:
+            raise ValueError("invalid managed dependency budget")
+    return {k: v for k, v in snapshot.items() if k != "allocated_bytes"}
+
+
+def managed_dependency_receipt(source: Path, dependencies: dict[str, int | str],
+                               managed: dict[str, int | str], backend_hash: str) -> str:
+    if backend_hash != BACKEND_HASH:
+        raise ValueError("unqualified backend")
+    return hashlib.sha256(json.dumps({
+        "interpreter_receipt": interpreter_receipt(managed),
+        "dependencies": managed_dependency_identity(dependencies),
+        "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
+        "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+        "backend_sha256": backend_hash,
+        "install_mode": "managed-shared-deps-private-editable",
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def managed_dependency_phase(mode: str, root: Path, source: Path,
+                             mounts: list[str], args: list[str]) -> None:
+    store = VOLUME_STORE
+    tree = store / "managed/python"
+    python = tree / "bin/python3.12"
+    runtime = store / "runtime"
+    backend = store / "backend"
+    readonly = mode == "consume-managed-commands"
+    volume_mount_check(store, mounts, readonly=readonly)
+    editable_version(source)
+    if mode == "produce-managed-editable":
+        if args or any(store.iterdir()):
+            raise ValueError("managed dependency producer requires empty volume")
+        archive = acquire_python312_archive(root)
+        managed = unpack_python312_archive(archive, store / "managed", PYTHON312_ARCHIVE_SHA256)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "before managed ABI")
+        probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "after managed ABI")
+        deps, sealed = produce_runtime(root, source, runtime, python, managed_tree=tree)
+        build_hash = acquire_backend(root, runtime, backend)
+        verify_managed_unchanged(managed, managed_tree_snapshot(store), "dependency production")
+        after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+        if managed_dependency_identity(deps) != managed_dependency_identity(after_deps):
+            raise ValueError("managed dependencies changed during backend acquisition")
+        receipt = managed_dependency_receipt(source, after_deps, managed, build_hash)
+        print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
+        print("CI_RUNTIME_MANAGED_DEPENDENCIES_PRODUCED", json.dumps({
+            "interpreter": managed, "runtime": after_deps, "sealed_entries": sealed,
+            "dependency_installations": 1, "interpreter_downloads": 1,
+        }, sort_keys=True), flush=True)
+        return
+    if not readonly or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+        raise ValueError("invalid managed dependency consumer phase")
+    label, expected = args
+    if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError("invalid managed dependency receipt")
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("managed dependency consumer network is not isolated")
+    if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
+        raise ValueError("managed dependency consumer inherited proxy configuration")
+    if ({p.name for p in store.iterdir()} != {"managed", "runtime", "backend"}
+            or {p.name for p in (store / "managed").iterdir()} != {"python"}):
+        raise ValueError("unexpected managed dependency volume entries")
+    probe_readonly_volume(store)
+    managed = managed_tree_snapshot(store)
+    deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+    build_hash = backend_digest(backend)
+    if managed_dependency_receipt(source, deps, managed, build_hash) != expected:
+        raise ValueError("managed dependency producer receipt mismatch")
+    uid = CONSUMER_UIDS[("source-a", "source-b").index(label)]
+    probe_managed_interpreter(root, tree, uid, readonly=True)
+    _consumer(source, runtime, label, uid, None, readonly=True,
+              backend=backend, commands=True, managed_tree=tree)
+    after_managed = managed_tree_snapshot(store)
+    verify_managed_unchanged(managed, after_managed, label)
+    after_deps = runtime_snapshot(runtime, interpreter=python, managed_tree=tree)
+    if deps != after_deps:
+        print("CI_RUNTIME_MANAGED_DEPENDENCY_SNAPSHOT_DIFF", label,
+              json.dumps({"before": deps, "after": after_deps}, sort_keys=True), flush=True)
+    if managed_dependency_receipt(source, after_deps, after_managed,
+                                  backend_digest(backend)) != expected:
+        raise ValueError("managed dependency identity changed after consumer")
+    print("CI_RUNTIME_MANAGED_DEPENDENCY_CONSUMER_PASS", label, expected, flush=True)
+
+
+def catalog_checksum_diagnostic(diagnostic: str, fixture_sha256: str) -> str:
+    """Fail closed unless uv explicitly reports a checksum mismatch."""
+    if len(diagnostic) > 16384 or not re.search(
+            r"(?i)(?:sha-?256|hash|checksum).{0,80}(?:mismatch|did not match|does not match|verification failed)",
+            diagnostic):
+        raise ValueError("native checksum mismatch not established")
+    expected = re.findall(r"(?im)\bexpected(?:\s+(?:sha-?256|hash|checksum))?\s*[:=]?\s*([0-9a-f]{64})\b",
+                          diagnostic)
+    actual = re.findall(r"(?im)\b(?:actual|computed|got|found)(?:\s+(?:sha-?256|hash|checksum))?\s*[:=]?\s*([0-9a-f]{64})\b",
+                        diagnostic)
+    if (len(expected) != 1 or actual != [fixture_sha256]
+            or expected[0] == fixture_sha256 or expected[0] != PYTHON312_CROSSCHECK):
+        raise ValueError("native checksum diagnostic is missing, ambiguous or disagrees")
+    return expected[0]
+
+
+def check_negative_install(install: Path) -> None:
+    # A failed uv install may leave its bookkeeping directories.
+    # Report bounded metadata only; never tolerate any interpreter tree.
+    entries = sorted(install.iterdir())
+    if len(entries) > 16:
+        raise ValueError("negative fixture install inventory exceeds budget")
+    print("CI_RUNTIME_NEGATIVE_INSTALL_ENTRIES", json.dumps([
+        [p.name, stat.S_IFMT(p.lstat().st_mode), p.lstat().st_size]
+        for p in entries
+    ]), flush=True)
+    for p in entries:
+        st = p.lstat()
+        if stat.S_ISDIR(st.st_mode) and p.name == ".temp" and not any(p.iterdir()):
+            continue
+        if (stat.S_ISREG(st.st_mode) and p.name in {".gitignore", ".lock", "CACHEDIR.TAG"}
+                and st.st_nlink == 1 and st.st_size <= 4096 and not st.st_mode & 0o111):
+            continue
+        raise ValueError("negative fixture left unexpected installed data")
+
+
+def discover_native_checksum(uv: str, url: str, env: dict[str, str]) -> None:
+    if url != PYTHON312_CATALOG_URL:
+        raise ValueError("native catalog release changed")
+    help_text = subprocess.check_output([uv, "python", "install", "--help"],
+                                        env=env, text=True, timeout=10)
+    if any(flag not in help_text for flag in ("--mirror", "--offline", "--install-dir", "--no-bin")):
+        raise ValueError("native uv does not advertise required fixture options")
+    with tempfile.TemporaryDirectory(prefix="ci-runtime-negative-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        mirror = root / "mirror"
+        release = mirror / "20261026"
+        release.mkdir(parents=True)
+        filename = url.rsplit("/", 1)[1].replace("%2B", "+")
+        fixture = release / filename
+        marker = b"CI checksum negative fixture; not an interpreter.\n"
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("python/CI_NEGATIVE_FIXTURE.txt")
+            member.mode = 0o644
+            member.size = len(marker)
+            archive.addfile(member, io.BytesIO(marker))
+        fixture_sha256 = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        install = root / "install"
+        install.mkdir()
+        isolated_env = dict(env, HOME=str(root), TMPDIR=str(root),
+                            XDG_DATA_HOME=str(root / "data"),
+                            XDG_CACHE_HOME=str(root / "cache"),
+                            UV_CACHE_DIR=str(root / "uv-cache"))
+        result = subprocess.run(
+            [uv, "python", "install", PYTHON312_KEY, "--mirror", mirror.as_uri(),
+             "--install-dir", str(install), "--no-bin", "--offline", "--no-config",
+             "--no-cache", "--no-progress", "--color", "never"],
+            cwd=root, env=isolated_env, capture_output=True, text=True, timeout=40)
+        diagnostic = result.stdout + result.stderr
+        print("CI_RUNTIME_NEGATIVE_FIXTURE_SHA256", fixture_sha256, flush=True)
+        print(diagnostic[:16384], flush=True)
+        if result.returncode == 0:
+            raise ValueError("native uv unexpectedly accepted negative fixture")
+        check_negative_install(install)
+        expected = catalog_checksum_diagnostic(diagnostic, fixture_sha256)
+        print("CI_RUNTIME_PYTHON312_NATIVE_CHECKSUM_PASS", json.dumps({
+            "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
+            "catalog_expected_sha256": expected, "fixture_actual_sha256": fixture_sha256,
+            "fixture_rejected": True, "interpreter_installed": False,
+        }, sort_keys=True), flush=True)
+
+
+def discover_python312_catalog(*, checksum: bool = False) -> None:
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("catalog discovery requires network none")
+    uv = shutil.which("uv")
+    if not uv:
+        raise ValueError("missing native uv")
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp"}
+    version = subprocess.check_output([uv, "--version"], env=env, text=True, timeout=10)
+    if version.split()[:2] != ["uv", UV_VERSION]:
+        raise ValueError("unexpected native uv version")
+    raw = subprocess.check_output(
+        [uv, "python", "list", "3.12.16", "--only-downloads", "--show-urls",
+         "--output-format", "json", "--offline", "--no-config", "--no-cache"],
+        env=env, timeout=30)
+    if len(raw) > 65536:
+        raise ValueError("native Python catalog output exceeds budget")
+    url = select_python312_catalog(json.loads(raw))
+    print("CI_RUNTIME_PYTHON312_CATALOG_PASS", json.dumps({
+        "key": PYTHON312_KEY, "url": url, "uv": UV_VERSION, "base": BASE,
+        "archive_sha256_verified": False, "installed": False,
+    }, sort_keys=True), flush=True)
+    if checksum:
+        discover_native_checksum(uv, url, env)
+
+
 def main() -> None:
-    if (os.geteuid() != 0 or sys.version_info[:3] != (3, 11, 18)
-            or platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc"
-            or not os.statvfs("/").f_flag & os.ST_RDONLY):
+    if (os.geteuid() != 0 or not os.statvfs("/").f_flag & os.ST_RDONLY):
         raise ValueError("qualification requires exact glibc 3.11 read-only container")
+    validate_target_abi(current_abi(), BASE_PYTHON_VERSION)
     mounts = Path("/proc/self/mountinfo").read_text().splitlines()
     if not any(row.split()[4] == "/tmp" and " - tmpfs " in row for row in mounts):
         raise ValueError("qualification requires disposable tmpfs")
     interpreter = PYTHON.resolve(strict=True)
     if Path(sys.executable).resolve(strict=True) != interpreter:
         raise ValueError("running interpreter differs from admitted base")
+    if sys.argv[1:] in (["catalog312"], ["checksum312"]):
+        discover_python312_catalog(checksum=sys.argv[1:] == ["checksum312"])
+        return
     os.umask(0o022)
     # The container owns the tmpfs lifetime; no root traversal of consumer-
     # owned directories on exit (CAP_DAC_OVERRIDE is deliberately absent).
     root = Path(tempfile.mkdtemp(prefix="ci-runtime-", dir="/tmp"))
     root.chmod(0o755)
+    if len(sys.argv) > 1 and sys.argv[1] in ("produce-python312", "consume-python312"):
+        managed_interpreter_phase(sys.argv[1], root, mounts, sys.argv[2:])
+        return
     source = root / "input"
     source.mkdir()
     extract_source(sys.stdin.buffer, source)
+    if len(sys.argv) > 1 and sys.argv[1] in ("produce-managed-editable", "consume-managed-commands"):
+        managed_dependency_phase(sys.argv[1], root, source, mounts, sys.argv[2:])
+        return
     if len(sys.argv) > 1:
         volume_phase(sys.argv[1], root, source, interpreter, mounts, sys.argv[2:])
         return
