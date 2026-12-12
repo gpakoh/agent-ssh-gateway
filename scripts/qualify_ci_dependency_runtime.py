@@ -29,6 +29,8 @@ from typing import BinaryIO
 
 BASE = "sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7"
 PYTHON = Path("/opt/python311/bin/python")
+BASE_PYTHON_VERSION = "3.11.18"
+MANAGED_PYTHON_VERSION = "3.12.16"
 UV_VERSION = "0.13.7"
 VOLUME_STORE = Path("/ci-dependency-store")
 BACKEND_WHEEL = "setuptools-84.2.1-py3-none-any.whl"
@@ -50,6 +52,56 @@ MAX_SOURCE_BYTES = 32 * 1024**2
 MAX_SOURCE_ENTRIES = 4000
 MAX_RUNTIME_BYTES = 600 * 1024**2
 MAX_RUNTIME_ENTRIES = 30000
+
+
+def abi_profile(version: str) -> dict[str, str]:
+    """The two exact target ABIs; the orchestrator version is not a cache key."""
+    if version not in (BASE_PYTHON_VERSION, MANAGED_PYTHON_VERSION):
+        raise ValueError("unqualified Python target version")
+    minor = "311" if version == BASE_PYTHON_VERSION else "312"
+    return {"implementation": "cpython", "version": version, "machine": "x86_64",
+            "libc": "glibc", "libc_version": "2.35",
+            "soabi": f"cpython-{minor}-x86_64-linux-gnu"}
+
+
+def validate_target_abi(observed: object, version: str) -> dict[str, str]:
+    expected = abi_profile(version)
+    if observed != expected:
+        raise ValueError("target Python ABI mismatch")
+    return expected
+
+
+def current_abi() -> dict[str, str]:
+    libc, libc_version = platform.libc_ver()
+    return {"implementation": sys.implementation.name,
+            "version": platform.python_version(), "machine": platform.machine(),
+            "libc": libc, "libc_version": libc_version,
+            "soabi": str(sysconfig.get_config_var("SOABI"))}
+
+
+def managed_interpreter_identity(snapshot: dict[str, int | str] | None,
+                                 reviewed_sha256: str | None) -> dict[str, int | str]:
+    """Bind the entire extracted interpreter separately from dependencies.
+
+    This is identity validation, not authorization to execute a downloaded
+    interpreter. Native acquisition must supply a reviewed pin and observe
+    the tree on the actual mount; this helper does not acquire or run it.
+    """
+    if (reviewed_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", reviewed_sha256) is None
+            or snapshot is None or set(snapshot) != {
+                "archive_sha256", "sha256", "entries", "logical_bytes", "allocated_bytes"}
+            or snapshot["archive_sha256"] != reviewed_sha256):
+        raise ValueError("missing exact managed interpreter archive identity")
+    tree_hash = snapshot["sha256"]
+    if not isinstance(tree_hash, str) or re.fullmatch(r"[0-9a-f]{64}", tree_hash) is None:
+        raise ValueError("invalid managed interpreter tree digest")
+    for key, maximum in (("entries", MAX_PYTHON_TREE_ENTRIES),
+                         ("logical_bytes", MAX_PYTHON_TREE_BYTES),
+                         ("allocated_bytes", MAX_RUNTIME_BYTES)):
+        value = snapshot[key]
+        if type(value) is not int or not 0 < value <= maximum:
+            raise ValueError("invalid managed interpreter tree budget")
+    return dict(snapshot)
 
 
 def extract_source(stream: BinaryIO, destination: Path) -> None:
@@ -308,8 +360,10 @@ def shared_hooks(site: Path) -> dict[str, str]:
     return pins
 
 
-def shared_site(runtime: Path) -> Path:
-    site = runtime / "lib/python3.11/site-packages"
+def shared_site(runtime: Path, version: str = BASE_PYTHON_VERSION) -> Path:
+    profile = abi_profile(version)
+    minor = ".".join(profile["version"].split(".")[:2])
+    site = runtime / f"lib/python{minor}/site-packages"
     if site.resolve(strict=True) != site or not site.is_dir():
         raise ValueError("unexpected shared site path")
     shared_hooks(site)
@@ -372,9 +426,10 @@ def editable_launch_cwd(source: Path, *, owner: int = 0) -> Path:
 
 
 def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
-                     env: dict[str, str], label: str) -> Path:
+                     env: dict[str, str], label: str, *, interpreter: Path = PYTHON,
+                     python_version: str = BASE_PYTHON_VERSION) -> Path:
     version = editable_version(source)
-    site = shared_site(runtime)
+    site = shared_site(runtime, python_version)
     if not os.statvfs(site).f_flag & os.ST_RDONLY or not os.statvfs(backend).f_flag & os.ST_RDONLY:
         raise ValueError("editable requires read-only artifacts")
     backend_digest(backend)
@@ -394,7 +449,7 @@ def private_editable(source: Path, runtime: Path, backend: Path, uid: int,
         raise ValueError("shared environment contains project or is empty")
     offline = dict(env, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
                    UV_NO_PROGRESS="1", UV_CACHE_DIR=str(home / "uv-cache"))
-    _run([str(PYTHON), "-B", "-m", "venv", "--without-pip", str(private)],
+    _run([str(interpreter), "-B", "-m", "venv", "--without-pip", str(private)],
          cwd, offline, 60, consumer_uid=uid)
     python = private / "bin/python"
     _run([uv, "pip", "install", "--offline", "--no-cache", "--no-config",
@@ -695,7 +750,7 @@ def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) 
         if key in os.environ:
             env[key] = os.environ[key]
     _run([uv, "sync", "--frozen", "--extra", "dev", "--no-install-project",
-          "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
+          "--no-config", "--no-cache", "--no-build", "--python", str(interpreter)],
          producer, env, 600)
     sealed_entries = seal_runtime(runtime)
     before = runtime_snapshot(runtime, interpreter=interpreter)
@@ -738,12 +793,27 @@ def probe_readonly_volume(store: Path) -> None:
 
 
 def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Path,
-                   backend: str | None = None) -> str:
-    payload = {"base": BASE, "interpreter": str(interpreter), "python": platform.python_version(),
-               "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
+                   backend: str | None = None, *, target_version: str = BASE_PYTHON_VERSION,
+                   observed_abi: dict[str, str] | None = None,
+                   interpreter_snapshot: dict[str, int | str] | None = None,
+                   reviewed_archive_sha256: str | None = None) -> str:
+    profile = abi_profile(target_version)
+    if observed_abi is not None:
+        validate_target_abi(observed_abi, target_version)
+    if target_version == MANAGED_PYTHON_VERSION:
+        if observed_abi is None:
+            raise ValueError("missing observed managed Python ABI")
+        managed = managed_interpreter_identity(interpreter_snapshot, reviewed_archive_sha256)
+    else:
+        if interpreter_snapshot is not None or reviewed_archive_sha256 is not None:
+            raise ValueError("managed interpreter identity on base ABI")
+        managed = None
+    payload = {"base": BASE, "interpreter": str(interpreter), "abi": profile,
                "uv": UV_VERSION, "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
                "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
                "snapshot": snapshot, "install_mode": "dependency-only-dev-no-build"}
+    if managed is not None:
+        payload["managed_interpreter"] = managed
     if backend is not None:
         payload["backend_sha256"] = backend
         payload["install_mode"] = "shared-deps-private-editable"
@@ -1002,10 +1072,9 @@ def discover_python312_catalog() -> None:
 
 
 def main() -> None:
-    if (os.geteuid() != 0 or sys.version_info[:3] != (3, 11, 18)
-            or platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc"
-            or not os.statvfs("/").f_flag & os.ST_RDONLY):
+    if (os.geteuid() != 0 or not os.statvfs("/").f_flag & os.ST_RDONLY):
         raise ValueError("qualification requires exact glibc 3.11 read-only container")
+    validate_target_abi(current_abi(), BASE_PYTHON_VERSION)
     mounts = Path("/proc/self/mountinfo").read_text().splitlines()
     if not any(row.split()[4] == "/tmp" and " - tmpfs " in row for row in mounts):
         raise ValueError("qualification requires disposable tmpfs")

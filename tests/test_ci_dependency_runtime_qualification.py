@@ -832,3 +832,80 @@ def test_python_archive_counts_implicit_directories_before_writing(tmp_path, mon
     with pytest.raises(ValueError, match="entry budget"):
         q.unpack_python312_archive(archive, destination, digest, owner=os.geteuid())
     assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize("version,minor", [("3.11.18", "311"), ("3.12.16", "312")])
+def test_target_abi_requires_exact_version_and_platform(version, minor):
+    profile = q.abi_profile(version)
+    assert profile["soabi"] == f"cpython-{minor}-x86_64-linux-gnu"
+    assert q.validate_target_abi(profile, version) == profile
+    for field in profile:
+        with pytest.raises(ValueError, match="ABI mismatch"):
+            q.validate_target_abi(dict(profile, **{field: "different"}), version)
+    with pytest.raises(ValueError, match="unqualified"):
+        q.abi_profile("3.12.15")
+
+
+def _managed_tree_receipt():
+    return {"archive_sha256": "a" * 64, "sha256": "b" * 64,
+            "entries": 100, "logical_bytes": 1000, "allocated_bytes": 8192}
+
+
+def test_managed_receipt_is_distinct_from_base_and_binds_tree(tmp_path, monkeypatch):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    dependencies = {"sha256": "c" * 64}
+    # The receipt binds the target, not the Python used to run this test.
+    monkeypatch.setattr(q.platform, "python_version", lambda: "different")
+    base = q.volume_receipt(tmp_path, dependencies, q.PYTHON)
+    managed = _managed_tree_receipt()
+    kwargs = {"target_version": q.MANAGED_PYTHON_VERSION,
+              "observed_abi": q.abi_profile(q.MANAGED_PYTHON_VERSION),
+              "interpreter_snapshot": managed,
+              "reviewed_archive_sha256": managed["archive_sha256"]}
+    receipt = q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs)
+    assert receipt != base
+    monkeypatch.setattr(q.platform, "python_version", lambda: "3.11.18")
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) == receipt
+    kwargs["interpreter_snapshot"] = dict(managed, sha256="d" * 64)
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) != receipt
+    kwargs["interpreter_snapshot"] = dict(managed, archive_sha256="e" * 64)
+    kwargs["reviewed_archive_sha256"] = "e" * 64
+    assert q.volume_receipt(tmp_path, dependencies, q.PYTHON, **kwargs) != receipt
+
+
+@pytest.mark.parametrize("missing", ["observed_abi", "interpreter_snapshot", "reviewed_archive_sha256"])
+def test_managed_receipt_requires_complete_evidence(tmp_path, missing):
+    (tmp_path / "uv.lock").write_text("lock")
+    (tmp_path / "pyproject.toml").write_text("manifest")
+    kwargs = {"target_version": q.MANAGED_PYTHON_VERSION,
+              "observed_abi": q.abi_profile(q.MANAGED_PYTHON_VERSION),
+              "interpreter_snapshot": _managed_tree_receipt(),
+              "reviewed_archive_sha256": "a" * 64}
+    del kwargs[missing]
+    with pytest.raises(ValueError, match="missing"):
+        q.volume_receipt(tmp_path, {}, q.PYTHON, **kwargs)
+    with pytest.raises(ValueError, match="on base ABI"):
+        q.volume_receipt(tmp_path, {}, q.PYTHON, interpreter_snapshot=_managed_tree_receipt())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("archive_sha256", "d" * 64), ("sha256", "bad"), ("sha256", 42),
+    ("entries", True), ("entries", 20001), ("logical_bytes", 0),
+    ("logical_bytes", 257 * 1024**2), ("allocated_bytes", -1),
+    ("allocated_bytes", 601 * 1024**2),
+])
+def test_managed_interpreter_receipt_rejects_invalid_identity(field, value):
+    with pytest.raises(ValueError, match="managed interpreter"):
+        q.managed_interpreter_identity(dict(_managed_tree_receipt(), **{field: value}), "a" * 64)
+
+
+def test_shared_site_is_selected_by_exact_target_version(tmp_path):
+    site311 = tmp_path / "lib/python3.11/site-packages"
+    site312 = tmp_path / "lib/python3.12/site-packages"
+    site311.mkdir(parents=True)
+    site312.mkdir(parents=True)
+    assert q.shared_site(tmp_path) == site311
+    assert q.shared_site(tmp_path, q.MANAGED_PYTHON_VERSION) == site312
+    with pytest.raises(ValueError, match="unqualified"):
+        q.shared_site(tmp_path, "3.13.0")

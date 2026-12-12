@@ -926,6 +926,21 @@ are not upstream archive bytes, so actual archive layout and budgets must
 still pass native qualification. No download or producer/consumer switch
 is wired until the independent pin and ABI contract are verified.
 
+The receipt schema now binds an explicit target ABI, not the version of
+Python running the orchestrator. The accepted base profile is CPython
+3.11.18/x86_64/glibc 2.35/cpython-311-x86_64-linux-gnu; the intended
+managed profile is CPython 3.12.16 on the same host ABI with the 312 SOABI.
+The base launcher verifies its actual ABI. A managed receipt requires an
+exact observed ABI, independently reviewed archive SHA-256, and bounded
+full interpreter-tree identity separately from the dependency snapshot.
+Missing, mismatching or cross-profile evidence is refused. The producer
+and private venv creation take an explicit interpreter, and the shared
+site path is selected by the exact target version. These are preparation
+contracts only: the native workflow still executes the existing 3.11
+path. No managed interpreter execution, mount admission or acquisition
+is wired until the upstream pin is established and actual qualification
+passes. Synthetic receipt tests do not attest the upstream tree.
+
 ## Historical completed-tombstone review queue
 
 In the admin/repo-scoped write-mode MCP catalog, the read-only
