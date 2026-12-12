@@ -4,8 +4,11 @@ These are workflow topology assertions, NOT a replacement for protected
 out-of-repository runner admission (see SECURITY.md / P1-07).
 """
 
+import shlex
 from pathlib import Path
+from unittest import mock
 
+import pytest
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
@@ -64,28 +67,46 @@ def test_trust_boundary_is_explicit_not_claimed_as_isolation() -> None:
     assert "registry credential" in security
 
 
-def test_smoke_probes_require_exact_http_200_and_record_ids(monkeypatch) -> None:
-    import http.client
-    import re
-    from types import SimpleNamespace
+def _smoke_probe(variable: str, role: str) -> str:
+    steps = _jobs()["build-and-push"]["steps"]
+    scripts = [step["run"] for step in steps if "run" in step]
+    script, = [script for script in scripts if 'GW_ID=""' in script]
+    lines = script.splitlines()
+    validation = f'[[ "${variable}" =~ ^[0-9a-f]{{64}}$ ]]'
+    evidence = f'echo "Smoke fixture {role} ID=${variable}"'
+    assert lines.index(validation) < lines.index(evidence)
+    prefix = f'if docker exec "${variable}" python3 -c '
+    probe, = [line.strip() for line in lines if line.strip().startswith(prefix)]
+    argv = shlex.split(probe.removeprefix("if ").removesuffix(" 2>/dev/null; then"))
+    assert argv[:5] == ["docker", "exec", f"${variable}", "python3", "-c"]
+    assert len(argv) == 6
+    return argv[5]
 
-    import pytest
 
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    for variable, role in (("GW_ID", "gateway"), ("MCP_ID", "mcp")):
-        assert f'echo "Smoke fixture {role} ID=${variable}"' in workflow
-        match = re.search(
-            rf'docker exec "\${variable}" python3 -c "([^"]+)"', workflow
-        )
-        assert match is not None
-        for status in (200, 201, 204, 301, 404, 503):
-            connection = SimpleNamespace(
-                request=lambda *_: None,
-                getresponse=lambda status=status: SimpleNamespace(status=status),
-            )
-            monkeypatch.setattr(
-                http.client, "HTTPConnection", lambda *_, connection=connection, **kw: connection
-            )
-            with pytest.raises(SystemExit) as result:
-                exec(match.group(1), {})  # noqa: S102
-            assert result.value.code == (status != 200)
+@pytest.mark.parametrize(
+    ("variable", "role", "port", "endpoint"),
+    [("GW_ID", "gateway", 8085, "/health"), ("MCP_ID", "mcp", 8087, "/healthz")],
+)
+@pytest.mark.parametrize("status", [200, 201, 204, 301, 302, 307, 308, 404, 503])
+def test_smoke_probes_require_exact_http_200(variable, role, port, endpoint, status):
+    code = _smoke_probe(variable, role)
+    with mock.patch("http.client.HTTPConnection") as factory:
+        connection = factory.return_value
+        connection.getresponse.return_value.status = status
+        with pytest.raises(SystemExit) as result:
+            exec(code, {})  # noqa: S102
+        assert result.value.code == (status != 200)
+        factory.assert_called_once_with("localhost", port, timeout=4)
+        connection.request.assert_called_once_with("GET", endpoint)
+        connection.getresponse.assert_called_once_with()
+
+
+@pytest.mark.parametrize("variable,role", [("GW_ID", "gateway"), ("MCP_ID", "mcp")])
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionRefusedError])
+def test_smoke_probe_transport_failure_is_not_readiness(variable, role, error):
+    code = _smoke_probe(variable, role)
+    with mock.patch("http.client.HTTPConnection") as factory:
+        factory.return_value.request.side_effect = error("unreachable")
+        with pytest.raises(error):
+            exec(code, {})  # noqa: S102
+        factory.return_value.getresponse.assert_not_called()
