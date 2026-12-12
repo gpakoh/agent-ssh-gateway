@@ -25,30 +25,57 @@ jobs:
       NO_PROXY: ${{ vars.CI_DOCKER_NO_PROXY }}
     steps:
       - uses: actions/checkout@v7
-      - name: Qualify two source consumers of one ephemeral dependency runtime
+      - name: Qualify one dependency volume across two offline read-only containers
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(docker image inspect --format '{{.Id}}' "$BASE")" = "$BASE"
           scratch="$(mktemp -d)"
           cidfile="$scratch/container.id"
-          cleanup() {
-            local rc="$?" id=""
-            trap - EXIT INT TERM HUP
+          volume="gateway-ci-runtime-${scratch##*/}"
+          label="org.xloud.gateway.ci-runtime"
+          owner="$GITHUB_SHA:${scratch##*/}"
+          volume_intent=0
+          cleanup_container() {
+            local id=""
             if [ -f "$cidfile" ]; then
               id="$(cat "$cidfile")"
-              if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
-                if docker container inspect "$id" >/dev/null 2>&1; then
-                  docker container rm -f "$id" >/dev/null || rc=1
-                elif ! docker info >/dev/null 2>&1; then
+              [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+              if docker container inspect "$id" >/dev/null 2>&1; then
+                docker container rm -f "$id" >/dev/null || return 1
+              elif ! docker info >/dev/null 2>&1; then
+                return 1
+              fi
+              rm -f -- "$cidfile"
+            fi
+          }
+          volume_identity() {
+            docker volume inspect --format '{{.Name}} {{.Driver}} {{index .Labels "org.xloud.gateway.ci-runtime"}}' "$volume"
+          }
+          cleanup() {
+            local rc="$?" observed=""
+            trap - EXIT INT TERM HUP
+            cleanup_container || rc=1
+            if [ "$volume_intent" = 1 ]; then
+              if observed="$(volume_identity 2>/dev/null)"; then
+                if [ "$observed" = "$volume local $owner" ]; then
+                  docker volume rm "$volume" >/dev/null || rc=1
+                  if docker volume inspect "$volume" >/dev/null 2>&1; then
+                    rc=1
+                  elif docker info >/dev/null 2>&1; then
+                    echo "CI_RUNTIME_VOLUME_CLEANUP_PASS $volume"
+                  else
+                    rc=1
+                  fi
+                else
+                  echo "::error::unexpected qualification volume identity; retained" >&2
                   rc=1
                 fi
-              else
-                echo "::error::unexpected qualification container ID" >&2
+              elif ! docker info >/dev/null 2>&1; then
                 rc=1
               fi
-              rm -f -- "$cidfile" || rc=1
             fi
+            rm -f -- "$scratch/producer.log" || rc=1
             rmdir -- "$scratch" || rc=1
             exit "$rc"
           }
@@ -56,17 +83,40 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
           trap 'exit 129' HUP
-          # Exact existing local base, no build, no pull, no tag, no host
-          # mounts or Docker socket in the qualification container.
-          # The acquisition requires network access. The unprivileged
-          # consumers do not inherit acquisition proxy/config credentials.
-          git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
-            tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
-            docker run --rm -i --cidfile "$cidfile" --pull never --network internal_net --read-only \
-              --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
-              --security-opt no-new-privileges:true --user 0:0 \
-              --memory 3g --memory-swap 3g --cpus 2 --pids-limit 256 \
-              --tmpfs /tmp:rw,nosuid,nodev,exec,size=1g,mode=1777 \
-              --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
-              --entrypoint /usr/bin/timeout "$BASE" -k 10 900 \
-              /opt/python311/bin/python -B -c "$(git show "$GITHUB_SHA:scripts/qualify_ci_dependency_runtime.py")"
+          docker info >/dev/null
+          if docker volume inspect "$volume" >/dev/null 2>&1; then
+            echo "::error::qualification volume already exists" >&2
+            exit 1
+          fi
+          volume_intent=1
+          test "$(docker volume create --driver local --label "$label=$owner" "$volume")" = "$volume"
+          test "$(volume_identity)" = "$volume local $owner"
+          code="$(git show "$GITHUB_SHA:scripts/qualify_ci_dependency_runtime.py")"
+          common=(--rm -i --cidfile "$cidfile" --pull never --read-only
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID
+            --security-opt no-new-privileges:true --user 0:0
+            --memory 3g --memory-swap 3g --cpus 2 --pids-limit 256
+            --tmpfs /tmp:rw,nosuid,nodev,exec,size=1g,mode=1777
+            --entrypoint /usr/bin/timeout)
+          source_archive() {
+            git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+              tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py
+          }
+          source_archive | docker run "${common[@]}" --network internal_net \
+            --mount "type=volume,source=$volume,target=/ci-dependency-store,volume-nocopy" \
+            --env HTTP_PROXY --env HTTPS_PROXY --env NO_PROXY \
+            "$BASE" -k 10 900 /opt/python311/bin/python -B -c "$code" produce | tee "$scratch/producer.log"
+          cleanup_container
+          mapfile -t receipts < <(grep -E '^CI_RUNTIME_VOLUME_RECEIPT [0-9a-f]{64}$' "$scratch/producer.log")
+          test "${#receipts[@]}" = 1
+          receipt="${receipts[0]#CI_RUNTIME_VOLUME_RECEIPT }"
+          for consumer in source-a source-b; do
+            test "$(volume_identity)" = "$volume local $owner"
+            source_archive | docker run "${common[@]}" --network none \
+              --mount "type=volume,source=$volume,target=/ci-dependency-store,readonly,volume-nocopy" \
+              --env HTTP_PROXY= --env HTTPS_PROXY= --env NO_PROXY= --env ALL_PROXY= \
+              --env http_proxy= --env https_proxy= --env no_proxy= --env all_proxy= \
+              "$BASE" -k 10 240 /opt/python311/bin/python -B -c "$code" consume "$consumer" "$receipt"
+            cleanup_container
+          done
+          echo "CI_RUNTIME_VOLUME_REUSE_PASS $receipt"

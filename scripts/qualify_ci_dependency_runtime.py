@@ -6,11 +6,13 @@ No persistent cache, source installation, image build or runtime promotion.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import platform
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,6 +25,7 @@ from typing import BinaryIO
 BASE = "sha256:e4927b147f6fcdbb5f4ccb673c72403370c41192871cf626c0692ba8090106f7"
 PYTHON = Path("/opt/python311/bin/python")
 UV_VERSION = "0.13.7"
+VOLUME_STORE = Path("/ci-dependency-store")
 CONSUMER_UIDS = (1001, 1002)
 TESTS = ("tests/test_build_info.py", "tests/test_circuit_breaker.py")
 SOURCE_FILES = frozenset(("pyproject.toml", "uv.lock", "README.md",
@@ -215,7 +218,7 @@ else:
 
 
 def _consumer(source: Path, runtime: Path, label: str, uid: int,
-              previous_source: Path | None) -> None:
+              previous_source: Path | None, *, readonly: bool = False) -> None:
     # Each source, HOME, temporary files and coverage state belong to only
     # this consumer. No pip/uv invocation or writable dependency tree.
     marker = source / "app" / "_ci_runtime_qualification_marker.py"
@@ -240,7 +243,11 @@ import sys
 import app
 import pytest
 from app._ci_runtime_qualification_marker import IDENTITY
-root, runtime, label, uid, previous = sys.argv[1:]
+root, runtime, label, uid, previous, readonly = sys.argv[1:]
+if readonly == '1':
+    import socket
+    assert os.statvfs(runtime).f_flag & os.ST_RDONLY
+    assert {name for _, name in socket.if_nameindex()} == {'lo'}
 assert os.geteuid() == int(uid) and os.getegid() == int(uid)
 if previous:
     try:
@@ -262,23 +269,130 @@ else:
 try:
     with open(pathlib.Path(runtime) / "pyvenv.cfg", "ab"):
         raise AssertionError("consumer can write runtime configuration")
-except PermissionError:
-    pass
+except OSError as exc:
+    assert exc.errno in ((errno.EROFS, errno.EACCES, errno.EPERM) if readonly == '1' else (errno.EACCES, errno.EPERM))
 try:
     (pathlib.Path(runtime) / "consumer-write-probe").touch(exist_ok=False)
-except PermissionError:
-    pass
+except OSError as exc:
+    assert exc.errno in ((errno.EROFS, errno.EACCES, errno.EPERM) if readonly == '1' else (errno.EACCES, errno.EPERM))
 else:
     raise AssertionError("consumer can create runtime entries")
 print("CI_RUNTIME_SOURCE_ISOLATION_PASS", label, flush=True)
 """
     _run([python, "-B", "-c", probe, str(source), str(runtime), label,
-          str(uid), str(previous_source) if previous_source else ""],
+          str(uid), str(previous_source) if previous_source else "",
+          "1" if readonly else "0"],
          source, env, 30, consumer_uid=uid)
     _run([python, "-B", "-m", "pytest", "-q", *TESTS],
          source, env, 120, consumer_uid=uid)
     if (source / ".venv").exists():
         raise ValueError("consumer created a separate environment")
+
+
+def produce_runtime(root: Path, source: Path, runtime: Path, interpreter: Path) -> tuple[dict[str, int | str], int]:
+    uv = shutil.which("uv")
+    if not uv:
+        raise ValueError("existing CI uv unavailable")
+    version = subprocess.check_output([uv, "--version"], text=True, timeout=10).split()
+    if version[:2] != ["uv", UV_VERSION]:
+        raise ValueError("unexpected CI uv version")
+    producer = root / "producer"
+    producer.mkdir()
+    for name in ("pyproject.toml", "uv.lock"):
+        shutil.copyfile(source / name, producer / name)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(producer),
+           "TMPDIR": str(producer), "UV_PROJECT_ENVIRONMENT": str(runtime),
+           "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy",
+           "UV_NO_PROGRESS": "1", "LC_ALL": "C.UTF-8"}
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    _run([uv, "sync", "--frozen", "--extra", "dev", "--no-install-project",
+          "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
+         producer, env, 600)
+    sealed_entries = seal_runtime(runtime)
+    before = runtime_snapshot(runtime, interpreter=interpreter)
+    return before, sealed_entries
+
+
+def volume_mount_check(store: Path, mounts: list[str], *, readonly: bool) -> None:
+    """Require one exact mount, no nested mounts, and matching effective mode."""
+    matching = []
+    for row in mounts:
+        fields = row.split()
+        if len(fields) < 6:
+            raise ValueError("invalid mountinfo")
+        path = fields[4]
+        if path == str(store):
+            matching.append(fields[5].split(","))
+        elif path.startswith(str(store) + "/"):
+            raise ValueError("unexpected nested runtime mount")
+    mode = "ro" if readonly else "rw"
+    if len(matching) != 1 or mode not in matching[0]:
+        raise ValueError("runtime volume mount mode mismatch")
+    if bool(os.statvfs(store).f_flag & os.ST_RDONLY) != readonly:
+        raise ValueError("runtime volume effective mode mismatch")
+    if store.stat().st_dev == Path("/").stat().st_dev:
+        raise ValueError("runtime volume is not separate from rootfs")
+
+
+def probe_readonly_volume(store: Path) -> None:
+    # The producer owns this directory. Test the mount itself as root,
+    # independently of the unprivileged consumer's DAC permissions.
+    try:
+        fd = os.open(store / ".ci-runtime-write-probe",
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno != errno.EROFS:
+            raise ValueError("runtime volume write probe did not return EROFS") from exc
+    else:
+        os.close(fd)
+        raise ValueError("runtime volume accepted a write")
+
+
+def volume_receipt(source: Path, snapshot: dict[str, int | str], interpreter: Path) -> str:
+    payload = {"base": BASE, "interpreter": str(interpreter), "python": platform.python_version(),
+               "soabi": sysconfig.get_config_var("SOABI"), "libc": platform.libc_ver(),
+               "uv": UV_VERSION, "lock": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+               "manifest": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
+               "snapshot": snapshot, "install_mode": "dependency-only-dev-no-build"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def volume_phase(mode: str, root: Path, source: Path, interpreter: Path,
+                 mounts: list[str], args: list[str]) -> None:
+    store = VOLUME_STORE
+    runtime = store / "runtime"
+    volume_mount_check(store, mounts, readonly=mode == "consume")
+    if mode == "produce":
+        if args or any(store.iterdir()):
+            raise ValueError("producer requires an empty private volume")
+        before, sealed = produce_runtime(root, source, runtime, interpreter)
+        print("CI_RUNTIME_VOLUME_RECEIPT", volume_receipt(source, before, interpreter), flush=True)
+        print(json.dumps({"result": "CI_RUNTIME_VOLUME_PRODUCED", "runtime": before,
+                          "sealed_entries": sealed, "dependency_installations": 1}), flush=True)
+        return
+    if mode != "consume" or len(args) != 2 or args[0] not in ("source-a", "source-b"):
+        raise ValueError("invalid volume phase")
+    label, expected = args
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError("invalid producer receipt")
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise ValueError("consumer network is not isolated")
+    if any(key.lower().endswith("_proxy") and value for key, value in os.environ.items()):
+        raise ValueError("consumer inherited proxy configuration")
+    if set(x.name for x in store.iterdir()) != {"runtime"}:
+        raise ValueError("unexpected volume entries")
+    probe_readonly_volume(store)
+    before = runtime_snapshot(runtime, interpreter=interpreter)
+    if volume_receipt(source, before, interpreter) != expected:
+        raise ValueError("producer receipt mismatch")
+    _consumer(source, runtime, label, CONSUMER_UIDS[("source-a", "source-b").index(label)],
+              None, readonly=True)
+    after = runtime_snapshot(runtime, interpreter=interpreter)
+    if after != before or volume_receipt(source, after, interpreter) != expected:
+        raise ValueError("dependency runtime changed after isolated consumer")
+    print("CI_RUNTIME_VOLUME_CONSUMER_PASS", label, expected, flush=True)
 
 
 def main() -> None:
@@ -292,12 +406,6 @@ def main() -> None:
     interpreter = PYTHON.resolve(strict=True)
     if Path(sys.executable).resolve(strict=True) != interpreter:
         raise ValueError("running interpreter differs from admitted base")
-    uv = shutil.which("uv")
-    if not uv:
-        raise ValueError("existing CI uv unavailable")
-    version = subprocess.check_output([uv, "--version"], text=True, timeout=10).split()
-    if version[:2] != ["uv", UV_VERSION]:
-        raise ValueError("unexpected CI uv version")
     os.umask(0o022)
     # The container owns the tmpfs lifetime; no root traversal of consumer-
     # owned directories on exit (CAP_DAC_OVERRIDE is deliberately absent).
@@ -306,23 +414,11 @@ def main() -> None:
     source = root / "input"
     source.mkdir()
     extract_source(sys.stdin.buffer, source)
-    producer = root / "producer"
-    producer.mkdir()
-    for name in ("pyproject.toml", "uv.lock"):
-        shutil.copyfile(source / name, producer / name)
+    if len(sys.argv) > 1:
+        volume_phase(sys.argv[1], root, source, interpreter, mounts, sys.argv[2:])
+        return
     runtime = root / "runtime"
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(producer),
-           "TMPDIR": str(producer), "UV_PROJECT_ENVIRONMENT": str(runtime),
-           "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy",
-           "UV_NO_PROGRESS": "1", "LC_ALL": "C.UTF-8"}
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    _run([uv, "sync", "--frozen", "--extra", "dev", "--no-install-project",
-          "--no-config", "--no-cache", "--no-build", "--python", str(PYTHON)],
-         producer, env, 600)
-    sealed_entries = seal_runtime(runtime)
-    before = runtime_snapshot(runtime, interpreter=interpreter)
+    before, sealed_entries = produce_runtime(root, source, runtime, interpreter)
     previous = None
     for label, uid in zip(("source-a", "source-b"), CONSUMER_UIDS, strict=True):
         private = root / label
@@ -337,8 +433,8 @@ def main() -> None:
                       "uv": UV_VERSION, "runtime": before, "consumers": 2,
                       "base_interpreter": str(interpreter),
                       "dependency_installations": 1, "sealed_entries": sealed_entries,
-                      "lock_sha256": hashlib.sha256((producer / "uv.lock").read_bytes()).hexdigest(),
-                      "manifest_sha256": hashlib.sha256((producer / "pyproject.toml").read_bytes()).hexdigest(),
+                      "lock_sha256": hashlib.sha256((source / "uv.lock").read_bytes()).hexdigest(),
+                      "manifest_sha256": hashlib.sha256((source / "pyproject.toml").read_bytes()).hexdigest(),
                       "rootfs_read_only": True, "runtime_mount_read_only": False,
                       "persistent_artifact": False, "production_enabled": False},
                      sort_keys=True), flush=True)
