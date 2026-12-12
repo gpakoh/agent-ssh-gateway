@@ -968,7 +968,15 @@ before executing the interpreter, check root EROFS and actual stdlib/ABI,
 create a private no-seed venv, and verify the full tree is unchanged.
 The exact existing cleanup contract removes the temporary volume. This mode
 qualifies the interpreter alone, not the managed dependency graph or full
-CI command equivalence. The ordinary PR path remains the accepted glibc311
+CI command equivalence. Native 31655 downloaded and hash-verified the
+real 34,505,639-byte archive and passed the producer ABI probe, but the
+post-probe aggregate snapshot comparison failed. The interpreter receipt
+now separates bounded allocated-block accounting from stable identity
+(content, inode, mode, owner, logical bytes and entry count). Every
+before/after difference is logged; any stable identity change still fails.
+This avoids treating writeback allocation as a content change, without
+claiming the cause of the initial mismatch before observing it in CI.
+The ordinary PR path remains the accepted glibc311
 qualification. No permanent image or runtime admission is implied.
 
 ## Historical completed-tombstone review queue

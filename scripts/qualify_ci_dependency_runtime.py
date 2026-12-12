@@ -1125,10 +1125,28 @@ def managed_tree_snapshot(store: Path) -> dict[str, int | str]:
     }, PYTHON312_ARCHIVE_SHA256)
 
 
+def stable_managed_identity(snapshot: dict[str, int | str]) -> dict[str, int | str]:
+    identity = managed_interpreter_identity(snapshot, PYTHON312_ARCHIVE_SHA256)
+    # st_blocks is accounting, not content identity. Delayed allocation,
+    # writeback and filesystem bookkeeping may change it without a write
+    # to the file by a consumer. Keep its bounded measurement in evidence.
+    del identity["allocated_bytes"]
+    return identity
+
+
+def verify_managed_unchanged(before: dict[str, int | str], after: dict[str, int | str],
+                             phase: str) -> None:
+    if before != after:
+        print("CI_RUNTIME_PYTHON312_SNAPSHOT_DIFF", phase,
+              json.dumps({"before": before, "after": after}, sort_keys=True), flush=True)
+    if stable_managed_identity(before) != stable_managed_identity(after):
+        raise ValueError(f"managed interpreter identity changed during {phase}")
+
+
 def interpreter_receipt(snapshot: dict[str, int | str]) -> str:
     payload = {"base": BASE, "uv": UV_VERSION, "url": PYTHON312_CATALOG_URL,
                "abi": abi_profile(MANAGED_PYTHON_VERSION),
-               "interpreter": managed_interpreter_identity(snapshot, PYTHON312_ARCHIVE_SHA256)}
+               "interpreter": stable_managed_identity(snapshot)}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1206,14 +1224,13 @@ def managed_interpreter_phase(mode: str, root: Path, mounts: list[str], args: li
             raise ValueError("managed producer requires empty private volume")
         path = acquire_python312_archive(root)
         before = unpack_python312_archive(path, store / "managed", PYTHON312_ARCHIVE_SHA256)
-        if managed_tree_snapshot(store) != before:
-            raise ValueError("managed tree changed before ABI probe")
+        verify_managed_unchanged(before, managed_tree_snapshot(store), "before ABI probe")
         probe_managed_interpreter(root, tree, CONSUMER_UIDS[0], readonly=False)
-        if managed_tree_snapshot(store) != before:
-            raise ValueError("managed tree changed during ABI probe")
-        receipt = interpreter_receipt(before)
+        after = managed_tree_snapshot(store)
+        verify_managed_unchanged(before, after, "producer ABI probe")
+        receipt = interpreter_receipt(after)
         print("CI_RUNTIME_VOLUME_RECEIPT", receipt, flush=True)
-        print("CI_RUNTIME_PYTHON312_PRODUCED", json.dumps(before, sort_keys=True), flush=True)
+        print("CI_RUNTIME_PYTHON312_PRODUCED", json.dumps(after, sort_keys=True), flush=True)
         return
     if not readonly or len(args) != 2 or args[0] not in ("source-a", "source-b"):
         raise ValueError("invalid managed consumer phase")
@@ -1232,8 +1249,7 @@ def managed_interpreter_phase(mode: str, root: Path, mounts: list[str], args: li
     if interpreter_receipt(before) != expected:
         raise ValueError("managed interpreter producer receipt mismatch")
     probe_managed_interpreter(root, tree, CONSUMER_UIDS[("source-a", "source-b").index(label)], readonly=True)
-    if managed_tree_snapshot(store) != before:
-        raise ValueError("managed interpreter changed after consumer")
+    verify_managed_unchanged(before, managed_tree_snapshot(store), label)
     print("CI_RUNTIME_PYTHON312_CONSUMER_PASS", label, expected, flush=True)
 
 

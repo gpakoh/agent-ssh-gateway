@@ -1046,3 +1046,17 @@ def test_native_interpreter_mode_is_dispatch_only_and_readonly():
     assert section.count("produce-python312") == 1
     assert "--network none" in section and "readonly,volume-nocopy" in section
     assert "consume-python312" in section and "source-a source-b" in section
+
+
+def test_managed_identity_distinguishes_allocated_blocks_from_content(capsys):
+    before = dict(_managed_tree_receipt(), archive_sha256=q.PYTHON312_ARCHIVE_SHA256)
+    after = dict(before, allocated_bytes=16384)
+    q.verify_managed_unchanged(before, after, "fixture")
+    assert q.interpreter_receipt(before) == q.interpreter_receipt(after)
+    assert "CI_RUNTIME_PYTHON312_SNAPSHOT_DIFF fixture" in capsys.readouterr().out
+    for changed in (dict(after, sha256="d" * 64), dict(after, entries=101),
+                    dict(after, logical_bytes=1001)):
+        with pytest.raises(ValueError, match="identity changed"):
+            q.verify_managed_unchanged(before, changed, "fixture")
+    with pytest.raises(ValueError, match="tree budget"):
+        q.verify_managed_unchanged(before, dict(after, allocated_bytes=601 * 1024**2), "fixture")
