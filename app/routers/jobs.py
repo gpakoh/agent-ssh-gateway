@@ -121,8 +121,32 @@ async def _get_owned_job_or_redis(job_id: str, identity: AuthIdentity):
             snapshot = await _state.redis_queue.get_job(job_id)
         except Exception:
             snapshot = None
-        if snapshot is not None and str(snapshot.get("status", "")) in TERMINAL_STATES:
-            job = snapshot
+        if snapshot is not None:
+            # A retained row is not authoritative merely because the Redis key
+            # matches. Legacy and durable identity aliases must agree exactly.
+            if (
+                not isinstance(snapshot, dict)
+                or not any(key in snapshot for key in ("id", "job_id"))
+                or any(
+                    not isinstance(snapshot[key], str) or snapshot[key] != job_id
+                    for key in ("id", "job_id")
+                    if key in snapshot
+                )
+            ):
+                # Corrupt evidence is not absence: do not advertise JOB_NOT_FOUND
+                # or permit a caller to infer that a replacement is safe.
+                raise HTTPException(
+                    status_code=409,
+                    detail=_err(
+                        409,
+                        "Retained job snapshot identity cannot be verified",
+                        code="JOB_SNAPSHOT_UNPROVEN",
+                        retryable=False,
+                        hint="Preserve the original job identity and inspect its retained record.",
+                    ),
+                )
+            if str(snapshot.get("status", "")) in TERMINAL_STATES:
+                job = snapshot
     if not job:
         raise HTTPException(status_code=404, detail=_err(404, f"Job {job_id} not found"))
     if not job_visible_to(job, identity):
@@ -263,7 +287,7 @@ async def jobs_status(job_id: str, _identity: AuthIdentity = Depends(require_sco
     job = await _get_owned_job_or_redis(job_id, _identity)
     if isinstance(job, dict):
         status = {
-            "job_id": job.get("job_id", job.get("id", job_id)),
+            "job_id": job["job_id"] if "job_id" in job else job["id"],
             "status": job.get("status", ""),
             "progress": serialize_job(job, redact=False, include_output=False).get("progress") or {},
             "duration": job.get("duration"),
