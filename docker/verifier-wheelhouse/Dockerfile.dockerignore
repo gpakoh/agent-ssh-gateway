@@ -10,6 +10,10 @@ examples/mcp_server/**
 !examples/mcp_server/verifier_wheelhouse.py
 !examples/mcp_server/verifier_wheelhouse_image.py
 !examples/mcp_server/verifier_editable_image.py
+!examples/mcp_server/candidate_verifier.py
+!examples/mcp_server/registered_source_clone.py
+!examples/mcp_server/git_trust.py
+!examples/mcp_server/tool_results.py
 !docker/
 docker/**
 !docker/verifier-wheelhouse/

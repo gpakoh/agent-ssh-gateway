@@ -38,3 +38,5 @@ RUN for input in pyproject.toml uv.lock; do \
     done && \
     printf '%s\n' "$SSHD_BASE" > base-reference && chmod 0444 base-reference
 COPY --chmod=0444 examples/mcp_server/verifier_editable_image.py ./examples/mcp_server/
+# Keep qualification of the actual dispatcher in the late code-only layer.
+COPY --chmod=0444 examples/mcp_server/candidate_verifier.py examples/mcp_server/registered_source_clone.py examples/mcp_server/git_trust.py examples/mcp_server/tool_results.py ./examples/mcp_server/

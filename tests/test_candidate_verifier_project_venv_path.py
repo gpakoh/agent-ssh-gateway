@@ -271,6 +271,77 @@ def test_locked_ruff_candidate_refuses_other_checks(checks):
     assert not verifier._locked_ruff_checks_compatible("verifier:latest", ["ruff check app"])
 
 
+@pytest.mark.parametrize("command", [
+    "pytest -q tests/test_build_info.py",
+    "uv run --extra dev pytest -q -p no:cacheprovider tests/test_build_info.py tests/test_circuit_breaker.py",
+    "mypy --no-incremental app/build_info.py app/circuit_breaker.py",
+    "uv run --frozen --extra dev mypy app/circuit_breaker.py",
+])
+def test_private_overlay_initial_scope(command):
+    image = "sha256:" + "a" * 64
+    assert verifier._private_overlay_checks_compatible(image, [command])
+    assert not verifier._private_overlay_checks_compatible("verifier:latest", [command])
+    for other in ("pytest", "pytest tests", "pytest -q tests/test_other.py",
+                  "ruff check app", "mypy app", "pytest --help", "pytest -p other tests/test_build_info.py",
+                  "pytest tests/test_build_info.py; true", "uv run pytest tests/test_build_info.py"):
+        assert not verifier._private_overlay_checks_compatible(image, [command, other])
+
+
+@pytest.mark.parametrize("status,check_rc", [(0, 0), (0, 1), (3, 0), (90, 0), (91, 0)])
+def test_private_overlay_single_dispatch_and_failure_contract(tmp_path, monkeypatch, status, check_rc):
+    repo, sha = _committed_repo(tmp_path, dev_extra=True)
+    marker = tmp_path / "calls"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    artifact = tmp_path / "installed"
+    artifact.mkdir()
+    helper = fake_bin / "bootstrap"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f'echo "admit:$1" >> {shlex.quote(str(marker))}\n'
+        '[ "$1" = "--private-overlay" ] || exit 99\n'
+        + ('mkdir -p "$2/.venv/bin"\n' if status in {0, 91} else "")
+        + ('echo changed > "$2/file.txt"\n' if status == 91 else "")
+        + f"exit {0 if status == 91 else status}\n"
+    )
+    helper.chmod(0o755)
+    uv = fake_bin / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        f'echo "$1" >> {shlex.quote(str(marker))}\n'
+        'if [ "$1" = sync ]; then mkdir -p .venv/bin; exit 0; fi\n'
+        'printf "nosync=%s offline=%s\\n" "$UV_NO_SYNC" "$UV_OFFLINE"\n'
+        f"exit {check_rc}\n"
+    )
+    uv.chmod(0o755)
+    monkeypatch.setattr(verifier, "_PRIVATE_OVERLAY_ARTIFACT", str(artifact))
+    monkeypatch.setattr(verifier, "_WHEELHOUSE_HELPER", str(helper))
+    monkeypatch.setattr(verifier, "_WHEELHOUSE_COMMAND", str(helper))
+    command = "uv run --extra dev pytest -q tests/test_build_info.py"
+    script = build_candidate_verifier_script(
+        staging_root=repo, expected_sha=sha, required_checks=[command],
+        run_id="a" * 32, verifier_image="sha256:" + "a" * 64,
+    ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(repo))}", 1)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
+    env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                            check=False, timeout=35, env=env)
+    if status == 0:
+        assert result.returncode == (83 if check_rc else 0), result.stdout + result.stderr
+        assert marker.read_text().splitlines()[:2] == ["admit:--private-overlay", "run"]
+        assert "MCP_VERIFY_DEPENDENCY_BOOTSTRAP=private_overlay" in result.stdout
+        assert "nosync=1 offline=1" in _check_receipt(result.stdout)["stdout_tail"]
+        assert _check_receipt(result.stdout)["exit_code"] == check_rc
+    elif status == 3:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert marker.read_text().splitlines()[:3] == ["admit:--private-overlay", "sync", "run"]
+        assert "nosync= offline=" in _check_receipt(result.stdout)["stdout_tail"]
+    else:
+        assert result.returncode == 82
+        assert result.stdout.strip() == "MCP_VERIFY_ENV_STAGE=private_overlay"
+        assert marker.read_text().splitlines() == ["admit:--private-overlay"]
+
+
 def test_uv_bootstrap_without_real_venv_fails_before_checks(tmp_path: Path) -> None:
     repo, sha = _committed_repo(tmp_path, dev_extra=True)
     fake_bin = tmp_path / "fake-bin"
