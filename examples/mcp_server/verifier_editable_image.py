@@ -2,7 +2,8 @@
 
 Only the trusted image's code and wheel artifacts are reused. The checked
 project is built and installed in private disposable scratch, never in the
-shared artifact. This module is not yet a production candidate dispatcher.
+shared artifact. The isolated candidate entrypoint admits only an exact
+baked graph selected by the independently pinned verifier image.
 """
 
 from __future__ import annotations
@@ -297,14 +298,15 @@ def _write_overlay_launchers(
 
 
 def install_private_overlay(
-    project: Path, scratch: Path, *, base: str, build_root: Path = BUILD_ROOT,
+    project: Path, scratch: Path, *, base: str, root: Path = image.ROOT,
+    build_root: Path = BUILD_ROOT,
 ) -> tuple[str, dict[str, str], Path, Path, bytes]:
     """Qualify a minimal editable venv over the admitted immutable graph.
 
     Install only the local editable project's metadata in disposable scratch,
     before exposing shared site-packages. Preserve the actual Python package
     metadata and source binding, without sharing writable installation state.
-    No production admission is implied by this qualification helper.
+    Candidate dispatch must first admit the baked inputs and image receipt.
     """
     if os.geteuid() == 0:
         raise ValueError("private overlay requires nonroot")
@@ -321,7 +323,7 @@ def install_private_overlay(
                 or owner.st_uid != os.geteuid() or owner.st_mode & forbidden):
             raise ValueError("private overlay scratch must be private")
     version = _build_metadata(project)
-    runtime_key, runtime, content = image.observe_installed_runtime(base, project=project)
+    runtime_key, runtime, content = image.observe_installed_runtime(base, project=project, root=root)
     key = private_overlay_key(runtime_key, read_build_artifact(build_root))
     home = scratch / "overlay-home"
     home.mkdir(mode=0o700)
@@ -454,7 +456,7 @@ _BOOTSTRAP_ERRORS = (
     OSError, ValueError, TypeError, KeyError, AttributeError,
     subprocess.SubprocessError, RecursionError,
 )
-_BOOTSTRAP_STAGES = {"image_inputs", "artifact_receipt", "offline_install", "unknown"}
+_BOOTSTRAP_STAGES = {"image_inputs", "artifact_receipt", "offline_install", "private_overlay", "unknown"}
 # Only exact, reviewed constant messages can refine CI diagnostics. Never
 # render arbitrary exceptions, paths, command arguments or installer output.
 _BOOTSTRAP_REASONS = {
@@ -532,7 +534,7 @@ def _read_baked_base_reference(qualifier: Path) -> str:
 
 def bootstrap_candidate_environment(
     project: Path, *, qualifier: Path = QUALIFIER_ROOT,
-    root: Path = image.ROOT, build_root: Path = BUILD_ROOT,
+    root: Path = image.ROOT, build_root: Path = BUILD_ROOT, private_overlay: bool = False,
 ) -> tuple[str, dict[str, str]]:
     """Admit one exact graph in the trusted disposable candidate verifier.
 
@@ -577,20 +579,30 @@ def bootstrap_candidate_environment(
         base = _read_baked_base_reference(qualifier)
         if image._base_digest(base) != record["identity"]["base_image_sha256"]:
             raise ValueError("baked base reference disagrees with receipt")
-    with _bootstrap_stage("offline_install"):
-        key, env = install_project_environment(
-            project, project / ".venv", project.parent, base=base, install_project=True,
-            root=root, build_root=build_root,
-        )
+    if private_overlay:
+        with _bootstrap_stage("private_overlay"):
+            key, env, _runtime, _site, _content = install_private_overlay(
+                project, project.parent, base=base, root=root, build_root=build_root,
+            )
+    else:
+        with _bootstrap_stage("offline_install"):
+            key, env = install_project_environment(
+                project, project / ".venv", project.parent, base=base, install_project=True,
+                root=root, build_root=build_root,
+            )
     env.update(UV_NO_SYNC="1", UV_OFFLINE="1", UV_NO_CACHE="1", UV_NO_CONFIG="1")
     return key, env
 
 
 def candidate_bootstrap_main(argv: list[str]) -> int:
-    if len(argv) != 1:
+    overlay = len(argv) == 2 and argv[0] == "--private-overlay"
+    if not overlay and len(argv) != 1:
         return 90
     try:
-        key, _env = bootstrap_candidate_environment(Path(argv[0]))
+        if overlay:
+            key, _env = bootstrap_candidate_environment(Path(argv[1]), private_overlay=True)
+        else:
+            key, _env = bootstrap_candidate_environment(Path(argv[0]))
     except GraphNotAdmitted:
         return 3
     except CandidateBootstrapFailure as exc:
@@ -601,7 +613,8 @@ def candidate_bootstrap_main(argv: list[str]) -> int:
     except _BOOTSTRAP_ERRORS:
         print("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown", file=sys.stderr)
         return 90
-    print(f"WHEELHOUSE_CANDIDATE_BOOTSTRAP key={key}")
+    marker = "PRIVATE_OVERLAY_CANDIDATE_BOOTSTRAP" if overlay else "WHEELHOUSE_CANDIDATE_BOOTSTRAP"
+    print(f"{marker} key={key}")
     return 0
 
 
@@ -794,6 +807,68 @@ def qualify_private_overlay(stream: BinaryIO, base: str) -> None:
               "copied_dependency_envs=0 editable_import=verified runtime_graph=exact")
 
 
+def qualify_candidate_overlay(stream: BinaryIO, base: str, verifier_image: str) -> None:
+    """Exercise the actual candidate script and its receipt parser in the pinned image."""
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", verifier_image):
+        raise ValueError("qualification requires exact verifier image ID")
+    if _read_baked_base_reference(QUALIFIER_ROOT) != base:
+        raise ValueError("qualification base mismatch")
+    # The production dispatcher imports its shared result sanitizer using
+    # the MCP module directory. This is the same trusted image-owned code.
+    sys.path.insert(0, str(QUALIFIER_ROOT / "examples/mcp_server"))
+    from examples.mcp_server import candidate_verifier as verifier
+
+    with tempfile.TemporaryDirectory(prefix="image-dispatch-qualify-") as raw:
+        scratch = Path(raw)
+        project = scratch / "source"
+        before = extract_source(stream, project)
+        home = scratch / "home"
+        home.mkdir(mode=0o700)
+        env = {
+            "PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_CACHE_HOME": str(home),
+            "TMPDIR": str(scratch), "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        # The fixture commit binds the exact archived subset, not the full
+        # upstream Git tree. The verifier performs its normal disposable clone.
+        subprocess.run(["git", "init", "-q", str(project)], env=env, check=True, timeout=30)
+        subprocess.run(["git", "-C", str(project), "add", "."], env=env, check=True, timeout=30)
+        subprocess.run(["git", "-C", str(project), "-c", "user.name=Verifier",
+                        "-c", "user.email=verifier@example.invalid", "commit", "-qm", "source"],
+                       env=env, check=True, timeout=30)
+        sha = subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"],
+                                      env=env, text=True, timeout=30).strip()
+        checks = ["uv run --extra dev pytest -q -p no:cacheprovider " + " ".join(TESTS),
+                  "mypy --no-incremental " + " ".join(TYPE_TARGETS)]
+        run_id = "a" * 32
+        script = verifier.build_candidate_verifier_script(
+            staging_root=project, expected_sha=sha, required_checks=checks,
+            run_id=run_id, verifier_image=verifier_image,
+        ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(project))}", 1)
+        result = subprocess.run(["/bin/sh"], input=script, env=env, cwd=scratch,
+                                text=True, capture_output=True, timeout=300, check=False)
+        if result.returncode != 0:
+            stages = re.findall(r"^MCP_VERIFY_ENV_STAGE=([a-z_]+)$", result.stdout, re.MULTILINE)
+            print(f"PRIVATE_OVERLAY_DISPATCH_FAILED exit={result.returncode} stages={stages}")
+            raise ValueError("candidate overlay dispatcher failed")
+        if result.stdout.splitlines().count("MCP_VERIFY_DEPENDENCY_BOOTSTRAP=private_overlay") != 1:
+            raise ValueError("candidate overlay dispatcher did not admit shared runtime")
+        receipts = verifier._parse_check_receipts(
+            result.stdout, run_id=run_id, verifier_image=verifier_image, required_checks=checks,
+        )
+        if (any(row["exit_code"] != 0 for row in receipts)
+                or "28 passed" not in receipts[0]["stdout_tail"]
+                or "Success: no issues" not in receipts[1]["stdout_tail"]
+                or receipts[0]["primary_tool"]["path"] != str(image.UV)
+                or not receipts[1]["primary_tool"]["path"].endswith("/repo/.venv/bin/mypy")):
+            raise ValueError("candidate overlay check evidence mismatch")
+        _source_unchanged(project, before)
+        if (project / ".venv").exists():
+            raise ValueError("candidate overlay dispatcher changed staged source")
+        print("PRIVATE_OVERLAY_DISPATCH_PASS receipts=2 pytest_passed=28 mypy=passed "
+              "bootstrap=private_overlay staged_source=unchanged")
+
+
 def qualify_editable(stream: BinaryIO, base: str) -> None:
     with tempfile.TemporaryDirectory(prefix="image-editable-qualify-") as raw:
         scratch = Path(raw)
@@ -812,6 +887,9 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "private-overlay":
         qualify_private_overlay(sys.stdin.buffer, sys.argv[2])
+        raise SystemExit(0)
+    if len(sys.argv) == 4 and sys.argv[1] == "candidate-overlay":
+        qualify_candidate_overlay(sys.stdin.buffer, sys.argv[2], sys.argv[3])
         raise SystemExit(0)
     if len(sys.argv) != 2:
         raise SystemExit("usage: verifier_editable_image [installed-runtime|private-overlay] BASE_REFERENCE < trusted-source.tar")

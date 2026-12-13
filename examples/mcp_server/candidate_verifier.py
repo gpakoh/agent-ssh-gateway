@@ -74,7 +74,7 @@ _MCP_VERIFY_CHECK_RE = re.compile(r"^MCP_VERIFY_CHECK=(\d+)$", re.MULTILINE)
 _MCP_VERIFY_ENV_STAGE_RE = re.compile(r"^MCP_VERIFY_ENV_STAGE=([a-z_]+)$", re.MULTILINE)
 _BOOTSTRAP_STAGES = frozenset({
     "python_missing", "metadata_invalid", "uv_missing", "uv_sync", "venv_missing",
-    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse", "locked_ruff",
+    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse", "locked_ruff", "private_overlay",
 })
 
 _MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX = "MCP_VERIFY_REQUIREMENTS_FAILURE="
@@ -929,6 +929,7 @@ def _structured_verifier_failure(
 # helper. It is not selected by candidate code or a required-check command.
 _WHEELHOUSE_HELPER = "/opt/mcp-wheelhouse-qualifier/examples/mcp_server/verifier_editable_image.py"
 _WHEELHOUSE_ARTIFACT = "/opt/mcp-verifier/wheelhouse"
+_PRIVATE_OVERLAY_ARTIFACT = "/opt/mcp-verifier/installed-runtime"
 _WHEELHOUSE_COMMAND = "/usr/bin/python3 -I -S -B -c " + shlex.quote(
     "import sys; sys.path.insert(0, '/opt/mcp-wheelhouse-qualifier'); "
     "from examples.mcp_server.verifier_editable_image import candidate_bootstrap_main; "
@@ -965,6 +966,43 @@ def _wheelhouse_checks_compatible(image: str, checks: list[str]) -> bool:
         re.fullmatch(r"(?:[A-Za-z0-9_./:-]+@)?sha256:[0-9a-f]{64}", image)
         and checks and all(_WHEELHOUSE_CHECK.fullmatch(check) for check in checks)
     )
+
+
+def _private_overlay_checks_compatible(image: str, checks: list[str]) -> bool:
+    # First admission scope is the actual qualified Gateway source subset.
+    # Other tools and unqualified tests may depend on additional installed
+    # console scripts, so preserve the existing full environment for them.
+    if not _wheelhouse_checks_compatible(image, checks):
+        return False
+    for check in checks:
+        args = check.split(" ")
+        if args[:4] == ["uv", "run", "--extra", "dev"]:
+            args = args[4:]
+        elif args[:5] == ["uv", "run", "--frozen", "--extra", "dev"]:
+            args = args[5:]
+        if not args:
+            return False
+        tool, *args = args
+        if tool == "pytest":
+            targets = {"tests/test_build_info.py", "tests/test_circuit_breaker.py"}
+            options = {"-q", "-v", "-vv", "-x"}
+        elif tool == "mypy":
+            targets = {"app/build_info.py", "app/circuit_breaker.py"}
+            options = {"--no-incremental"}
+        else:
+            return False
+        selected = set()
+        while args:
+            arg = args.pop(0)
+            if tool == "pytest" and arg == "-p" and args and args[0] == "no:cacheprovider":
+                args.pop(0)
+            elif arg in targets:
+                selected.add(arg)
+            elif arg not in options:
+                return False
+        if not selected:
+            return False
+    return True
 
 
 def build_candidate_verifier_script(
@@ -1021,6 +1059,24 @@ def build_candidate_verifier_script(
             '      echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82',
             '    fi',
         ]
+    if _private_overlay_checks_compatible(verifier_image, required_checks):
+        # The operator-selected immutable image opts in by containing the
+        # installed artifact. An old image without it retains its behavior.
+        wheelhouse_bootstrap = [
+            f'    if [ -e {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] || [ -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ]; then',
+            '      WHEELHOUSE_MODE=private_overlay',
+            f'      [ -d {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ ! -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ -f {_q(_WHEELHOUSE_HELPER)} ] && [ ! -L {_q(_WHEELHOUSE_HELPER)} ] || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+            f'      {_WHEELHOUSE_COMMAND} --private-overlay "$VERIFY_ROOT/repo" >/dev/null 2>&1',
+            '      OVERLAY_RC=$?',
+            '      case "$OVERLAY_RC" in',
+            '        0) WHEELHOUSE_USED=1; export UV_NO_SYNC=1 UV_OFFLINE=1 UV_NO_CACHE=1 UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never ;;',
+            '        3) ;;',
+            '        *) echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82 ;;',
+            '      esac',
+            '    else',
+            *wheelhouse_bootstrap,
+            '    fi',
+        ]
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -1067,12 +1123,13 @@ def build_candidate_verifier_script(
         '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=locked_ruff',
         '    else',
         '    WHEELHOUSE_USED=0',
+        '    WHEELHOUSE_MODE=wheelhouse',
         *wheelhouse_bootstrap,
         '    if [ "$WHEELHOUSE_USED" = "0" ]; then',
         '      (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv sync --frozen --extra dev) >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_sync; exit 82; }',
         '    else',
-        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82; }',
-        '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=wheelhouse',
+        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo "MCP_VERIFY_ENV_STAGE=$WHEELHOUSE_MODE"; exit 82; }',
+        '      echo "MCP_VERIFY_DEPENDENCY_BOOTSTRAP=$WHEELHOUSE_MODE"',
         '    fi',
         '    [ -d "$VERIFY_ROOT/repo/.venv/bin" ] && [ ! -L "$VERIFY_ROOT/repo/.venv" ] && [ ! -L "$VERIFY_ROOT/repo/.venv/bin" ] || { echo MCP_VERIFY_ENV_STAGE=venv_missing; exit 82; }',
         '    MCP_CHECK_PATH="$VERIFY_ROOT/repo/.venv/bin:$MCP_TRUSTED_PATH"',

@@ -581,11 +581,41 @@ def test_private_overlay_refuses_entrypoint_drift(tmp_path, monkeypatch):
     assert not (tmp_path / "private").exists()
 
 
+@pytest.mark.parametrize("outcome", ["match", "mismatch", "corrupt"])
+def test_private_overlay_candidate_entrypoint_is_fail_closed(tmp_path, monkeypatch, capsys, outcome):
+    calls = []
+
+    def bootstrap(project, *, private_overlay):
+        calls.append(project)
+        assert private_overlay
+        if outcome == "mismatch":
+            raise editable.GraphNotAdmitted("graph mismatch")
+        if outcome == "corrupt":
+            raise editable.CandidateBootstrapFailure("private_overlay") from ValueError("private diagnostic")
+        return "a" * 64, {"UV_NO_SYNC": "1"}
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", bootstrap)
+    assert editable.candidate_bootstrap_main(["--private-overlay", str(tmp_path)]) == {
+        "match": 0, "mismatch": 3, "corrupt": 90,
+    }[outcome]
+    assert calls == [tmp_path]
+    captured = capsys.readouterr()
+    if outcome == "match":
+        assert captured.out == "PRIVATE_OVERLAY_CANDIDATE_BOOTSTRAP key=" + "a" * 64 + "\n"
+    else:
+        assert captured.out == ""
+    if outcome == "corrupt":
+        assert captured.err == "WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=private_overlay reason=unknown\n"
+
+
 def test_private_overlay_workflow_reuses_same_image_without_new_pool():
     data = yaml.safe_load((ROOT / ".github/workflows/verifier-wheelhouse.yml").read_text())
     script = data["jobs"]["qualify-wheelhouse"]["steps"][1]["run"]
     assert 'private-overlay "$base"' in script
+    assert 'candidate-overlay "$base" "$image"' in script
     assert "PRIVATE_OVERLAY_CONSUMER_PASS" in script
+    dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
+    assert dockerfile.index("publish-installed") < dockerfile.index("COPY --chmod=0444 examples/mcp_server/candidate_verifier.py")
     assert script.index("PRIVATE_OVERLAY_CONSUMER_PASS") < script.index("WHEELHOUSE_IMAGE_QUALIFICATION_PASS")
     assert "--network none --read-only --cap-drop ALL" in script
     assert script.count("for consumer in 1 2; do") == 2

@@ -86,9 +86,13 @@ jobs:
                 installed-runtime "$base"
             echo "INSTALLED_RUNTIME_CONSUMER_PASS index=$consumer image=$image source=$GITHUB_SHA"
           done
-          # Preserve the editable project's actual metadata in a small private
-          # overlay, not a second copy of the immutable dependency graph.
+          # One direct private-overlay measurement and one actual generated
+          # candidate verifier execution in independent containers.
           for consumer in 1 2; do
+            mode=(private-overlay "$base")
+            if [ "$consumer" = 2 ]; then
+              mode=(candidate-overlay "$base" "$image")
+            fi
             git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
               tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
               docker run --rm -i --network none --read-only --cap-drop ALL \
@@ -96,7 +100,7 @@ jobs:
                 --memory 2g --cpus 2 --pids-limit 256 \
                 --tmpfs /tmp:rw,nosuid,nodev,exec,size=512m,mode=1777 \
                 --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image \
-                private-overlay "$base"
+                "${mode[@]}"
             echo "PRIVATE_OVERLAY_CONSUMER_PASS index=$consumer image=$image source=$GITHUB_SHA"
           done
           echo "WHEELHOUSE_IMAGE_QUALIFICATION_PASS image=$image source=$GITHUB_SHA"
