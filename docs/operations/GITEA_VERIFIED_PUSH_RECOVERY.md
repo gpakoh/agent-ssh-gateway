@@ -282,8 +282,21 @@ pins nor `--attest-continuity`. The output
 do not infer a never-dispatched operation, replace its original receipt,
 select a new key, or treat a matching result as a recovery approval.
 Retain it with the original caller-bound snapshots for independent
-adjudication under the same recovery gate. If the original base moved,
-the mode refuses rather than substituting the current base.
+adjudication under the same recovery gate. By default, if the original base
+moved, the mode refuses rather than substituting the current base.
+
+For explicit current-state observation after the default branch advances,
+add `--observed-base-sha <exact-current-default-SHA>` to `--first-ref`.
+Keep the original `--previous` and normalized contract unchanged. The new
+mode requires the pinned current default to descend from the original base,
+checks all literal allowed paths against the complete net tree diff (including
+parent/child overlaps, renames as delete/add, mode and submodule changes),
+and repeats the absence observation. Unknown, nonliteral or empty scope,
+diverged history, relevant changes, external object references or drift refuse.
+It reports `observed_base_sha`, `base_advanced`, `scope_unchanged` and a digest
+of changed paths; this is not mergeability, a CI result, or historical
+continuity. It does not rebase or change the candidate or its receipt.
+All existing approval requirements and no-replay flags remain unchanged.
 
 For joint authorized-host collection replace `--remote-only` with
 `--collect-pins --journal-root "$PRIVATE_JOURNAL_ROOT"`. Never mount

@@ -569,6 +569,88 @@ def test_first_ref_observation_refuses_unsafe_or_changed_evidence(first_ref, mon
         recovery.observe_first_ref_absence(**args)
 
 
+def _advance_default(args, *, changed_path="unrelated.py", parent=True):
+    repo = args["repo"]
+    blob = _git(repo, "hash-object", "-w", "--stdin", data=b"new bytes\n")
+    old_tree = _git(repo, "ls-tree", args["previous"])
+    entries = [line for line in old_tree.splitlines() if not line.endswith("\t" + changed_path)]
+    entries.append(f"100644 blob {blob}\t{changed_path}")
+    tree = _git(repo, "mktree", data=("\n".join(entries) + "\n").encode())
+    parents = ["-p", args["previous"]] if parent else []
+    advanced = _git(repo, "commit-tree", tree, *parents, "-m", "advanced")
+    _git(repo, "update-ref", args["base_ref"], advanced)
+    return advanced
+
+
+def test_first_ref_advanced_base_is_observation_not_recovery(first_ref):
+    advanced = _advance_default(first_ref)
+    result = recovery.observe_first_ref_absence(**first_ref, observed_base_sha=advanced)
+    assert result["expected_base_sha"] == first_ref["previous"]
+    assert result["observed_base_sha"] == advanced
+    assert result["base_advanced"] is True
+    assert result["scope_unchanged"] is True
+    assert result["historical_continuity_attested"] is False
+    assert result["authorizes_mutation"] is False
+    assert result["replay_allowed"] is False
+
+
+@pytest.mark.parametrize("damage", ["overlap", "diverged", "wrong_pin", "empty_scope",
+                                    "pathspec", "ref_present", "reflog_present", "lock"])
+def test_first_ref_advanced_base_refuses_unsafe_evidence(first_ref, damage):
+    args = first_ref
+    repo = args["repo"]
+    advanced = _advance_default(args, changed_path="writer.py" if damage == "overlap"
+                                else "unrelated.py", parent=damage != "diverged")
+    if damage == "wrong_pin":
+        advanced = args["previous"]
+    elif damage in {"empty_scope", "pathspec"}:
+        contract = json.loads(args["contract_json"])
+        contract[6] = [] if damage == "empty_scope" else [":(glob)**"]
+        args["contract_json"] = json.dumps(contract)
+    elif damage == "ref_present":
+        _git(repo, "update-ref", "refs/heads/" + args["branch"], args["previous"])
+    elif damage in {"reflog_present", "lock"}:
+        path = repo / (("logs/" if damage == "reflog_present" else "")
+                       + "refs/heads/" + args["branch"] + (".lock" if damage == "lock" else ""))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with pytest.raises((recovery.RecoveryRefused, OSError, subprocess.SubprocessError)):
+        recovery.observe_first_ref_absence(**args, observed_base_sha=advanced)
+
+
+@pytest.mark.parametrize("changed_path,scope", [
+    (" leading.py", " leading.py"),
+    ("parent", "parent/file.py"),
+    ("writer.py", "writer.py/child"),
+])
+def test_advanced_base_literal_path_conflicts(first_ref, changed_path, scope):
+    advanced = _advance_default(first_ref, changed_path=changed_path)
+    contract = json.loads(first_ref["contract_json"])
+    contract[6] = [scope]
+    first_ref["contract_json"] = json.dumps(contract)
+    with pytest.raises(recovery.RecoveryRefused, match="advanced_base_scope_changed"):
+        recovery.observe_first_ref_absence(**first_ref, observed_base_sha=advanced)
+
+
+def test_advanced_base_cli_explicit_pin_and_unchanged_original_contract(first_ref, monkeypatch, capsys):
+    advanced = _advance_default(first_ref)
+    argv = ["verified_push_pre_dispatch_recovery.py", "--first-ref", "--observed-base-sha", advanced]
+    for key, value in first_ref.items():
+        argv.extend(["--" + key.replace("_", "-"), str(value)])
+    monkeypatch.setattr("sys.argv", argv)
+    assert recovery.main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    contract = json.loads(first_ref["contract_json"])
+    assert payload["contract_sha256"] == hashlib.sha256(
+        json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert payload["observed_base_sha"] == advanced
+    assert payload["authorizes_mutation"] is False
+    assert payload["replay_allowed"] is False
+    monkeypatch.setattr("sys.argv", [*argv, "--attest-continuity"])
+    assert recovery.main() == 2
+
+
 @pytest.mark.parametrize("extra", [[], ["--attest-continuity"], ["--lock-inode", "1"]])
 def test_first_ref_cli_does_not_accept_historical_attestation(first_ref, monkeypatch, capsys, extra):
     argv = ["verified_push_pre_dispatch_recovery.py", "--first-ref", *extra]
