@@ -40,6 +40,8 @@ ROOT = Path("/opt/mcp-verifier/wheelhouse")
 UV = Path("/usr/bin/uv")
 PYTHON = Path("/usr/bin/python3")
 SCHEMA = "gateway-wheelhouse-image-v1"
+INSTALLED_ROOT = Path("/opt/mcp-verifier/installed-runtime")
+INSTALLED_SCHEMA = "gateway-installed-dependency-runtime-v1"
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _BASE = re.compile(r"192\.168\.1\.103:3005/gpakoh/ssh-gateway-sshd@sha256:([0-9a-f]{64})\Z")
 
@@ -276,6 +278,126 @@ def load_image(root: Path, base: str) -> tuple[WheelhouseIdentity, str, bytes]:
     return identity, record["key"], content
 
 
+def installed_runtime_key(graph_key: str) -> str:
+    if not _SHA.fullmatch(graph_key):
+        raise ValueError("invalid graph key")
+    return _sha(_canonical({"schema": INSTALLED_SCHEMA, "graph_key": graph_key,
+                            "mode": "dependency-only"}))
+
+
+def installed_runtime_receipt(graph_key: str) -> dict[str, str]:
+    return {"schema": INSTALLED_SCHEMA, "graph_key": graph_key,
+            "key": installed_runtime_key(graph_key), "mode": "dependency-only"}
+
+
+def validate_installed_runtime_receipt(record: object, graph_key: str) -> str:
+    expected = installed_runtime_receipt(graph_key)
+    if record != expected:
+        raise ValueError("installed runtime receipt mismatch")
+    return expected["key"]
+
+
+def _check_installed_graph(destination: Path, content: bytes, scratch: Path) -> None:
+    python = destination / "bin/python3"
+    if python.resolve(strict=True) != PYTHON.resolve(strict=True):
+        raise ValueError("installed runtime interpreter mismatch")
+    env = {"PATH": os.defpath, "HOME": str(scratch), "NO_COLOR": "1"}
+    result = subprocess.check_output(
+        [str(python), "-I", "-B", "-c",
+         "import importlib.metadata as m,json,re,site,sys;"
+         "print(json.dumps([sys.prefix,site.ENABLE_USER_SITE,"
+         "sorted(re.sub(r'[-_.]+','-',d.metadata['Name']).lower()"
+         "+'=='+d.version for d in m.distributions())]))"],
+        cwd=scratch, env=env, timeout=30,
+    )
+    expected = sorted(line.split(b" --hash=", 1)[0].decode("ascii") for line in content.splitlines())
+    if json.loads(result) != [str(destination), False, expected]:
+        raise ValueError("installed runtime distribution mismatch")
+
+
+def publish_installed_runtime(base: str) -> None:
+    """One installation at its final path, inside a disposable image build.
+
+    Docker publishes the layer only on success. Never run this producer on a
+    live verifier or move the venv (its entry-point shebangs bind its path).
+    """
+    if os.geteuid() != 0:
+        raise ValueError("installed runtime producer requires root")
+    identity, graph_key, content = load_image(ROOT, base)
+    runtime = INSTALLED_ROOT
+    if runtime.exists() or runtime.is_symlink():
+        raise ValueError("installed runtime already exists")
+    runtime.mkdir(mode=0o755)
+    destination = runtime / "venv"
+    with tempfile.TemporaryDirectory(prefix="image-installed-runtime-") as raw:
+        scratch = Path(raw)
+        env = {
+            "PATH": os.defpath, "HOME": str(scratch), "XDG_CACHE_HOME": str(scratch),
+            "UV_CACHE_DIR": str(scratch / "cache"), "UV_OFFLINE": "1",
+            "UV_PYTHON_DOWNLOADS": "never", "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        plan = build_offline_install_plan(
+            uv=UV, python=PYTHON, wheelhouse=ROOT / "wheels", destination=destination,
+            content=content, identity=identity, expected_key=graph_key,
+        )
+        subprocess.run(plan.create_argv, cwd=scratch, env=env, check=True, timeout=60)
+        subprocess.run(plan.install_argv, cwd=scratch, input=plan.requirements,
+                       env=env, check=True, timeout=120)
+        _check_installed_graph(destination, content, scratch)
+        subprocess.run([str(UV), "pip", "check", "--offline", "--no-cache",
+                        "--no-config", "--python", str(destination / "bin/python3")],
+                       cwd=scratch, env=env, check=True, timeout=30)
+        if (scratch / "cache").exists():
+            raise ValueError("installed runtime producer created cache")
+    # Generated files are root-owned; never follow venv symlinks while
+    # sealing. The final OCI root is additionally mounted kernel read-only.
+    for path in [*destination.rglob("*"), destination]:
+        entry = path.lstat()
+        if entry.st_uid != 0:
+            raise ValueError("unexpected installed runtime owner")
+        if stat.S_ISLNK(entry.st_mode):
+            continue
+        if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)):
+            raise ValueError("unexpected installed runtime entry")
+        path.chmod(stat.S_IMODE(entry.st_mode) & ~0o222)
+    receipt = installed_runtime_receipt(graph_key)
+    (runtime / "receipt.json").write_bytes(_canonical(receipt))
+    (runtime / "receipt.json").chmod(0o444)
+    runtime.chmod(0o555)
+    allocated = sum(p.lstat().st_blocks * 512 for p in (destination, *destination.rglob("*")))
+    print(f"INSTALLED_RUNTIME_PUBLISHED key={receipt['key']} graph_key={graph_key} "
+          f"allocated_bytes={allocated} installations=1")
+
+
+def observe_installed_runtime(
+    base: str, *, project: Path | None = None, root: Path = ROOT, runtime: Path = INSTALLED_ROOT,
+) -> tuple[str, Path, bytes]:
+    """Admit an already installed immutable graph; never install on a miss."""
+    if os.geteuid() == 0:
+        raise ValueError("installed runtime consumer requires nonroot")
+    if not all(os.statvfs(path).f_flag & os.ST_RDONLY for path in (root, runtime, PYTHON)):
+        raise ValueError("installed runtime consumer requires read-only image mounts")
+    _trusted(runtime, directory=True)
+    if {p.name for p in runtime.iterdir()} != {"receipt.json", "venv"}:
+        raise ValueError("unexpected installed runtime entries")
+    _trusted(runtime / "receipt.json")
+    _trusted(runtime / "venv", directory=True)
+    _trusted(runtime / "venv" / "bin", directory=True)
+    _trusted(runtime / "venv" / "pyvenv.cfg")
+    if not 0 < (runtime / "receipt.json").stat().st_size <= 4096:
+        raise ValueError("installed runtime receipt size")
+    identity, graph_key, content = load_image(root, base)
+    receipt = json.loads((root / "receipt.json").read_bytes())
+    if project is None or _inputs(project) != (identity.effective_inputs_sha256, receipt["lock_sha256"]):
+        raise ValueError("installed runtime source graph mismatch")
+    key = validate_installed_runtime_receipt(
+        json.loads((runtime / "receipt.json").read_bytes()), graph_key,
+    )
+    with tempfile.TemporaryDirectory(prefix="installed-runtime-observe-") as raw:
+        _check_installed_graph(runtime / "venv", content, Path(raw))
+    return key, runtime / "venv", content
+
+
 def qualify(project: Path, base: str, root: Path = ROOT) -> None:
     """Actual offline installs and checks in a disposable non-root image run."""
     if os.geteuid() == 0:
@@ -360,6 +482,9 @@ def qualify(project: Path, base: str, root: Path = ROOT) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "publish-installed":
+        publish_installed_runtime(sys.argv[2])
+        raise SystemExit(0)
     if len(sys.argv) != 4 or sys.argv[1] not in {"publish", "qualify"}:
         raise SystemExit("usage: verifier_wheelhouse_image publish|qualify PROJECT BASE_REFERENCE")
     if sys.argv[1] == "publish":
