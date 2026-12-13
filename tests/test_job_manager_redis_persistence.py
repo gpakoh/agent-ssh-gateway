@@ -184,7 +184,7 @@ async def test_nondurable_mirror_retains_original_terminal_evidence(exit_code):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_first", [False, True])
-async def test_force_cleanup_never_replaces_durable_envelope(finish_first):
+async def test_force_cleanup_never_replaces_durable_envelope(finish_first, monkeypatch):
     import fakeredis.aioredis
 
     from app.redis_queue import RedisJobQueue
@@ -199,6 +199,16 @@ async def test_force_cleanup_never_replaces_durable_envelope(finish_first):
     async with fakeredis.aioredis.FakeRedis(decode_responses=True) as backend:
         rq._redis = backend
         jm = _make_job_manager(stream, rq)
+        parked = asyncio.Event()
+        if not finish_first:
+            # Redis reads can yield to the scheduled worker. Explicitly hold
+            # the execution boundary before its claim, rather than assuming
+            # the pending record survives an arbitrary scheduling turn.
+            async def park_before_claim(_job_id):
+                parked.set()
+                await asyncio.Future()
+
+            monkeypatch.setattr(jm, "_run_job_impl", park_before_claim)
         job_id = await jm.create_job(
             "s1", "echo fixture", owner_id="fp-a", submission_key="fixture-only"
         )
@@ -206,6 +216,8 @@ async def test_force_cleanup_never_replaces_durable_envelope(finish_first):
         assert job is not None
         if finish_first:
             await asyncio.wait_for(asyncio.shield(jm._job_tasks[job_id]), timeout=5)
+        else:
+            await asyncio.wait_for(parked.wait(), timeout=5)
         assert job.status == ("completed" if finish_first else "pending")
         key = rq._job_prefix + job_id
         before = await backend.get(key)
