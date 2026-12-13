@@ -145,6 +145,97 @@ def test_native_exact_export_and_artifact_corruption(tmp_path, monkeypatch, poli
         policy.admit(source)
 
 
+def test_native_candidate_dev_extra_is_distinct_from_all_extras(tmp_path, policy, native_image_fixture):
+    source = _source(tmp_path / "source")
+    assert policy.admit(source, dev_only=True)
+    metadata = source / "pyproject.toml"
+    lock = source / "uv.lock"
+    raw = metadata.read_text()
+    assert raw.count('  "ruff",\n') == 1
+    raw = raw.replace('  "ruff",\n', '', 1)
+    raw = raw.replace('\n[build-system]\n', '\nlint = ["ruff"]\n\n[build-system]\n', 1)
+    metadata.write_text(raw)
+    raw_lock = lock.read_text()
+    root_start = raw_lock.index('name = "agent-ssh-gateway"')
+    root_end = raw_lock.index('[[package]]', root_start)
+    root = raw_lock[root_start:root_end]
+    assert root.count('    { name = "ruff" },\n') == 1
+    root = root.replace('    { name = "ruff" },\n', '', 1)
+    root = root.replace('\n[package.metadata]\n', '\nlint = [{ name = "ruff" }]\n\n[package.metadata]\n', 1)
+    root = root.replace('{ name = "ruff", marker = "extra == \'dev\'" }',
+                        '{ name = "ruff", marker = "extra == \'lint\'" }')
+    root = root.replace('provides-extras = ["dev"]', 'provides-extras = ["dev", "lint"]')
+    lock.write_text(raw_lock[:root_start] + root + raw_lock[root_end:])
+    # The graph is still valid for all extras, but the original candidate
+    # verifier would not install Ruff when syncing just --extra dev.
+    assert policy.admit(source)
+    assert not policy.admit(source, dev_only=True)
+    assert not (source / ".venv").exists()
+
+
+def test_native_candidate_two_cold_lints_with_no_environment(tmp_path, monkeypatch, native_image_fixture):
+    from examples.mcp_server import candidate_verifier as verifier
+
+    uv, ruff, receipt = native_image_fixture
+    launcher = tmp_path / "admission.py"
+    launcher.write_text(
+        "import runpy\nfrom pathlib import Path\n"
+        f"m = runpy.run_path({str(HELPER)!r})\n"
+        "g = m['admit'].__globals__\n"
+        f"g.update(RUFF=Path({str(ruff)!r}), UV=Path({str(uv)!r}), "
+        f"RECEIPT=Path({str(receipt)!r}), _trusted=lambda path: path.stat())\n"
+        "raise SystemExit(m['main']())\n"
+    )
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_HELPER", str(launcher))
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_COMMAND",
+                        f"{shlex.quote(sys.executable)} -I -S -B {shlex.quote(str(launcher))}")
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_BIN_DIR", str(ruff.parent))
+    monkeypatch.setattr(verifier, "_WHEELHOUSE_HELPER", str(tmp_path / "no-wheelhouse"))
+    # Any unexpected normal sync must fail, not create an environment.
+    # The admission helper invokes the actual pinned uv by absolute path.
+    denied_bin = tmp_path / "denied-bin"
+    denied_bin.mkdir()
+    denied_uv = denied_bin / "uv"
+    denied_uv.write_text("#!/bin/sh\nexit 99\n")
+    denied_uv.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = str(denied_bin) + os.pathsep + env["PATH"]
+    elapsed = []
+    for index in range(2):
+        source = _source(tmp_path / f"source-{index}")
+        if index:
+            (source / "sample.py").write_text("print(undefined_name)\n")
+        (source / ".gitignore").write_text(".ruff_cache/\n.venv/\n")
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=Verifier",
+                        "-c", "user.email=verifier@example.invalid",
+                        "commit", "-qm", "source"], check=True)
+        sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        script = verifier.build_candidate_verifier_script(
+            staging_root=source, expected_sha=sha, required_checks=["ruff check sample.py"],
+            run_id="a" * 32, verifier_image="sha256:" + "a" * 64,
+        ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(source))}", 1)
+        before = time.monotonic()
+        result = subprocess.run(["sh"], input=script, env=env, text=True, capture_output=True, timeout=60)
+        elapsed.append(round((time.monotonic() - before) * 1000))
+        assert result.returncode == (83 if index else 0), (result.stdout, result.stderr)
+        assert result.stdout.count("MCP_VERIFY_DEPENDENCY_BOOTSTRAP=locked_ruff") == 1
+        import base64
+        import json
+
+        frame = next(line.split(":", 1)[1] for line in result.stdout.splitlines()
+                     if line.startswith("MCP_CHECK_RECEIPT_V1:"))
+        proof = json.loads(base64.urlsafe_b64decode(frame + "=" * (-len(frame) % 4)))
+        assert proof["exit_code"] == index
+        assert proof["command"] == "ruff check sample.py"
+        assert proof["primary_tool"]["path"] == str(ruff)
+        assert "F821" in proof["stdout_tail"] if index else "All checks passed" in proof["stdout_tail"]
+        assert not (source / ".venv").exists()
+        assert not subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"])
+    print(f"CANDIDATE_LOCKED_RUFF cold_checks_ms={elapsed} syncs=0 checks=2")
+
+
 def test_native_primary_two_cold_lints_and_no_replay(tmp_path, monkeypatch, native_image_fixture, capsys):
     uv, ruff, receipt = native_image_fixture
     base = tmp_path / "verifier"
