@@ -157,13 +157,17 @@ def _source_unchanged(project: Path, before: dict[str, str]) -> None:
 
 
 def _distribution_set(python: Path, env: dict[str, str], cwd: Path) -> list[str]:
-    return subprocess.check_output(
-        [str(python), "-I", "-c",
-         "import importlib.metadata as m,re;"
-         "print('\\n'.join(sorted(re.sub(r'[-_.]+','-',d.metadata['Name']).lower()"
+    result = subprocess.check_output(
+        [str(python), "-I", "-B", "-c",
+         "import importlib.metadata as m,json,re;"
+         "print(json.dumps(sorted(re.sub(r'[-_.]+','-',d.metadata['Name']).lower()"
          "+'=='+d.version for d in m.distributions())))"],
         cwd=cwd, env=env, timeout=30,
-    ).decode().splitlines()
+    )
+    rows = json.loads(result)
+    if not isinstance(rows, list) or not all(isinstance(row, str) and row for row in rows):
+        raise ValueError("invalid distribution observation")
+    return rows
 
 
 def _verify_editable(

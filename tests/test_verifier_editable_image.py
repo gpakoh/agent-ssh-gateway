@@ -477,6 +477,22 @@ def test_installed_qualification_runs_only_checks_with_private_source(monkeypatc
     assert "installations=0 copied_dependency_envs=0" in capsys.readouterr().out
 
 
+def test_distribution_set_actual_empty_venv_is_empty_list(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    uv = shutil.which("uv")
+    assert uv is not None
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "UV_OFFLINE": "1",
+           "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never"}
+    destination = tmp_path / "empty"
+    subprocess.run([uv, "venv", "--offline", "--no-cache", "--no-config",
+                    "--python", sys.executable, str(destination)],
+                   cwd=tmp_path, env=env, check=True, timeout=30)
+    assert editable._distribution_set(destination / "bin/python3", env, tmp_path) == []
+
+
 def test_private_overlay_key_separates_installed_graph_and_backend():
     key = editable.private_overlay_key("a" * 64, "b" * 64)
     assert len(key) == 64
