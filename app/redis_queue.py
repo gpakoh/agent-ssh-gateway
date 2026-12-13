@@ -10,7 +10,12 @@ import uuid
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 
-from .exceptions import SubmissionConflictError, SubmissionUnavailableError
+from .exceptions import (
+    JobSnapshotUnavailableError,
+    JobSnapshotUnprovenError,
+    SubmissionConflictError,
+    SubmissionUnavailableError,
+)
 from .metrics import metrics
 from .redis_compat import close_redis_client
 
@@ -1349,7 +1354,9 @@ class RedisJobQueue:
         return True
 
     async def get_job(self, job_id: str) -> dict | None:
-        """Get job by ID."""
+        """Get job by ID; distinguish unavailability from a missing key."""
+        if self._redis is None:
+            raise JobSnapshotUnavailableError("Retained job store unavailable")
         return await self._get_job(job_id)
 
     async def _get_job(self, job_id: str) -> dict | None:
@@ -1357,9 +1364,15 @@ class RedisJobQueue:
         if not self._redis:
             return None
         data = await self._redis.get(f"{self._job_prefix}{job_id}")
-        if data:
-            return json.loads(data)
-        return None
+        if data is None:
+            return None
+        try:
+            snapshot = json.loads(data)
+        except (ValueError, TypeError) as exc:
+            raise JobSnapshotUnprovenError("Invalid retained job record") from exc
+        if not isinstance(snapshot, dict):
+            raise JobSnapshotUnprovenError("Invalid retained job record")
+        return snapshot
 
     async def get_queue_stats(self) -> dict:
         """Get queue statistics."""

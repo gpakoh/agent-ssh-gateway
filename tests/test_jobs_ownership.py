@@ -102,8 +102,11 @@ class TestJobsStatusResultOwnership:
         assert result.job_id == job.job_id
 
     @pytest.mark.asyncio
-    async def test_missing_job_is_404_not_403(self, _mock_job_manager):
+    async def test_missing_job_is_404_not_403(self, _mock_job_manager, monkeypatch):
         _mock_job_manager.get_job.return_value = None
+        queue = MagicMock()
+        queue.get_job = AsyncMock(return_value=None)
+        monkeypatch.setattr(_state, "redis_queue", queue)
         with pytest.raises(HTTPException) as exc:
             await jobs_router.jobs_status("nope", _identity(OWNER_TOKEN))
         assert exc.value.status_code == 404
@@ -432,6 +435,32 @@ class TestJobsSubmissionResolutionOwnership:
         )
 
         assert result == {"job_id": "job-terminal"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ids", [{}, {"job_id": "foreign"}, {"job_id": "job-terminal", "id": "foreign"}])
+    async def test_unverified_snapshot_identity_does_not_bind_submission(
+        self, _mock_redis_queue, _mock_job_manager, ids
+    ):
+        owner_id = token_fingerprint(OWNER_TOKEN)
+        _mock_redis_queue.resolve_submission_claim.return_value = {
+            "job_id": "job-terminal",
+            "owner_id": owner_id,
+            "payload_hash": "a" * 64,
+        }
+        _mock_job_manager.get_job.return_value = None
+        _mock_redis_queue.get_job.return_value = {
+            "owner_id": owner_id,
+            "status": "completed",
+            **ids,
+        }
+
+        with pytest.raises(HTTPException) as exc:
+            await jobs_router.jobs_resolve_submission(
+                "task:project-key:task-terminal", _identity(OWNER_TOKEN)
+            )
+
+        assert exc.value.status_code == 503
+        assert exc.value.detail["code"] == "SUBMISSION_JOB_UNVERIFIED"
 
     @pytest.mark.asyncio
     async def test_unloaded_active_snapshot_does_not_prove_resolved_submission(

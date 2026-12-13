@@ -243,3 +243,53 @@ class TestJobWaitEndpoint:
         resp = client.get("/api/jobs/job-1/status", headers={"X-API-Key": "secret-42"})
         assert resp.status_code == 409
         assert resp.json()["detail"]["code"] == "JOB_SNAPSHOT_UNPROVEN"
+
+
+    @pytest.mark.parametrize(
+        "raw, expected_http, expected_code",
+        [
+            ("{", 409, "JOB_SNAPSHOT_UNPROVEN"),
+            ("null", 409, "JOB_SNAPSHOT_UNPROVEN"),
+            ("", 409, "JOB_SNAPSHOT_UNPROVEN"),
+            ("[]", 409, "JOB_SNAPSHOT_UNPROVEN"),
+            (None, 404, "JOB_NOT_FOUND"),
+        ],
+    )
+    def test_retained_snapshot_raw_redis_read(self, monkeypatch, raw, expected_http, expected_code):
+        from app import state as _app_state
+        from app.redis_queue import RedisJobQueue
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        queue = RedisJobQueue("redis://unused")
+        queue._redis = MagicMock()
+        queue._redis.get = AsyncMock(return_value=raw)
+        monkeypatch.setattr(_app_state, "redis_queue", queue)
+        headers = {"X-API-Key": "secret-42"}
+        for route in ("status", "result", "wait", "cancel"):
+            request = client.post if route == "cancel" else client.get
+            resp = request(f"/api/jobs/job-1/{route}", headers=headers)
+            assert resp.status_code == expected_http
+            assert resp.json()["detail"]["code"] == expected_code
+
+    @pytest.mark.parametrize("connected", [True, False])
+    def test_retained_snapshot_backend_failure_is_not_absence(self, monkeypatch, connected):
+        from redis.exceptions import ConnectionError
+
+        from app import state as _app_state
+        from app.redis_queue import RedisJobQueue
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        queue = RedisJobQueue("redis://unused")
+        if connected:
+            queue._redis = MagicMock()
+            queue._redis.get = AsyncMock(side_effect=ConnectionError("fixture disconnected"))
+        monkeypatch.setattr(_app_state, "redis_queue", queue)
+        headers = {"X-API-Key": "secret-42"}
+        for route in ("status", "result", "wait", "cancel"):
+            request = client.post if route == "cancel" else client.get
+            resp = request(f"/api/jobs/job-1/{route}", headers=headers)
+            assert resp.status_code == 503
+            assert resp.json()["detail"]["code"] == "JOB_SNAPSHOT_UNAVAILABLE"
+            assert "fixture disconnected" not in resp.text
