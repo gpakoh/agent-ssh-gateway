@@ -84,7 +84,9 @@ def _read(fd: int, name: str, limit: int, *, private_uid: int | None = None) -> 
     return raw, identity
 
 
-def _git(repo: Path, args: list[str], data: bytes | None = None) -> bytes:
+def _git(
+    repo: Path, args: list[str], data: bytes | None = None, *, reject_stderr: bool = False,
+) -> bytes:
     result = subprocess.run(
         ["git", "--no-replace-objects", "--git-dir=" + str(repo),
          "-c", "core.commitGraph=false", *args],
@@ -94,6 +96,7 @@ def _git(repo: Path, args: list[str], data: bytes | None = None) -> bytes:
              "GIT_TERMINAL_PROMPT": "0"},
     )
     _require(len(result.stdout) <= 65536, "git_output_budget_exhausted")
+    _require(not reject_stderr or not result.stderr, "git_observation_warning")
     return result.stdout.strip()
 
 
@@ -258,9 +261,8 @@ def observe(*, journal_root: Path, repo: Path, operation_key: str, head: str,
 def _validate_operator_target(
     *, repo: Path, operation_key: str, head: str, contract_json: str,
     previous: str, branch: str, writer_build: str, observed_build: str,
-    writer_repo: Path | None, attest_continuity: bool,
+    writer_repo: Path | None,
 ) -> tuple[Path, tuple[int, int], tuple[int, int], str]:
-    _require(attest_continuity is True, "operator_continuity_attestation_required")
     _require(bool(_KEY.fullmatch(operation_key)), "invalid_operation_key")
     _require(all(_SHA.fullmatch(x) for x in (head, previous, writer_build, observed_build)),
              "invalid_commit_identity")
@@ -298,10 +300,11 @@ def observe_remote_only(
     writer_repo: Path | None = None, attest_continuity: bool = False,
 ) -> dict[str, Any]:
     """Independent Git-side evidence; requires no private journal access."""
+    _require(attest_continuity is True, "operator_continuity_attestation_required")
     writer, target_identity, writer_identity, contract_sha = _validate_operator_target(
         repo=repo, operation_key=operation_key, head=head, contract_json=contract_json,
         previous=previous, branch=branch, writer_build=writer_build, observed_build=observed_build,
-        writer_repo=writer_repo, attest_continuity=attest_continuity,
+        writer_repo=writer_repo,
     )
     sha, count = _observe_authoritative_ref(
         repo, branch, previous, head, expected_reflog_sha256=None,
@@ -333,10 +336,11 @@ def collect_and_observe(
     exclusive lock, private record and authoritative reflog must exist;
     there is no creation, raw evidence output or recovery authorization.
     """
+    _require(attest_continuity is True, "operator_continuity_attestation_required")
     writer, target_identity, writer_identity, _ = _validate_operator_target(
         repo=repo, operation_key=operation_key, head=head, contract_json=contract_json,
         previous=previous, branch=branch, writer_build=writer_build, observed_build=observed_build,
-        writer_repo=writer_repo, attest_continuity=attest_continuity,
+        writer_repo=writer_repo,
     )
 
     name = hashlib.sha256(json.dumps(operation_key, separators=(",", ":")).encode()).hexdigest()
@@ -388,6 +392,109 @@ def collect_and_observe(
     }
 
 
+def _first_ref_absence_path(repo: Path, relative: str) -> tuple[tuple[int, ...], ...]:
+    """Observe missing metadata through non-aliasing directory descriptors."""
+    parts = relative.split("/")
+    _require(all(part and part not in {".", ".."} for part in parts), "invalid_metadata_path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds = [os.open(repo, flags)]
+    try:
+        pins = [_identity(os.fstat(fds[0]))]
+        for index, name in enumerate(parts):
+            try:
+                info = os.stat(name, dir_fd=fds[-1], follow_symlinks=False)
+            except FileNotFoundError:
+                for fd, pin in zip(fds, pins, strict=True):
+                    _require(_identity(os.fstat(fd)) == pin, "metadata_parent_changed")
+                _require(_identity(repo.lstat()) == pins[0], "repository_changed")
+                for i, fd in enumerate(fds[1:]):
+                    _require(
+                        _identity(os.stat(parts[i], dir_fd=fds[i], follow_symlinks=False))
+                        == _identity(os.fstat(fd)), "metadata_parent_replaced",
+                    )
+                return tuple(pins)
+            _require(index < len(parts) - 1 and stat.S_ISDIR(info.st_mode),
+                     "metadata_present_or_unsafe")
+            fd = os.open(name, flags, dir_fd=fds[-1])
+            fds.append(fd)
+            _require(_identity(os.fstat(fd)) == _identity(info), "metadata_parent_replaced")
+            pins.append(_identity(info))
+        raise RecoveryRefused("metadata_present_or_unsafe")
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _first_ref_file_pin(path: Path, *, optional: bool = False) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        _require(optional, "metadata_missing")
+        return None
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "metadata_present_or_unsafe")
+    return _identity(info)
+
+
+def observe_first_ref_absence(
+    *, repo: Path, operation_key: str, head: str, contract_json: str,
+    previous: str, branch: str, writer_build: str, observed_build: str,
+    base_ref: str, writer_repo: Path | None = None,
+) -> dict[str, Any]:
+    """Current absence only, never historical continuity or replay permission."""
+    writer, target_identity, writer_identity, contract_sha = _validate_operator_target(
+        repo=repo, operation_key=operation_key, head=head, contract_json=contract_json,
+        previous=previous, branch=branch, writer_build=writer_build, observed_build=observed_build,
+        writer_repo=writer_repo,
+    )
+    ref = "refs/heads/" + branch
+    _require(base_ref.startswith("refs/heads/") and base_ref != ref, "invalid_base_ref")
+    _git(repo, ["check-ref-format", ref], reject_stderr=True)
+    _git(repo, ["check-ref-format", base_ref], reject_stderr=True)
+    _require(_git(repo, ["rev-parse", "--show-ref-format"], reject_stderr=True) == b"files",
+             "unsupported_ref_storage")
+    _require(_git(repo, ["rev-parse", "--show-object-format"], reject_stderr=True) == b"sha1",
+             "unsupported_object_format")
+
+    def snapshot() -> tuple[Any, ...]:
+        root_pin = _identity(repo.lstat())
+        head_pin = _first_ref_file_pin(repo / "HEAD")
+        packed_pin = _first_ref_file_pin(repo / "packed-refs", optional=True)
+        _require(_git(repo, ["symbolic-ref", "HEAD"], reject_stderr=True) == base_ref.encode(),
+                 "default_ref_changed")
+        _require(_git(repo, ["rev-parse", "--verify", base_ref], reject_stderr=True)
+                 == previous.encode(), "default_head_changed")
+        # A successful empty enumeration, not an arbitrary nonzero Git exit,
+        # observes both loose and packed references. Reject descendant refs too.
+        _require(not _git(repo, ["for-each-ref", "--format=%(refname)", ref],
+                          reject_stderr=True), "destination_ref_present")
+        _require(_git(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                      (head + "\n").encode(), reject_stderr=True) == (head + " missing").encode(),
+                 "expected_object_present_or_unverifiable")
+        paths = (ref, "logs/" + ref, ref + ".lock", "logs/" + ref + ".lock",
+                 "packed-refs.lock", "HEAD.lock", base_ref + ".lock")
+        pins = tuple(_first_ref_absence_path(repo, path) for path in paths)
+        _require(_identity(repo.lstat()) == root_pin
+                 and _first_ref_file_pin(repo / "HEAD") == head_pin
+                 and _first_ref_file_pin(repo / "packed-refs", optional=True) == packed_pin,
+                 "metadata_changed")
+        return root_pin, head_pin, packed_pin, pins
+
+    first = snapshot()
+    _require(snapshot() == first, "first_ref_observation_changed")
+    _require(_reference_identity(repo) == target_identity and
+             _reference_identity(writer) == writer_identity, "reference_identity_changed")
+    return {
+        "state": "remote_first_ref_absence_observed",
+        "operation_key": operation_key, "contract_sha256": contract_sha,
+        "expected_head_sha": head, "expected_base_sha": previous,
+        "observed_remote_sha": None, "destination_ref": ref, "base_ref": base_ref,
+        "writer_build": writer_build, "observed_build": observed_build,
+        "writer_reference_separate": writer != repo, "expected_object_absent": True,
+        "historical_continuity_attested": False, "journal_evidence_verified": False,
+        "observation_atomic": False, "authorizes_mutation": False, "replay_allowed": False,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal-root", type=Path)
@@ -405,15 +512,29 @@ def main() -> int:
                        help="Collect and recheck pins using the authorized host's existing access")
     modes.add_argument("--remote-only", action="store_true",
                        help="Observe authoritative Git state without reading the private journal")
+    modes.add_argument("--first-ref", action="store_true",
+                       help="Observe current absence of a first destination ref; never attest history")
+    parser.add_argument("--base-ref", help="Exact default ref for first-ref mode")
     parser.add_argument("--attest-continuity", action="store_true",
                         help="Operator independently established writer and storage continuity")
     args = vars(parser.parse_args())
     collect = args.pop("collect_pins")
     remote_only = args.pop("remote_only")
+    first_ref = args.pop("first_ref")
+    base_ref = args.pop("base_ref")
     attest = args.pop("attest_continuity")
     pins = ("receipt_sha256", "reflog_sha256", "lock_inode", "receipt_inode", "receipt_ctime_ns")
     try:
-        if remote_only:
+        _require(first_ref or base_ref is None, "base_ref_requires_first_ref_mode")
+        if first_ref:
+            _require(args.pop("journal_root") is None, "first_ref_disallows_journal_root")
+            _require(all(args[name] is None for name in pins), "mixed_pin_modes")
+            _require(not attest, "first_ref_cannot_attest_continuity")
+            _require(base_ref is not None, "base_ref_required")
+            for name in pins:
+                args.pop(name)
+            result = observe_first_ref_absence(**args, base_ref=base_ref)
+        elif remote_only:
             _require(args.pop("journal_root") is None, "remote_only_disallows_journal_root")
             _require(all(args[name] is None for name in pins), "mixed_pin_modes")
             for name in pins:
