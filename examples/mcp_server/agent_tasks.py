@@ -2084,6 +2084,17 @@ def _job_status_error_code(message: str) -> str | None:
     return None
 
 
+def gateway_terminal_evidence_unproven(snapshot: dict[str, Any]) -> bool:
+    """Reject explicit uncertainty without inventing evidence for legacy rows."""
+    progress = snapshot.get("progress", {})
+    return (
+        not isinstance(progress, dict)
+        or progress.get("remote_exit_evidence_unproven", False) is not False
+        or progress.get("locally_interrupted", False) is not False
+        or progress.get("cancellation_outcome") == "ambiguous"
+    )
+
+
 def _safe_job_summary(job_status, job_id: str | None) -> dict[str, Any] | None:
     if not job_id or job_status is None:
         return None
@@ -2103,9 +2114,11 @@ def _safe_job_summary(job_status, job_id: str | None) -> dict[str, Any] | None:
         return summary
     if not isinstance(snapshot, dict):
         return {"job_id": job_id, "known": False, "error": "job_status returned non-object"}
-    if "job_id" in snapshot and snapshot["job_id"] != job_id:
+    if snapshot.get("job_id") != job_id:
         return {"job_id": job_id, "known": False, "error": "gateway job identity mismatch"}
-    summary = {"job_id": job_id, "known": True}
+    summary: dict[str, Any] = {"job_id": job_id, "known": True}
+    if gateway_terminal_evidence_unproven(snapshot):
+        summary["terminal_evidence_unproven"] = True
     for key in ("status", "exit_code", "created_at", "started_at", "finished_at"):
         value = snapshot.get(key)
         if isinstance(value, (str, int)) or value is None:
@@ -2179,7 +2192,8 @@ def _gateway_job_terminal_proven(job: dict[str, Any] | None) -> bool:
     return bool(
         job
         and job.get("known") is True
-        and _job_status_token(job) in _AGENT_TERMINAL_STATUSES
+        and job.get("terminal_evidence_unproven", False) is False
+        and _job_status_token(job) in {"completed", "failed", "cancelled"}
     )
 
 

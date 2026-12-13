@@ -121,7 +121,7 @@ def _diff_sha(td: Path) -> str:
 
 def _job_success(job_id: str) -> dict[str, object]:
     assert job_id == "job-001"
-    return {"status": "completed", "exit_code": 0}
+    return {"job_id": job_id, "status": "completed", "exit_code": 0}
 
 
 def _check_entry(index: int, command: str) -> dict[str, Any]:

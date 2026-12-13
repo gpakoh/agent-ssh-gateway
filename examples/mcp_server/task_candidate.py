@@ -34,6 +34,7 @@ from examples.mcp_server.agent_sources import (
     managed_source_admission,
 )
 from examples.mcp_server.agent_tasks import (
+    gateway_terminal_evidence_unproven,
     validate_required_checks,
     validate_scope_contract,
     validate_task_id,
@@ -1282,12 +1283,14 @@ def _require_terminal_job(
         if fallback is not None:
             return str(fallback["status"]), fallback.get("exit_code"), fallback
         raise CandidateError("authoritative agent job result is invalid")
-    if "job_id" in result and result["job_id"] != job_id:
-        # A contradictory authoritative identity is not a transport outage.
+    if result.get("job_id") != job_id:
+        # A missing or contradictory identity is not a transport outage.
         # Do not let a runner verdict override it.
         raise CandidateError("authoritative agent job identity mismatch")
     status = str(result.get("status") or "").strip().lower()
     if status in _GATEWAY_TERMINAL_STATUSES:
+        if gateway_terminal_evidence_unproven(result):
+            raise CandidateError("authoritative agent job terminal evidence is unproven")
         exit_code_raw = result.get("exit_code")
         if exit_code_raw is not None and (
             not isinstance(exit_code_raw, int) or isinstance(exit_code_raw, bool)
