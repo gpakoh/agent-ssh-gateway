@@ -259,6 +259,32 @@ python3 scripts/verified_push_pre_dispatch_recovery.py \
   --observed-build "$OBSERVED_GATEWAY_BUILD"
 ```
 
+### First publication to an absent feature ref
+
+For an incident where the destination never had a known remote head, the
+existing reflog-based modes cannot establish continuity. The separate
+`--first-ref` mode observes only **current** absence in authoritative bare
+Git storage. Use the same exact contract, target/writer repositories,
+operation key and writer builds as above; replace the two mode flags with
+`--first-ref --base-ref refs/heads/<default>` and pass the contract's original
+base SHA as `--previous` (not an invented remote feature SHA).
+
+The mode requires explicit files-format refs and SHA-1 object storage
+(Git with `rev-parse --show-ref-format` support). It refuses a moved default
+ref/base, a present loose or packed destination, reflog, expected object,
+known relevant lock, unsafe metadata path, Git warning or changed observation.
+Two matching observations are still non-atomic. It accepts neither journal
+pins nor `--attest-continuity`. The output
+`remote_first_ref_absence_observed` has
+`historical_continuity_attested=false`, `journal_evidence_verified=false`,
+`observation_atomic=false`, `authorizes_mutation=false` and
+`replay_allowed=false`. Deleted history or a restored store can look absent;
+do not infer a never-dispatched operation, replace its original receipt,
+select a new key, or treat a matching result as a recovery approval.
+Retain it with the original caller-bound snapshots for independent
+adjudication under the same recovery gate. If the original base moved,
+the mode refuses rather than substituting the current base.
+
 For joint authorized-host collection replace `--remote-only` with
 `--collect-pins --journal-root "$PRIVATE_JOURNAL_ROOT"`. Never mount
 private storage into untrusted PR CI, expose a raw receipt, change
