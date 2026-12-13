@@ -240,7 +240,7 @@ def _verify_version(version: str) -> None:
         raise ArtifactError("image_version_mismatch")
 
 
-def admit(project: Path) -> bool:
+def admit(project: Path, *, dev_only: bool = False) -> bool:
     version, hashes = _image_pin()
     try:
         metadata, lock = _snapshot(project)
@@ -263,7 +263,8 @@ def admit(project: Path) -> bool:
             result = subprocess.run(
                 [str(UV), "export", "--locked", "--offline", "--no-cache",
                  "--no-config", "--no-emit-project", "--no-header", "--no-annotate",
-                 "--all-extras", "--format", "requirements-txt"],
+                 *(["--extra", "dev"] if dev_only else ["--all-extras"]),
+                 "--format", "requirements-txt"],
                 cwd=root, env=env, capture_output=True, timeout=30, check=False,
             )
             if (result.returncode or not _export_matches(result.stdout, version, hashes)
@@ -287,6 +288,8 @@ def main() -> int:
             _verify_version(version)
             print("LOCKED_RUFF_IMAGE_RECEIPT: verified")
             return 0
+        if len(sys.argv) == 3 and sys.argv[1] == "--dev-only":
+            return 0 if admit(Path(sys.argv[2]), dev_only=True) else 3
         return 0 if len(sys.argv) == 2 and admit(Path(sys.argv[1])) else 3
     except ArtifactError as exc:
         # All ArtifactError values are created from fixed internal reasons.

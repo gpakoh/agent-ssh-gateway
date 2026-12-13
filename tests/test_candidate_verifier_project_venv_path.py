@@ -189,6 +189,88 @@ def test_wheelhouse_dispatch_requires_immutable_image_and_compatible_checks(comm
         assert not verifier._wheelhouse_checks_compatible(digest, [command, unsafe])
 
 
+@pytest.mark.parametrize("status,lint_rc", [(0, 0), (0, 1), (3, 0), (90, 0)])
+def test_locked_ruff_candidate_skips_sync_only_on_admission(tmp_path, monkeypatch, status, lint_rc):
+    repo, sha = _committed_repo(tmp_path, dev_extra=True)
+    marker = tmp_path / "calls"
+    image_bin = tmp_path / "image-bin"
+    image_bin.mkdir()
+    helper = image_bin / "admit"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f'echo "admit:$1" >> {shlex.quote(str(marker))}\n'
+        '[ "$1" = "--dev-only" ] && [ -f "$2/uv.lock" ] || exit 90\n'
+        f"exit {status}\n"
+    )
+    helper.chmod(0o755)
+    ruff = image_bin / "ruff"
+    ruff.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "--version" ] && { echo "ruff 0.16.1"; exit 0; }\n'
+        f'echo lint >> {shlex.quote(str(marker))}\n'
+        '[ ! -e .venv ] || exit 99\n'
+        f"exit {lint_rc}\n"
+    )
+    ruff.chmod(0o755)
+    fake_uv = image_bin / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        f'echo sync >> {shlex.quote(str(marker))}\n'
+        '[ "$1" = sync ] || exit 91\n'
+        'mkdir -p .venv/bin\n'
+        'printf "#!/bin/sh\\nexit 0\\n" > .venv/bin/ruff\n'
+        'chmod +x .venv/bin/ruff\n'
+    )
+    fake_uv.chmod(0o755)
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_HELPER", str(helper))
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_COMMAND", str(helper))
+    monkeypatch.setattr(verifier, "_LOCKED_RUFF_BIN_DIR", str(image_bin))
+    monkeypatch.setattr(verifier, "_WHEELHOUSE_HELPER", str(tmp_path / "no-wheelhouse"))
+    script = build_candidate_verifier_script(
+        staging_root=repo, expected_sha=sha, required_checks=["ruff check file.txt"],
+        run_id="a" * 32, verifier_image="sha256:" + "a" * 64,
+    ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(repo))}", 1)
+    env = dict(os.environ)
+    env["PATH"] = str(image_bin) + os.pathsep + env["PATH"]
+    result = subprocess.run(["sh"], input=script, text=True, capture_output=True,
+                            check=False, timeout=35, env=env)
+    if status == 0:
+        assert result.returncode == (83 if lint_rc else 0), result.stdout + result.stderr
+        assert marker.read_text().splitlines() == ["admit:--dev-only", "lint"]
+        assert "MCP_VERIFY_DEPENDENCY_BOOTSTRAP=locked_ruff" in result.stdout
+        receipt = _check_receipt(result.stdout)
+        assert receipt["command"] == "ruff check file.txt"
+        assert receipt["exit_code"] == lint_rc
+        assert receipt["primary_tool"]["path"] == str(ruff)
+    elif status == 3:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert marker.read_text().splitlines() == ["admit:--dev-only", "sync"]
+        assert _check_receipt(result.stdout)["primary_tool"]["path"].endswith("/.venv/bin/ruff")
+    else:
+        assert result.returncode == 82
+        assert result.stdout.strip() == "MCP_VERIFY_ENV_STAGE=locked_ruff"
+        assert marker.read_text().splitlines() == ["admit:--dev-only"]
+
+
+@pytest.mark.parametrize("checks", [
+    ["ruff check", "ruff check app tests"],
+    ["ruff check ."],
+])
+def test_locked_ruff_candidate_admits_literal_lint_only(checks):
+    assert verifier._locked_ruff_checks_compatible("sha256:" + "a" * 64, checks)
+
+
+@pytest.mark.parametrize("checks", [
+    [], ["ruff check --fix"], ["ruff check ../other"], ["ruff check /tmp"],
+    ["ruff check app; true"], ["ruff check $(echo x)"], ["ruff check app\ntrue"],
+    ["uv run --extra dev ruff check app"], ["ruff check app", "pytest tests"],
+    ["ruff check app/../../other"],
+])
+def test_locked_ruff_candidate_refuses_other_checks(checks):
+    assert not verifier._locked_ruff_checks_compatible("sha256:" + "a" * 64, checks)
+    assert not verifier._locked_ruff_checks_compatible("verifier:latest", ["ruff check app"])
+
+
 def test_uv_bootstrap_without_real_venv_fails_before_checks(tmp_path: Path) -> None:
     repo, sha = _committed_repo(tmp_path, dev_extra=True)
     fake_bin = tmp_path / "fake-bin"

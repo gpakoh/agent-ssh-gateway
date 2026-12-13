@@ -74,7 +74,7 @@ _MCP_VERIFY_CHECK_RE = re.compile(r"^MCP_VERIFY_CHECK=(\d+)$", re.MULTILINE)
 _MCP_VERIFY_ENV_STAGE_RE = re.compile(r"^MCP_VERIFY_ENV_STAGE=([a-z_]+)$", re.MULTILINE)
 _BOOTSTRAP_STAGES = frozenset({
     "python_missing", "metadata_invalid", "uv_missing", "uv_sync", "venv_missing",
-    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse",
+    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse", "locked_ruff",
 })
 
 _MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX = "MCP_VERIFY_REQUIREMENTS_FAILURE="
@@ -940,6 +940,24 @@ _WHEELHOUSE_CHECK = re.compile(
 )
 
 
+_LOCKED_RUFF_HELPER = "/usr/local/libexec/mcp-verifier/locked-ruff-admission.py"
+_LOCKED_RUFF_COMMAND = "/usr/bin/python3 -I -S -B " + shlex.quote(_LOCKED_RUFF_HELPER)
+_LOCKED_RUFF_BIN_DIR = "/usr/bin"
+_LOCKED_RUFF_CHECK = re.compile(r"ruff check(?: [A-Za-z0-9_.][A-Za-z0-9_./-]*)*\Z")
+
+
+def _locked_ruff_checks_compatible(image: str, checks: list[str]) -> bool:
+    # Only literal, lint-only invocations. Mixed checks and any options retain
+    # their original dependency bootstrap; never reinterpret shell syntax.
+    return bool(
+        re.fullmatch(r"(?:[A-Za-z0-9_./:-]+@)?sha256:[0-9a-f]{64}", image)
+        and checks
+        and all(_LOCKED_RUFF_CHECK.fullmatch(check)
+                and all(".." not in path.split("/") for path in check.split()[2:])
+                for check in checks)
+    )
+
+
 def _wheelhouse_checks_compatible(image: str, checks: list[str]) -> bool:
     # Preserve the old sync for other extras, compound shell commands,
     # arbitrary executables, and mutable image references.
@@ -973,6 +991,21 @@ def build_candidate_verifier_script(
     # Only the trusted external-workspace materializer selects bundle mode.
     # Direct candidate verification continues to clone the existing repository.
     source = _CONTAINER_SOURCE + "/source.bundle" if source_bundle else _CONTAINER_SOURCE
+    locked_ruff_bootstrap = []
+    if _locked_ruff_checks_compatible(verifier_image, required_checks):
+        locked_ruff_bootstrap = [
+            f'    if [ -f {_q(_LOCKED_RUFF_HELPER)} ] && [ ! -L {_q(_LOCKED_RUFF_HELPER)} ]; then',
+            f'      {_LOCKED_RUFF_COMMAND} --dev-only "$VERIFY_ROOT/repo" >/dev/null 2>&1',
+            '      LOCKED_RUFF_RC=$?',
+            '      case "$LOCKED_RUFF_RC" in',
+            '        0) LOCKED_RUFF_USED=1 ;;',
+            '        3) ;;',
+            '        *) echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82 ;;',
+            '      esac',
+            f'    elif [ -e {_q(_LOCKED_RUFF_HELPER)} ] || [ -L {_q(_LOCKED_RUFF_HELPER)} ]; then',
+            '      echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82',
+            '    fi',
+        ]
     wheelhouse_bootstrap = []
     if _wheelhouse_checks_compatible(verifier_image, required_checks):
         wheelhouse_bootstrap = [
@@ -1026,6 +1059,13 @@ def build_candidate_verifier_script(
         "  DEV_EXTRA=$(cd \"$VERIFY_ROOT/repo\" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV python3 -c 'import tomllib; data=tomllib.load(open(\"pyproject.toml\", \"rb\")); print(\"1\" if \"dev\" in data.get(\"project\", {}).get(\"optional-dependencies\", {}) else \"0\")' 2>/dev/null) || { echo MCP_VERIFY_ENV_STAGE=metadata_invalid; exit 82; }",
         '  if [ "$DEV_EXTRA" = "1" ]; then',
         '    command -v uv >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_missing; exit 82; }',
+        '    LOCKED_RUFF_USED=0',
+        *locked_ruff_bootstrap,
+        '    if [ "$LOCKED_RUFF_USED" = "1" ]; then',
+        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82; }',
+        f'      MCP_CHECK_PATH={_q(_LOCKED_RUFF_BIN_DIR)}:"$MCP_TRUSTED_PATH"',
+        '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=locked_ruff',
+        '    else',
         '    WHEELHOUSE_USED=0',
         *wheelhouse_bootstrap,
         '    if [ "$WHEELHOUSE_USED" = "0" ]; then',
@@ -1036,6 +1076,7 @@ def build_candidate_verifier_script(
         '    fi',
         '    [ -d "$VERIFY_ROOT/repo/.venv/bin" ] && [ ! -L "$VERIFY_ROOT/repo/.venv" ] && [ ! -L "$VERIFY_ROOT/repo/.venv/bin" ] || { echo MCP_VERIFY_ENV_STAGE=venv_missing; exit 82; }',
         '    MCP_CHECK_PATH="$VERIFY_ROOT/repo/.venv/bin:$MCP_TRUSTED_PATH"',
+        '    fi',
         "  fi",
         'elif [ "$CHECKS_PRESENT" = "1" ] && [ ! -e "$VERIFY_ROOT/repo/uv.lock" ] && [ ! -L "$VERIFY_ROOT/repo/uv.lock" ]; then',
         # Root requirements are supported by the specialized Python verifier too.
