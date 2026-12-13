@@ -2495,3 +2495,29 @@ async def test_postmerge_untrusted_status_does_not_leak_sentinel(monkeypatch):
     assert result["error"]["code"] == "MUTATION_OUTCOME_UNKNOWN"
     assert secret not in str(result)
     assert len(client.merge_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_read", [1, 2])
+@pytest.mark.parametrize("merged", [None, 0, "false", "true", True, "missing"])
+async def test_adapter_refuses_unproven_unmerged_state_before_post(monkeypatch, at_read, merged):
+    client = FakeMergeClient("token")
+    original = client.get_pull_request
+
+    async def altered(*args):
+        row = await original(*args)
+        if client.pr_reads == at_read:
+            if merged == "missing":
+                row.pop("merged")
+            else:
+                row["merged"] = merged
+        return row
+
+    client.get_pull_request = altered
+    monkeypatch.setenv("GITEA_TOKEN", "token")
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: lambda _: client)
+    result = await remote.gitea_merge_pull_request("owner", "repo", 25, SHA, expected_base_sha=BASE_SHA)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "PR_NOT_OPEN"
+    assert client.pr_reads == at_read
+    assert client.merge_calls == []

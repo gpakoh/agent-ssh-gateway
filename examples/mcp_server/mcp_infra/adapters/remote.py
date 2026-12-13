@@ -3093,7 +3093,7 @@ async def gitea_merge_pull_request(
             actual_base_sha = str(base.get("sha") or "").lower()
             base_ref = str(base.get("ref") or "")
 
-            if pr.get("state") != "open" or pr.get("merged") is True:
+            if pr.get("state") != "open" or pr.get("merged") is not False:
                 return tool_error(
                     tool="gitea_merge_pull_request",
                     code="PR_NOT_OPEN",
@@ -3200,7 +3200,7 @@ async def gitea_merge_pull_request(
             latest_head_sha = str(latest_head.get("sha") or "").lower()
             latest_base_sha = str(latest_base.get("sha") or "").lower()
             latest_base_ref = str(latest_base.get("ref") or "")
-            if latest_pr.get("state") != "open" or latest_pr.get("merged") is True:
+            if latest_pr.get("state") != "open" or latest_pr.get("merged") is not False:
                 return tool_error(
                     tool="gitea_merge_pull_request",
                     code="PR_NOT_OPEN",
@@ -6227,7 +6227,7 @@ async def gitea_list_action_run_artifacts(
     def check_pr(pr: Any) -> str | None:
         if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != pull_number:
             return "CI_EVIDENCE_INCOMPLETE"
-        if pr.get("state") != "open" or pr.get("merged") is True:
+        if pr.get("state") != "open" or pr.get("merged") is not False:
             return "PR_NOT_OPEN"
         head = pr.get("head")
         if not isinstance(head, dict) or head.get("sha") != expected_pr_head_sha:
