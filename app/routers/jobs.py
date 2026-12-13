@@ -265,7 +265,7 @@ async def jobs_status(job_id: str, _identity: AuthIdentity = Depends(require_sco
         status = {
             "job_id": job.get("job_id", job.get("id", job_id)),
             "status": job.get("status", ""),
-            "progress": job.get("progress") or {},
+            "progress": serialize_job(job, redact=False, include_output=False).get("progress") or {},
             "duration": job.get("duration"),
         }
     else:
@@ -307,6 +307,15 @@ async def jobs_queue_stats(_identity: AuthIdentity = Depends(require_scope("jobs
     return stats
 
 
+def _serialize_public_job(job, *, redact: bool) -> dict:
+    public = serialize_job(job, redact=redact, include_output=True)
+    # Retain previously exposed, documented monotonic timing metadata.
+    allowed = set(JobResultResponse.model_fields) | {
+        "wait_timed_out", "owner_id", "queued_at_mono", "completed_at_mono"
+    }
+    return {key: value for key, value in public.items() if key in allowed}
+
+
 @router.get("/api/jobs/queue/dead")
 async def jobs_dead_letter(
     limit: int = 100, _identity: AuthIdentity = Depends(require_scope("jobs:read"))
@@ -317,7 +326,7 @@ async def jobs_dead_letter(
 
     jobs = await _state.redis_queue.get_dead_letter_jobs(limit)
     jobs = [
-        serialize_job(j, redact=should_redact_command_output(None), include_output=True)
+        _serialize_public_job(j, redact=should_redact_command_output(None))
         for j in jobs
         if job_visible_to(j, _identity)
     ]
@@ -524,11 +533,7 @@ async def jobs_wait(
                 detail=_err(403, "Job belongs to a different owner"),
             ) from None
 
-    return serialize_job(
-        result,
-        redact=should_redact_command_output(None),
-        include_output=True,
-    )
+    return _serialize_public_job(result, redact=should_redact_command_output(None))
 
 
 @router.get("/api/jobs/{job_id}/stream", response_class=StreamingResponse)

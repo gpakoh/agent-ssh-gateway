@@ -282,3 +282,44 @@ def test_public_managed_archive_records_receipt(state, monkeypatch):
     assert result["result"]["terminal_observation"]["persisted"] is True
     client.job_result.assert_called_once_with(JOB)
     assert not src.exists() and dst.is_dir()
+
+
+def test_legacy_mirror_is_not_factual_exit(state):
+    from app.job_serializer import serialize_job
+    from app.models import JobResultResponse
+    src, dst = state
+    _bind()
+    legacy = {"id": JOB, "status": "failed", "exit_code": 71,
+              "completed_at": 101.0}
+    public = JobResultResponse(**serialize_job(legacy, redact=True)).model_dump()
+    # Display compatibility is distinct from authority.
+    assert public["created_at"] == public["completed_at"] == 101.0
+    with pytest.raises(candidates.CandidateError):
+        _archive(lambda _: public)
+    assert src.exists() and not dst.exists() and not _receipt().exists()
+
+
+@pytest.mark.parametrize("progress", [None, [], "unknown",
+    {"locally_interrupted": 0}, {"locally_interrupted": ""},
+    {"remote_exit_evidence_unproven": True},
+    {"remote_exit_evidence_unproven": "unknown"}])
+def test_unqualified_progress_never_authorizes_archive(state, progress):
+    src, dst = state
+    _bind()
+    with pytest.raises(candidates.CandidateError):
+        _archive(lambda _: _job(progress=progress))
+    assert src.exists() and not dst.exists() and not _receipt().exists()
+
+
+@pytest.mark.parametrize("exit_code", [True, "71", 71.0, -1, 256, None])
+def test_legacy_invalid_exit_not_coerced_to_factual_result(state, exit_code):
+    from app.job_serializer import serialize_job
+    from app.models import JobResultResponse
+    src, dst = state
+    _bind()
+    row = _job(status="failed", exit_code=exit_code)
+    public = JobResultResponse(**serialize_job(row, redact=True)).model_dump()
+    assert public["exit_code"] is None
+    with pytest.raises(candidates.CandidateError):
+        _archive(lambda _: public)
+    assert src.exists() and not dst.exists() and not _receipt().exists()

@@ -883,9 +883,11 @@ def record_task_archive_exit_observation(
             or not isinstance(created, (int, float)) or isinstance(created, bool)
             or not isinstance(completed, (int, float)) or isinstance(completed, bool)
             or not 0 < created <= completed <= 2**53
+            or ("progress" in result and not isinstance(progress, dict))
             or (isinstance(progress, dict) and (
-                progress.get("locally_interrupted")
+                progress.get("locally_interrupted", False) is not False
                 or progress.get("cancellation_outcome") == "ambiguous"
+                or progress.get("remote_exit_evidence_unproven", False) is not False
             ))
         ):
             raise CandidateError(

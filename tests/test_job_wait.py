@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from starlette.testclient import TestClient
 
 from app.config import settings
@@ -125,3 +126,51 @@ class TestJobWaitEndpoint:
             headers={"X-API-Key": "secret-42"},
         )
         assert resp.status_code == 404
+
+    @pytest.mark.parametrize("changes, unproven, interrupted", [
+        ({}, False, False),
+        ({"remote_outcome": "ambiguous", "locally_interrupted": True}, False, True),
+        ({"version": 2}, True, False),
+    ])
+    def test_terminal_redis_projection_across_public_routes(
+        self, monkeypatch, changes, unproven, interrupted,
+    ):
+        from app import state as _app_state
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        private = {
+            "submission_key": "fixture-only",
+            "stdin_b64": "Zml4dHVyZQ==",
+            "worker_token": "fixture-only",
+            "payload_hash": "fixture-only",
+            "future_private": "fixture-only",
+        }
+        row = dict(
+            MOCK_JOB, **private, version=1, status="failed", exit_code=71,
+            finished_at=1000.5,
+        )
+        row.pop("completed_at")
+        row.update(changes)
+        redis = MagicMock()
+        redis.get_job = AsyncMock(return_value=row)
+        redis.get_dead_letter_jobs = AsyncMock(return_value=[row])
+        monkeypatch.setattr(_app_state, "redis_queue", redis)
+        headers = {"X-API-Key": "secret-42"}
+        responses = {}
+        for route in ("result", "status", "wait"):
+            resp = client.get(f"/api/jobs/job-1/{route}", headers=headers)
+            assert resp.status_code == 200
+            responses[route] = resp.json()
+        resp = client.get("/api/jobs/queue/dead", headers=headers)
+        assert resp.status_code == 200 and resp.json()["count"] == 1
+        responses["dead"] = resp.json()["jobs"][0]
+        for route, data in responses.items():
+            assert not private.keys() & data.keys()
+            assert "finished_at" not in data and "version" not in data
+            assert bool(data["progress"].get("remote_exit_evidence_unproven")) is unproven
+            assert bool(data["progress"].get("locally_interrupted")) is interrupted
+            if route != "status":
+                assert data["completed_at"] == (None if unproven else 1000.5)
+                assert data["exit_code"] == 71
+        assert "completed_at" not in row

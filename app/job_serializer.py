@@ -9,10 +9,64 @@ boundary.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypeGuard
 
 from app.job_manager import TERMINAL_STATES, JobRecord
 from app.security import redact_secrets
+
+
+def _valid_epoch(value: Any) -> TypeGuard[int | float]:
+    return type(value) in (int, float) and 0 < value <= 2**53
+
+
+def _normalize_terminal_snapshot(data: dict[str, Any]) -> None:
+    created = data.get("created_at")
+    completed = data.get("completed_at")
+    # Partial or unknown durable schemas must not fall through to legacy.
+    durable = any(k in data for k in ("version", "submission_key", "finished_at"))
+    if durable:
+        finished = data.get("finished_at")
+        valid_schema = (
+            type(data.get("version")) is int
+            and data["version"] == 1
+            and isinstance(data.get("submission_key"), str)
+            and bool(data["submission_key"].strip())
+        )
+        completed = (
+            finished if valid_schema and _valid_epoch(finished)
+            and (completed is None or (
+                _valid_epoch(completed) and completed == finished
+            )) else None
+        )
+    valid_time = (
+        _valid_epoch(created) and _valid_epoch(completed) and created <= completed
+    )
+    raw_progress = data.get("progress", {})
+    progress = dict(raw_progress) if isinstance(raw_progress, dict) else {}
+    if not valid_time or not isinstance(raw_progress, dict):
+        progress["remote_exit_evidence_unproven"] = True
+    if not _valid_epoch(created):
+        # Keep legacy display compatibility, not authority to archive.
+        data["created_at"] = completed if _valid_epoch(completed) else 0.0
+    data["completed_at"] = completed if _valid_epoch(completed) else None
+    status = data["status"]
+    if status in {"completed", "failed"} and (
+        type(data.get("exit_code")) is not int or not 0 <= data["exit_code"] <= 255
+    ):
+        data["exit_code"] = None
+        progress["remote_exit_evidence_unproven"] = True
+    outcome = data.get("remote_outcome")
+    if (
+        ("locally_interrupted" in data and data["locally_interrupted"] is not False)
+        or (outcome is not None and not (
+            outcome == "not_started" and status == "cancelled"
+        ))
+        or status == "ambiguous"
+    ):
+        progress["locally_interrupted"] = True
+    if outcome == "ambiguous" or status == "ambiguous":
+        progress["cancellation_outcome"] = "ambiguous"
+    data["progress"] = progress
 
 
 def serialize_job(
@@ -44,14 +98,9 @@ def serialize_job(
         if "error" in data and "error_message" not in data:
             data["error_message"] = data.pop("error")
         if str(data.get("status", "")) in TERMINAL_STATES:
-            if "created_at" not in data:
-                completed_at = data.get("completed_at")
-                data["created_at"] = (
-                    completed_at if isinstance(completed_at, (int, float)) else 0.0
-                )
+            _normalize_terminal_snapshot(data)
             data.setdefault("session_id", "")
             data.setdefault("command", "")
-            data.setdefault("progress", {})
 
     def _redact(value: Any) -> Any:
         if not redact or not isinstance(value, str):
