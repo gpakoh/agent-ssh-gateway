@@ -603,3 +603,42 @@ def test_foreign_job_status_cannot_prove_task_terminal():
         "expected-job",
     )
     assert _gateway_job_terminal_proven(exact)
+
+
+@pytest.mark.parametrize(
+    "snapshot,proven",
+    [
+        ({"status": "completed"}, False),
+        ({"job_id": None, "status": "completed"}, False),
+        ({"job_id": "expected-job", "status": "completed"}, True),
+        ({"job_id": "expected-job", "status": "failed"}, True),
+        ({"job_id": "expected-job", "status": "cancelled"}, True),
+        ({"job_id": "expected-job", "status": "needs-review"}, False),
+        ({"job_id": "expected-job", "status": "blocked"}, False),
+        ({"job_id": "expected-job", "status": "running"}, False),
+        ({"job_id": "expected-job", "status": "ambiguous"}, False),
+        *[
+            ({"job_id": "expected-job", "status": "completed", "progress": progress}, False)
+            for progress in (
+                None, [], {"remote_exit_evidence_unproven": True},
+                {"remote_exit_evidence_unproven": None},
+                {"remote_exit_evidence_unproven": "false"},
+                {"locally_interrupted": True},
+                {"cancellation_outcome": "ambiguous"},
+            )
+        ],
+        ({"job_id": "expected-job", "status": "completed", "progress": {
+            "remote_exit_evidence_unproven": False, "locally_interrupted": False,
+        }}, True),
+    ],
+)
+def test_gateway_terminal_evidence_requires_exact_identity_and_proven_snapshot(snapshot, proven):
+    from examples.mcp_server.agent_tasks import (
+        _gateway_job_terminal_proven,
+        _safe_job_summary,
+    )
+
+    summary = _safe_job_summary(lambda _: snapshot, "expected-job")
+    assert _gateway_job_terminal_proven(summary) is proven
+    if "job_id" not in snapshot or snapshot["job_id"] is None:
+        assert summary["known"] is False

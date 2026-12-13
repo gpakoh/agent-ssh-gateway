@@ -311,7 +311,7 @@ def _verifier_evidence(candidate_head: str, commands: list[str]) -> dict[str, ob
 
 def _job_success(job_id: str) -> dict[str, object]:
     assert job_id == "job-001"
-    return {"status": "completed", "exit_code": 0}
+    return {"job_id": job_id, "status": "completed", "exit_code": 0}
 
 
 def _verify_success(repo: Path, expected_sha: str, checks: list[str]) -> dict[str, object]:
@@ -848,7 +848,7 @@ def test_terminal_failed_job_can_be_salvaged_by_trusted_reverification(
         destination_repo=REPO,
         destination_branch=BRANCH,
         expected_diff_sha256=_diff_sha(td),
-        job_result=lambda _job: {"status": "failed", "exit_code": 79},
+        job_result=lambda job_id: {"job_id": job_id, "status": "failed", "exit_code": 79},
         verify_candidate=_verify_success,
     )
 
@@ -861,7 +861,7 @@ def test_nonterminal_trusted_job_is_denied(tmp_path: Path, monkeypatch: pytest.M
     _init_repo(root)
     _, td = _write_evidence(root, monkeypatch)
     with pytest.raises(CandidateError, match="terminal") as excinfo:
-        materialize_task_candidate(project_root=root, project=PROJECT, task_id=TASK, destination_owner=OWNER, destination_repo=REPO, destination_branch=BRANCH, expected_diff_sha256=_diff_sha(td), job_result=lambda _job: {"status": "running", "exit_code": None}, verify_candidate=_verify_success)
+        materialize_task_candidate(project_root=root, project=PROJECT, task_id=TASK, destination_owner=OWNER, destination_repo=REPO, destination_branch=BRANCH, expected_diff_sha256=_diff_sha(td), job_result=lambda job_id: {"job_id": job_id, "status": "running", "exit_code": None}, verify_candidate=_verify_success)
     assert excinfo.value.code == "CANDIDATE_JOB_NOT_SUCCESSFUL"
     assert excinfo.value.retryable is True
     assert excinfo.value.details == {"job_id": "job-001", "job_status": "running"}
@@ -897,7 +897,7 @@ def test_ambiguous_gateway_job_can_use_final_runner_verdict_for_terminality(
         destination_repo=REPO,
         destination_branch=BRANCH,
         expected_diff_sha256=_diff_sha(td),
-        job_result=lambda _job: {"status": "ambiguous", "exit_code": None},
+        job_result=lambda job_id: {"job_id": job_id, "status": "ambiguous", "exit_code": None},
         verify_candidate=_verify_success,
     )
 
@@ -933,7 +933,7 @@ def test_running_gateway_job_overrides_forged_final_runner_verdict(
             destination_repo=REPO,
             destination_branch=BRANCH,
             expected_diff_sha256=_diff_sha(td),
-            job_result=lambda _job: {"status": "running", "exit_code": None},
+            job_result=lambda job_id: {"job_id": job_id, "status": "running", "exit_code": None},
             verify_candidate=_verify_success,
         )
 
@@ -964,7 +964,7 @@ def test_materialized_candidate_is_readable_by_distinct_verifier_uid(
         destination_repo=REPO,
         destination_branch=BRANCH,
         expected_diff_sha256=_diff_sha(td),
-        job_result=lambda _job_id: {"status": "completed", "exit_code": 0},
+        job_result=lambda job_id: {"job_id": job_id, "status": "completed", "exit_code": 0},
         verify_candidate=verify,
     )
     assert observed["parent"] & 0o005 == 0o005
@@ -1507,3 +1507,40 @@ def test_foreign_job_result_cannot_prove_candidate_terminality():
         lambda _: {"job_id": "expected-job", "status": "completed", "exit_code": 0},
     )
     assert (status, code) == ("completed", 0)
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"status": "completed", "exit_code": 0},
+        {"job_id": None, "status": "completed", "exit_code": 0},
+        *[
+            {"job_id": "expected-job", "status": "completed", "exit_code": 0, "progress": progress}
+            for progress in (
+                None, [], {"remote_exit_evidence_unproven": True},
+                {"remote_exit_evidence_unproven": None},
+                {"remote_exit_evidence_unproven": "false"},
+                {"locally_interrupted": True},
+                {"cancellation_outcome": "ambiguous"},
+            )
+        ],
+    ],
+)
+def test_unproven_gateway_result_cannot_authorize_candidate_even_with_fallback(snapshot):
+    from examples.mcp_server.task_candidate import _require_terminal_job
+
+    with pytest.raises(CandidateError, match="identity mismatch|terminal evidence is unproven"):
+        _require_terminal_job(
+            "expected-job", lambda _: snapshot,
+            runner_terminal_verdict={"status": "completed", "exit_code": 0},
+        )
+
+
+def test_exact_ambiguous_gateway_result_preserves_independent_runner_fallback():
+    from examples.mcp_server.task_candidate import _require_terminal_job
+
+    fallback = {"status": "completed", "exit_code": 0, "source": "runner"}
+    assert _require_terminal_job(
+        "expected-job", lambda _: {"job_id": "expected-job", "status": "ambiguous"},
+        runner_terminal_verdict=fallback,
+    ) == ("completed", 0, fallback)
