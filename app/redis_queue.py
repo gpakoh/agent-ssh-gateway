@@ -1089,8 +1089,12 @@ class RedisJobQueue:
         exit_code: int | None = None,
         error: str | None = None,
         redact_path_prefix: str | None = None,
+        created_at: float | None = None,
+        started_at: float | None = None,
+        completed_at: float | None = None,
+        progress: dict | None = None,
     ) -> None:
-        """Persist a finished JobManager job so it survives a gateway restart.
+        """Persist a finished non-durable JobManager job across a gateway restart.
 
         JobManager runs jobs immediately in-process (asyncio task per job) —
         it does not pull from this queue's pending/processing zsets, so
@@ -1110,7 +1114,12 @@ class RedisJobQueue:
             "command": command,
             "status": status,
             "owner_id": owner_id,
-            "completed_at": time.time(),
+            # Missing execution evidence remains missing, never synthesized
+            # from the time the history mirror happens to be written.
+            "created_at": created_at,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "progress": dict(progress) if progress is not None else {},
             "stdout": stdout,
             "stderr": stderr,
             "exit_code": exit_code,

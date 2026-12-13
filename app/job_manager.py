@@ -453,6 +453,10 @@ class JobManager:
         async with self._lock:
             for job in self._jobs.values():
                 job.cancel_event.set()
+                if job.status == "pending" and job.is_durable:
+                    # Shutdown is not an acknowledged durable cancellation.
+                    # Leave the accepted envelope pending for restart recovery.
+                    continue
                 if job.status == "pending":
                     job.status = "cancelled"
                     job.completed_at = job.completed_at or time.time()
@@ -661,7 +665,9 @@ class JobManager:
         Must never raise — a Redis hiccup is not allowed to affect the
         in-process job outcome that's already been decided.
         """
-        if self.redis_queue is None or job.status not in TERMINAL_STATES:
+        # A keyed job's Redis envelope is authoritative. Only the durable
+        # cancellation/finish protocol may update it, including on shutdown.
+        if job.is_durable or self.redis_queue is None or job.status not in TERMINAL_STATES:
             return
         try:
             await self.redis_queue.save_terminal_job(
@@ -675,6 +681,10 @@ class JobManager:
                 exit_code=job.exit_code,
                 error=job.error_message,
                 redact_path_prefix=job.redact_path_prefix,
+                created_at=job.created_at,
+                started_at=job.started_at,
+                completed_at=job.completed_at,
+                progress=dict(job.progress),
             )
         except Exception:
             logger.warning("Failed to persist job %s to Redis", job.job_id, exc_info=True)
@@ -1162,11 +1172,19 @@ class JobManager:
                         job_id,
                     )
             elif job.status in TERMINAL_STATES:
+                # Capture the decision once, not the Redis write time. Retain
+                # an earlier policy-denial or cancellation timestamp.
+                if job.completed_at is None:
+                    job.completed_at = time.time()
+                if job.completed_at_mono is None:
+                    job.completed_at_mono = time.monotonic()
                 await self._persist_terminal_job(job)
 
             if job.status in TERMINAL_STATES:
-                job.completed_at = time.time()
-                job.completed_at_mono = time.monotonic()
+                if job.completed_at is None:
+                    job.completed_at = time.time()
+                if job.completed_at_mono is None:
+                    job.completed_at_mono = time.monotonic()
                 job.completed_event.set()
                 await job.notify_listeners(
                     {

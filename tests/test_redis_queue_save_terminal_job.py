@@ -105,3 +105,23 @@ class TestSaveTerminalJob:
         assert job is not None
         assert job["status"] == "completed"
         assert job["stdout"] == "hi\n"
+
+
+@pytest.mark.asyncio
+async def test_mirror_without_execution_timestamps_does_not_invent_evidence():
+    from app.job_serializer import serialize_job
+
+    rq = _make_queue()
+    await rq.save_terminal_job(
+        "job-unknown-time",
+        session_id="s1",
+        command="echo fixture",
+        owner_id="fp-a",
+        status="completed",
+        exit_code=0,
+    )
+    stored = json.loads(rq._redis.set.call_args.args[1])
+    assert stored["created_at"] is None
+    assert stored["completed_at"] is None
+    public = serialize_job(stored, redact=True)
+    assert public["progress"]["remote_exit_evidence_unproven"] is True
