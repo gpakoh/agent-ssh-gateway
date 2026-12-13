@@ -98,6 +98,20 @@ def test_session_not_found_flat_body_not_reclassified_as_file_not_found():
     assert retryable is False
 
 
+@pytest.mark.parametrize(
+    "http_status, code, retryable",
+    [
+        (409, "JOB_SNAPSHOT_UNPROVEN", False),
+        (503, "JOB_SNAPSHOT_UNAVAILABLE", True),
+    ],
+)
+def test_retained_snapshot_errors_do_not_become_job_absence(http_status, code, retryable):
+    assert _classify(
+        http_status,
+        {"detail": {"message": "Retained job snapshot is unverified", "code": code, "retryable": retryable}},
+    ) == (code, retryable)
+
+
 def test_unmapped_gateway_code_still_honors_body_retryable_true():
     """A gateway code this MCP layer doesn't have a specific mapping for
     must still respect the gateway's own retryable flag rather than

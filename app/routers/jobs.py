@@ -10,7 +10,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import state as _state
 from app.auth_middleware import AuthIdentity, ensure_session_owner, require_scope
-from app.exceptions import JobNotFoundError, PermissionDeniedError, SubmissionUnavailableError
+from app.exceptions import (
+    JobNotFoundError,
+    JobSnapshotUnprovenError,
+    PermissionDeniedError,
+    SubmissionUnavailableError,
+)
 from app.job_manager import SSE_LISTENER_QUEUE_SIZE, TERMINAL_STATES
 from app.job_serializer import serialize_job
 from app.metrics import metrics
@@ -104,6 +109,19 @@ async def _get_owned_job(job_id: str, identity: AuthIdentity):
     return job
 
 
+def _snapshot_matches_job(snapshot: object, job_id: str) -> bool:
+    """Bind the retained record, not just its storage key, to the requested job."""
+    return (
+        isinstance(snapshot, dict)
+        and any(key in snapshot for key in ("id", "job_id"))
+        and all(
+            isinstance(snapshot[key], str) and snapshot[key] == job_id
+            for key in ("id", "job_id")
+            if key in snapshot
+        )
+    )
+
+
 async def _get_owned_job_or_redis(job_id: str, identity: AuthIdentity):
     """Fetch an owned job, falling back to the Redis terminal snapshot.
 
@@ -113,26 +131,41 @@ async def _get_owned_job_or_redis(job_id: str, identity: AuthIdentity):
     rows). Keep status/result/wait queryable from that snapshot with the
     same ownership and redaction semantics as in-memory jobs. Only terminal
     snapshots are honored -- a running or missing Redis job must never
-    surface as finished state, so lookups fail closed (404) instead.
+    surface as finished state. A malformed record or failed backend read
+    is distinct from a missing key and must not imply job absence.
     """
     job = await _state.job_manager.get_job(job_id)
     if job is None and _state.redis_queue is not None:
         try:
             snapshot = await _state.redis_queue.get_job(job_id)
+        except JobSnapshotUnprovenError:
+            raise HTTPException(
+                status_code=409,
+                detail=_err(
+                    409,
+                    "Retained job snapshot cannot be decoded",
+                    code="JOB_SNAPSHOT_UNPROVEN",
+                    retryable=False,
+                    hint="Preserve the original job identity and inspect its retained record.",
+                ),
+            ) from None
         except Exception:
-            snapshot = None
+            # A failed read is not proof of absence. Never expose backend
+            # exception text (it may contain sensitive transport details).
+            raise HTTPException(
+                status_code=503,
+                detail=_err(
+                    503,
+                    "Retained job snapshot is unavailable",
+                    code="JOB_SNAPSHOT_UNAVAILABLE",
+                    retryable=True,
+                    hint="Retry the read of the same job; do not submit a replacement.",
+                ),
+            ) from None
         if snapshot is not None:
             # A retained row is not authoritative merely because the Redis key
             # matches. Legacy and durable identity aliases must agree exactly.
-            if (
-                not isinstance(snapshot, dict)
-                or not any(key in snapshot for key in ("id", "job_id"))
-                or any(
-                    not isinstance(snapshot[key], str) or snapshot[key] != job_id
-                    for key in ("id", "job_id")
-                    if key in snapshot
-                )
-            ):
+            if not _snapshot_matches_job(snapshot, job_id):
                 # Corrupt evidence is not absence: do not advertise JOB_NOT_FOUND
                 # or permit a caller to infer that a replacement is safe.
                 raise HTTPException(
@@ -266,6 +299,7 @@ async def jobs_resolve_submission(
             snapshot = None
         if (
             not isinstance(snapshot, dict)
+            or not _snapshot_matches_job(snapshot, job_id)
             or str(snapshot.get("status", "")) not in TERMINAL_STATES
             or str(snapshot.get("owner_id", "")) != claim["owner_id"]
         ):

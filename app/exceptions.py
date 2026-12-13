@@ -9,6 +9,14 @@ class JobNotFoundError(Exception):
         super().__init__(f"Job {job_id} not found")
 
 
+class JobSnapshotUnprovenError(Exception):
+    """A retained job record exists but cannot be decoded as an object."""
+
+
+class JobSnapshotUnavailableError(Exception):
+    """The retained job store is unavailable, not proven empty."""
+
+
 class PermissionDeniedError(Exception):
     """Raised when the caller does not own the requested resource."""
 
