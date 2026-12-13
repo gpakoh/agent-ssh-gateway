@@ -540,6 +540,46 @@ def _qualify_mode(
           f"runtime_graph=exact {mode} persistent_cache=absent")
 
 
+def qualify_installed(stream: BinaryIO, base: str) -> None:
+    """Exercise an existing dependency runtime with a private source checkout.
+
+    No uv run, installer, editable project metadata or copied dependency tree.
+    Qualification only: the outer runner pins the complete image and enforces
+    a read-only root, no network and disposable bounded scratch.
+    """
+    with tempfile.TemporaryDirectory(prefix="image-installed-qualify-") as raw:
+        scratch = Path(raw)
+        project = scratch / "project"
+        before = extract_source(stream, project)
+        _require_no_source_overrides(project)
+        key, runtime, content = image.observe_installed_runtime(base, project=project)
+        home = scratch / "home"
+        home.mkdir(mode=0o700)
+        env = {
+            "PATH": str(runtime / "bin") + os.pathsep + os.defpath,
+            "HOME": str(home), "XDG_CACHE_HOME": str(home),
+            "TMPDIR": str(scratch), "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        python = str(runtime / "bin/python3")
+        with _read_only_checkout(project):
+            started = time.monotonic()
+            subprocess.run([python, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", *TESTS],
+                           cwd=project, env=env, check=True, timeout=120)
+            subprocess.run([python, "-B", "-m", "mypy", "--no-incremental",
+                            "--cache-dir", str(scratch / "mypy-cache"), *TYPE_TARGETS],
+                           cwd=project, env=env, check=True, timeout=120)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            _source_unchanged(project, before)
+            image._check_installed_graph(runtime, content, scratch)
+            if (project / ".venv").exists() or (project / ".venv").is_symlink():
+                raise ValueError("unexpected project environment")
+            if {p.relative_to(project).as_posix() for p in project.rglob("*")
+                    if not p.is_dir()} != set(before):
+                raise ValueError("installed runtime consumer changed source entries")
+        print(f"INSTALLED_RUNTIME_CONSUMED key={key} checks_ms={elapsed_ms} "
+              "installations=0 copied_dependency_envs=0 source_nonwritable=true runtime_graph=exact")
+
+
 def qualify_editable(stream: BinaryIO, base: str) -> None:
     with tempfile.TemporaryDirectory(prefix="image-editable-qualify-") as raw:
         scratch = Path(raw)
@@ -553,6 +593,9 @@ def qualify_editable(stream: BinaryIO, base: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "installed-runtime":
+        qualify_installed(sys.stdin.buffer, sys.argv[2])
+        raise SystemExit(0)
     if len(sys.argv) != 2:
-        raise SystemExit("usage: verifier_editable_image BASE_REFERENCE < trusted-source.tar")
+        raise SystemExit("usage: verifier_editable_image [installed-runtime] BASE_REFERENCE < trusted-source.tar")
     qualify_editable(sys.stdin.buffer, sys.argv[1])

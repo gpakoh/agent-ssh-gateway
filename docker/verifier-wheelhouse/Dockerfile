@@ -12,6 +12,10 @@ COPY examples/mcp_server/agent_paths.py examples/mcp_server/agent_source_lifecyc
 RUN chmod 0755 /opt/mcp-wheelhouse-qualifier /opt/mcp-wheelhouse-qualifier/examples /opt/mcp-wheelhouse-qualifier/examples/mcp_server && \
     timeout -k 10 1800 /usr/bin/python3 -B -m examples.mcp_server.verifier_wheelhouse_image publish /opt/mcp-wheelhouse-qualifier "$SSHD_BASE"
 
+# Install the exact verified graph once at its final path. Consumers reuse
+# this immutable image layer; no dependency copy or installation on a hit.
+RUN timeout -k 10 300 /usr/bin/python3 -B -m examples.mcp_server.verifier_wheelhouse_image publish-installed "$SSHD_BASE"
+
 # Separate build-only dependency: not part of the installed runtime graph.
 # The requirements hash is checked by pip at acquisition and again by
 # the unprivileged consumer against the fixed helper contract.

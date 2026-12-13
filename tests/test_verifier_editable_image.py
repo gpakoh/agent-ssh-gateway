@@ -443,6 +443,40 @@ def test_candidate_bootstrap_exit_contract(monkeypatch, capsys, tmp_path, outcom
     assert captured.err == ("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown\n" if rc == 90 else "")
 
 
+def test_installed_qualification_runs_only_checks_with_private_source(monkeypatch, capsys, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("actual nonroot permission check")
+    runtime = tmp_path / "immutable-runtime"
+    runtime.mkdir()
+    content = b"demo==1.0 --hash=sha256:unused\n"
+    calls = []
+
+    def observe(base, *, project):
+        assert base == "fixture-base"
+        assert not (project / ".venv").exists()
+        return "a" * 64, runtime, content
+
+    def run(argv, *, cwd, env, check, timeout):
+        assert argv[0] == str(runtime / "bin/python3")
+        assert argv[1:3] == ["-B", "-m"]
+        assert not os.access(cwd, os.W_OK)
+        assert not (cwd / ".venv").exists()
+        assert check and timeout == 120
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert Path(env["HOME"]).is_relative_to(cwd.parent)
+        assert not any(name.startswith("UV_") for name in env)
+        calls.append(argv[3])
+
+    monkeypatch.setattr(image, "observe_installed_runtime", observe)
+    monkeypatch.setattr(image, "_check_installed_graph", lambda *_args: None)
+    monkeypatch.setattr(editable.subprocess, "run", run)
+    monkeypatch.setattr(editable, "install_project_environment",
+                        lambda *_a, **_kw: pytest.fail("unexpected installation"))
+    editable.qualify_installed(_archive(_files()), "fixture-base")
+    assert calls == ["pytest", "mypy"]
+    assert "installations=0 copied_dependency_envs=0" in capsys.readouterr().out
+
+
 def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
     monkeypatch.setattr(editable.os, "geteuid", lambda: 0)
     with pytest.raises(ValueError, match="nonroot"):
