@@ -174,3 +174,72 @@ class TestJobWaitEndpoint:
                 assert data["completed_at"] == (None if unproven else 1000.5)
                 assert data["exit_code"] == 71
         assert "completed_at" not in row
+
+
+    @pytest.mark.parametrize(
+        "ids",
+        [
+            {},
+            {"job_id": "other-job"},
+            {"id": "other-job"},
+            {"job_id": "job-1", "id": "other-job"},
+            {"job_id": "other-job", "id": "job-1"},
+            {"job_id": None, "id": "job-1"},
+            {"job_id": True},
+            {"job_id": 1},
+            {"job_id": ""},
+            {"job_id": " job-1"},
+        ],
+    )
+    def test_retained_snapshot_requires_exact_job_identity(self, monkeypatch, ids):
+        from app import state as _app_state
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        row = {key: value for key, value in MOCK_JOB.items() if key != "job_id"}
+        row.update(ids)
+        redis = MagicMock()
+        redis.get_job = AsyncMock(return_value=row)
+        monkeypatch.setattr(_app_state, "redis_queue", redis)
+        headers = {"X-API-Key": "secret-42"}
+        for route in ("status", "result", "wait", "cancel"):
+            request = client.post if route == "cancel" else client.get
+            resp = request(f"/api/jobs/job-1/{route}", headers=headers)
+            assert resp.status_code == 409
+            assert resp.json()["detail"]["code"] == "JOB_SNAPSHOT_UNPROVEN"
+            assert "other-job" not in resp.text
+        _app_state.job_manager.cancel_job.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "ids", [{"id": "job-1"}, {"job_id": "job-1"}, {"id": "job-1", "job_id": "job-1"}]
+    )
+    def test_retained_snapshot_accepts_consistent_legacy_and_current_ids(self, monkeypatch, ids):
+        from app import state as _app_state
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        row = {key: value for key, value in MOCK_JOB.items() if key != "job_id"}
+        row.update(ids)
+        redis = MagicMock()
+        redis.get_job = AsyncMock(return_value=row)
+        monkeypatch.setattr(_app_state, "redis_queue", redis)
+        for route in ("status", "result", "wait"):
+            resp = client.get(
+                f"/api/jobs/job-1/{route}", headers={"X-API-Key": "secret-42"}
+            )
+            assert resp.status_code == 200
+            assert resp.json()["job_id"] == "job-1"
+        assert row == {**{k: v for k, v in MOCK_JOB.items() if k != "job_id"}, **ids}
+
+    @pytest.mark.parametrize("snapshot", [[], "malformed", 42, False])
+    def test_invalid_redis_snapshot_is_not_absence(self, monkeypatch, snapshot):
+        from app import state as _app_state
+
+        client = self._client(monkeypatch)
+        _app_state.job_manager.get_job = AsyncMock(return_value=None)
+        redis = MagicMock()
+        redis.get_job = AsyncMock(return_value=snapshot)
+        monkeypatch.setattr(_app_state, "redis_queue", redis)
+        resp = client.get("/api/jobs/job-1/status", headers={"X-API-Key": "secret-42"})
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["code"] == "JOB_SNAPSHOT_UNPROVEN"
