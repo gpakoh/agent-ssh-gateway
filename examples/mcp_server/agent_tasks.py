@@ -2116,7 +2116,7 @@ def _safe_job_summary(job_status, job_id: str | None) -> dict[str, Any] | None:
         return {"job_id": job_id, "known": False, "error": "job_status returned non-object"}
     if snapshot.get("job_id") != job_id:
         return {"job_id": job_id, "known": False, "error": "gateway job identity mismatch"}
-    summary: dict[str, Any] = {"job_id": job_id, "known": True}
+    summary = {"job_id": job_id, "known": True}
     if gateway_terminal_evidence_unproven(snapshot):
         summary["terminal_evidence_unproven"] = True
     for key in ("status", "exit_code", "created_at", "started_at", "finished_at"):
