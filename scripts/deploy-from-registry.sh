@@ -49,11 +49,11 @@ fi
 
 # Operator-controlled opt-in for the independent Quart Media API. Never let a
 # custom Compose override bypass the reviewed overlay or its secret preflight.
-BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
 if $ACTIVATE_VERIFIER_OVERLAY && [ -n "${COMPOSE:-}" ]; then
   echo "Verifier overlay activation requires the standard Compose project" >&2
   exit 1
 fi
+BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
 # ComfyUI is a host-specific, optional checkout. Keep its mount out of the
 # generic public Compose and preserve the overlay in every rollback path.
 COMFYUI_CONFIG_OVERLAY_ENABLED="${COMFYUI_CONFIG_OVERLAY_ENABLED:-false}"
