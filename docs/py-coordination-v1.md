@@ -35,7 +35,16 @@
 реальных определений. `gitea_get_issue`, PR read tools и coordination показывают
 назначенные метки с ID, именем, цветом и `labels_complete`. Пустой список при
 `labels_complete=false` не является доказательством отсутствия меток.
-Название Issue не является меткой приоритета.
+Название Issue не является меткой приоритета. Gitea Issue/PR read, inbox,
+thread и Kanban показывают `priority`, `priority_label_id`, `priority_color`,
+`priority_state` (assigned/unassigned/unknown/conflict/noncanonical/invalid_color),
+`title_priority_hint`, `legacy_title_only_p0`. Авторитетен только единственный
+точный P0–P3, для P0 обязателен красный ff0000 (регистр hex и ведущий # не
+влияют на проверку). Известные legacy-варианты вроде priority/P1 не
+повышаются до канонического приоритета. Неполные метки — unknown; два
+приоритетных имени — conflict; текстовый P0 без метки только диагностический
+признак. Данные не являются mutation lease или подтверждением каталога.
+Порядок/пагинация не меняются. GitHub payload остаётся без этих полей.
 
 `gitea_add_issue_label` — отдельная операция только write-mode с
 `mcp:repo` + `mcp:admin`. Требуются права администратора репозитория,

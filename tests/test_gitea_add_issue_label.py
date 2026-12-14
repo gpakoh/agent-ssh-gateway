@@ -104,6 +104,7 @@ async def test_already_present_is_read_only(monkeypatch):
 @pytest.mark.parametrize("kind", [
     "stale", "drift", "pr", "unknown", "bad_labels", "missing_catalog",
     "wrong_color", "duplicate_name", "duplicate_id", "full_catalog", "priority_conflict",
+    "legacy_priority_conflict",
     "no_admin", "audit_failed",
 ])
 async def test_preflight_refuses_without_post(monkeypatch, kind):
@@ -135,8 +136,9 @@ async def test_preflight_refuses_without_post(monkeypatch, kind):
                 for index in range(limit)
             ]
         client.list_repo_labels = full_page
-    elif kind == "priority_conflict":
-        client.labels.append({"id": 8, "name": "P1", "color": "abcdef"})
+    elif kind in {"priority_conflict", "legacy_priority_conflict"}:
+        name = "P1" if kind == "priority_conflict" else "priority/P1"
+        client.labels.append({"id": 8, "name": name, "color": "abcdef"})
         kwargs["expected_label_ids"] = [3, 8]
     elif kind == "no_admin":
         client.admin = False
@@ -169,7 +171,9 @@ async def test_unknown_outcome_never_retries(monkeypatch, kind):
     {"owner": "../bad"}, {"issue_number": True}, {"label_id": 0},
     {"expected_label_ids": [3, 3]}, {"expected_label_ids": [True]},
     {"expected_label_ids": list(range(1, 102))}, {"expected_label_name": "\n"},
-    {"expected_label_color": "red"}, {"expected_updated_at": "bad"},
+    {"expected_label_color": "red"}, {"expected_label_color": "abcdef"},
+    {"expected_label_name": "p0"}, {"expected_label_name": "priority/P0"},
+    {"expected_updated_at": "bad"},
     {"reason": "x"},
 ])
 async def test_invalid_input_fails_before_remote(monkeypatch, kwargs):
