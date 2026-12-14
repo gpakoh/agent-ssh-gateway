@@ -2305,7 +2305,7 @@ jobs:
         run: |
           set -euo pipefail
           log_file="$(mktemp)"
-          if ! /media/1TB/Anaconda/bin/uv run pytest tests/test_mcp_oauth_host_smoke.py -v --tb=short >"$log_file" 2>&1; then
+          if ! /media/1TB/Anaconda/bin/uv run pytest tests/test_mcp_oauth_host_smoke.py -v -rP --tb=short >"$log_file" 2>&1; then
             cat "$log_file"
             echo "::group::Recent OAuth DCR/provisioning phases (fixed-shape only)"
             # Strict fixed-shape filter: never print raw Docker logs or secrets.
@@ -2324,6 +2324,10 @@ jobs:
           fi
           if ! grep -Eq "1 passed" "$log_file"; then
             echo "::error::OAuth black-box host-smoke must be exactly 1 PASS, never SKIP"
+            exit 1
+          fi
+          if ! grep -Eq '^REPO_LABELS_PASS count=([0-9]|[1-4][0-9]) more_pages_possible=false$|^REPO_LABELS_PASS count=50 more_pages_possible=true$' "$log_file"; then
+            echo "::error::OAuth black-box host-smoke missing repository label read proof"
             exit 1
           fi
 

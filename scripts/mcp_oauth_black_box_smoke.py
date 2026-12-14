@@ -36,6 +36,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import sys
@@ -62,10 +63,13 @@ def _docker_probe_enabled() -> bool:
     return os.environ.get("MCP_SMOKE_DOCKER", "") == "1"
 
 
+def _repo_label_probe_enabled() -> bool:
+    return os.environ.get("MCP_SMOKE_REPO_LABELS", "") == "1"
+
+
 def _smoke_scope() -> str:
-    # Production host-smoke requests the existing Docker scope only for
-    # one read-only inventory call. Keep the standalone default unchanged.
-    return SCOPE + " mcp:docker" if _docker_probe_enabled() else SCOPE
+    scope = SCOPE + " mcp:docker" if _docker_probe_enabled() else SCOPE
+    return scope + " mcp:repo" if _repo_label_probe_enabled() else scope
 
 
 def _required_schema() -> tuple[str, tuple[str, ...]]:
@@ -167,8 +171,11 @@ def _http_stage(method: str, path: str, body: dict[str, Any] | None) -> str:
         name = raw_name if isinstance(raw_name, str) else ""
         if name == "tools/call":
             params = (body or {}).get("params")
-            if isinstance(params, dict) and params.get("name") == "docker_ps":
-                return "docker_ps"
+            if isinstance(params, dict):
+                if params.get("name") == "docker_ps":
+                    return "docker_ps"
+                if params.get("name") == "gitea_list_repo_labels":
+                    return "repo_labels"
         return {
             "initialize": "initialize",
             "tools/list": "tools_list",
@@ -405,6 +412,57 @@ def _validate_docker_probe(response: dict[str, Any]) -> None:
         raise SmokeError("docker_ps invalid inventory row")
 
 
+def _validate_repo_label_probe(response: dict[str, Any]) -> tuple[int, bool]:
+    """Independently verify the fixed, bounded read-only catalog response."""
+    if response.get("isError") is not False:
+        raise SmokeError("repo labels call failed")
+    content = response.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        raise SmokeError("repo labels content invalid")
+    entry = content[0]
+    if not isinstance(entry, dict) or entry.get("type") != "text" or not isinstance(entry.get("text"), str):
+        raise SmokeError("repo labels content invalid")
+    payload = json.loads(entry["text"])
+    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("tool") != "gitea_list_repo_labels":
+        raise SmokeError("repo labels payload unsuccessful")
+    data = payload.get("result")
+    if not isinstance(data, dict) or data.get("owner") != "gpakoh" or data.get("repo") != DEFAULT_PROJECT:
+        raise SmokeError("repo labels identity mismatch")
+    items, count = data.get("items"), data.get("count")
+    if (
+        type(data.get("page")) is not int or data["page"] != 1
+        or type(data.get("per_page")) is not int or data["per_page"] != 50
+        or type(count) is not int or not isinstance(items, list)
+        or count != len(items) or count > 50
+    ):
+        raise SmokeError("repo labels page invalid")
+    more = count == 50
+    if (
+        data.get("more_pages_possible") is not more or data.get("truncated") is not more
+        or "next_page" not in data or data["next_page"] != (2 if more else None)
+        or data.get("page_limit_reached") is not False
+    ):
+        raise SmokeError("repo labels pagination inconsistent")
+    seen: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"id", "name", "color", "description"}:
+            raise SmokeError("repo label definition invalid")
+        identifier, name, color, description = item["id"], item["name"], item["color"], item["description"]
+        if (
+            type(identifier) is not int or identifier <= 0 or identifier in seen
+            or not isinstance(name, str) or not 1 <= len(name) <= 128
+            or not name.strip() or not name.isprintable()
+            or not isinstance(color, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", color)
+            or (description is not None and (
+                not isinstance(description, str) or len(description) > 2048
+                or any(not c.isprintable() and c not in "\n\r\t" for c in description)
+            ))
+        ):
+            raise SmokeError("repo label definition invalid")
+        seen.add(identifier)
+    return count, more
+
+
 def _terminate_session(token: str, sid: str) -> None:
     status, _, _, _ = _req("DELETE", "/mcp", sid=sid, token=token)
     if status not in (200, 204):
@@ -476,6 +534,13 @@ def main() -> int:
                 "arguments": {"limit": 1},
             }, sid=sid)
             _validate_docker_probe(docker_result)
+        if _repo_label_probe_enabled():
+            label_result, _ = _mcp_call(token, "tools/call", {
+                "name": "gitea_list_repo_labels",
+                "arguments": {"owner": "gpakoh", "repo": DEFAULT_PROJECT, "page": 1, "limit": 50},
+            }, sid=sid)
+            count, more = _validate_repo_label_probe(label_result)
+            print(f"REPO_LABELS_PASS count={count} more_pages_possible={str(more).lower()}")
         rc = 0
     except SmokeError:
         # Error payloads (including raw upstream JSON) are not safe to echo.
