@@ -187,6 +187,43 @@ def _truncate_body(body: str) -> tuple[str, bool]:
     return head + marker, True
 
 
+class LabelCatalogSchemaError(ValueError):
+    """Invalid or oversized provider label page."""
+
+
+def repo_label_page(raw: Any, *, page: int, limit: int) -> dict[str, Any]:
+    """Project exact label definitions; never silently drop malformed rows."""
+    if not isinstance(raw, list) or len(raw) > limit:
+        raise LabelCatalogSchemaError("Invalid Gitea label page")
+    items: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise LabelCatalogSchemaError("Invalid Gitea label definition")
+        identifier, name, color = item.get("id"), item.get("name"), item.get("color")
+        description = item.get("description")
+        if (
+            type(identifier) is not int or identifier <= 0 or identifier in seen
+            or not isinstance(name, str) or not 1 <= len(name) <= 128
+            or not name.strip() or not name.isprintable()
+            or not isinstance(color, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", color)
+            or (description is not None and (
+                not isinstance(description, str) or len(description) > 2048
+                or any(not c.isprintable() and c not in "\n\r\t" for c in description)
+            ))
+        ):
+            raise LabelCatalogSchemaError("Invalid Gitea label definition")
+        seen.add(identifier)
+        items.append({"id": identifier, "name": name, "color": color, "description": description})
+    more = len(items) == limit
+    return {
+        "items": items, "count": len(items), "page": page, "per_page": limit,
+        "truncated": more, "more_pages_possible": more,
+        "next_page": page + 1 if more and page < 500 else None,
+        "page_limit_reached": more and page == 500,
+    }
+
+
 def minimize_issue_payload(data: dict[str, Any], *, provider: str) -> dict[str, Any]:
     """Return compact issue/PR metadata without embedded user PII or noise.
 

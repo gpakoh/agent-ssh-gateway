@@ -45,11 +45,13 @@ from examples.mcp_client_remote.fleet.github_client import (
 )
 from examples.mcp_client_remote.fleet.shared import (
     IssueCommentSchemaError,
+    LabelCatalogSchemaError,
     classify_gitea_issue,
     issue_comment_timeline_page,
     list_confirmed_gitea_issues,
     list_pagination_meta,
     minimize_issue_payload,
+    repo_label_page,
     validate_repo_owner_or_name,
     validate_repo_path,
 )
@@ -2317,6 +2319,31 @@ async def gitea_get_issue(owner: str, repo: str, issue_number: int) -> dict[str,
     except Exception as exc:
         return _remote_api_error("gitea_get_issue", "gitea", exc)
     return tool_success("gitea_get_issue", result=data, source="gitea")
+
+
+async def gitea_list_repo_labels(
+    owner: str, repo: str, page: int = 1, limit: int = 30
+) -> dict[str, Any]:
+    """Read one bounded Gitea repository label definition page (not a mutation lease)."""
+    tool = "gitea_list_repo_labels"
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    for field, value, maximum in (("page", page, 500), ("limit", limit, gitea_client.MAX_LIMIT)):
+        if invalid := _gitea_read_pagination_error(tool, field, value, max_value=maximum):
+            return invalid
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(tool=tool, code="DEPENDENCY_MISSING", message="GITEA_TOKEN not configured", source="gitea")
+    try:
+        async with _server_gitea_client()(token) as client:
+            raw = await client.list_repo_labels(owner, repo, page=page, limit=limit)
+            data = repo_label_page(raw, page=page, limit=limit)
+            data.update(owner=owner, repo=repo)
+    except LabelCatalogSchemaError as exc:
+        return tool_error(tool, "REMOTE_SCHEMA_INVALID", str(exc), source="gitea")
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
+    return tool_success(tool, result=data, source="gitea")
 
 
 async def gitea_list_issue_comments(
@@ -9323,6 +9350,7 @@ def register_all() -> None:
     register_tool("gitea_get_file")(gitea_get_file)
     register_tool("gitea_list_issues")(gitea_list_issues)
     register_tool("gitea_get_issue")(gitea_get_issue)
+    register_tool("gitea_list_repo_labels")(gitea_list_repo_labels)
     register_tool("gitea_list_issue_comments")(gitea_list_issue_comments)
     register_tool("gitea_close_issue")(gitea_close_issue)
     register_tool("gitea_reopen_issue")(gitea_reopen_issue)

@@ -88,6 +88,7 @@ ALLOWED_ENDPOINTS = frozenset(
         "/repos/{owner}/{repo}/issues",
         "/repos/{owner}/{repo}/issues/{number}",
         "/repos/{owner}/{repo}/issues/{number}/timeline",
+        "/repos/{owner}/{repo}/labels",
         "/repos/{owner}/{repo}/pulls",
         "/repos/{owner}/{repo}/pulls/{number}",
         "/repos/{owner}/{repo}/actions/runs",
@@ -1367,6 +1368,20 @@ class GiteaClient:
             owner=owner,
             repo=repo,
             number=issue_number,
+        )
+
+    async def list_repo_labels(
+        self, owner: str, repo: str, *, page: int = 1, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Read one bounded repository label definition page."""
+        page = _validate_positive_int(page, "page")
+        limit = _validate_positive_int(limit, "limit")
+        if page > 500 or limit > MAX_LIMIT:
+            raise ValueError("label pagination exceeds maximum")
+        return await self._get(
+            "/repos/{owner}/{repo}/labels",
+            params={"page": page, "limit": limit},
+            owner=owner, repo=repo,
         )
 
     async def list_issue_timeline(
