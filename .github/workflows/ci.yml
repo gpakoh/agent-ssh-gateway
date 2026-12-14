@@ -11,6 +11,16 @@ on:
         description: Exact current master commit to rebuild and deploy (40 lowercase hex)
         type: string
         required: true
+      overlay_image_id:
+        description: Exact previously qualified local image ID, or disabled (empty for normal release)
+        type: string
+        required: false
+        default: ''
+      overlay_base_digest:
+        description: Exact current deployed SSHD digest (64 lowercase hex; required for overlay operation)
+        type: string
+        required: false
+        default: ''
 
 # MAJOR audit finding: this workflow's deploy job runs
 # scripts/deploy-from-registry.sh directly against the host's live
@@ -1440,7 +1450,7 @@ jobs:
     # deploy's container an explicit image (nod-ci-docker-e2e, the same
     # job image the Gitea runner's label already uses).
     needs: [scope]
-    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))))
+    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha && !inputs.overlay_image_id && !inputs.overlay_base_digest))))
     runs-on: docker-e2e-ci
     timeout-minutes: 20
     # The pinned runner image defaults to POSIX sh (dash), but image smoke
@@ -1983,6 +1993,45 @@ jobs:
         env:
           DEPLOY_SHA: ${{ github.sha }}
         run: bash scripts/deploy-from-registry.sh
+
+  activate-verifier-overlay:
+    # Same master workflow concurrency as normal release. Explicit overlay
+    # input selects this job instead of build-and-push/deploy. Partial input
+    # reaches the activation validator, never falls through to a rebuild.
+    needs: [scope]
+    if: github.server_url != 'https://github.com' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha && (inputs.overlay_image_id || inputs.overlay_base_digest)
+    runs-on: docker-e2e-ci
+    timeout-minutes: 20
+    container:
+      image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
+      volumes:
+        - /media/1TB/Python/web_ssh/web-ssh-gateway/docker/.env:/deploy/web-ssh-gateway.env:ro
+        - ssh-gateway-deploy-state:/deploy/web-ssh-gateway-state:ro
+    env:
+      MCP_COMPOSE_DOCKER_CONFIG_VOLUME: mcp-compose-registry-auth
+      MCP_ACTIONS_SECRET_SOURCE_VOLUME: mcp-actions-secret-sources
+      DEPLOY_STATE_DIR: /deploy/web-ssh-gateway-state
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Link read-only runtime inputs and verify master
+        shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          test ! -e docker/.env
+          ln -s /deploy/web-ssh-gateway.env docker/.env
+          python3 scripts/ci_manual_release_guard.py
+      - name: Activate qualified image without rebuilding
+        shell: bash
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          VERIFIER_OVERLAY_ACTIVATION_IMAGE: ${{ inputs.overlay_image_id }}
+          VERIFIER_OVERLAY_ACTIVATION_BASE: ${{ inputs.overlay_base_digest }}
+        run: bash scripts/deploy-from-registry.sh --activate-verifier-overlay
 
   host-smoke:
     # Authoritative live host-smoke gate. Sequential regression contract
