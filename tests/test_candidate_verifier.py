@@ -34,6 +34,32 @@ def _configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return staging
 
 
+@pytest.mark.parametrize("case", ["disabled", "eligible", "unsupported", "stale-base", "incomplete", "mutable", "same-image"])
+def test_explicit_overlay_pin_selection(monkeypatch, tmp_path, case):
+    _configure(monkeypatch, tmp_path)
+    base = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    overlay = "registry.invalid/verifier-overlay@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_VERIFIER_IMAGE", base)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_IMAGE", raising=False)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_BASE", raising=False)
+    checks = ["uv run --extra dev pytest -q tests/test_build_info.py"]
+    if case != "disabled":
+        monkeypatch.setenv("MCP_VERIFIER_OVERLAY_IMAGE",
+                           "registry.invalid/overlay:latest" if case == "mutable" else base if case == "same-image" else overlay)
+        if case != "incomplete":
+            monkeypatch.setenv("MCP_VERIFIER_OVERLAY_BASE",
+                               base.replace("a" * 64, "c" * 64) if case == "stale-base" else base)
+    if case == "unsupported":
+        checks.append("ruff check app")
+    if case in {"incomplete", "mutable", "same-image"}:
+        with pytest.raises(CandidateVerificationError) as caught:
+            candidate_verifier_module._selected_verifier_image(checks)
+        assert caught.value.code == "VERIFIER_ENV_UNAVAILABLE"
+    else:
+        expected = (overlay, base) if case == "eligible" else (base, "")
+        assert candidate_verifier_module._selected_verifier_image(checks) == expected
+
+
 def _run_id_from_script(script: str) -> str:
     match = re.search(r"(?m)^RUN_ID=([0-9a-f]+)$", script)
     assert match is not None, "verifier script must embed RUN_ID"
@@ -316,6 +342,41 @@ def test_ephemeral_docker_argv_has_narrow_security_boundary(
     assert "agent_runtime" not in joined
     assert "internal_net" not in joined
     assert "verifier_net" not in joined
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_overlay_selection_binds_actual_container_and_receipt(monkeypatch, tmp_path, eligible):
+    staging = _configure(monkeypatch, tmp_path)
+    base = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    overlay = "registry.invalid/verifier-overlay@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_VERIFIER_IMAGE", base)
+    monkeypatch.setenv("MCP_VERIFIER_OVERLAY_IMAGE", overlay)
+    monkeypatch.setenv("MCP_VERIFIER_OVERLAY_BASE", base)
+    expected = overlay if eligible else base
+    checks = ["pytest -q tests/test_build_info.py"] if eligible else ["pytest -q tests"]
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "run":
+            assert argv[argv.index("--entrypoint") + 2] == expected
+            assert ("--pull" in argv) == eligible
+            if eligible:
+                assert argv[argv.index("--pull") + 1] == "never"
+            script = kwargs["input"]
+            assert ("--verify-overlay-base " + base in script) == eligible
+            if eligible:
+                assert script.index("--verify-overlay-base") < script.index("git clone")
+            return subprocess.CompletedProcess(
+                argv, 0, _receipt_line(_run_id_from_script(script), expected, 0, checks[0]), ""
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    receipt = verify_candidate_via_docker(staging_root=staging, expected_sha="3" * 40,
+                                          required_checks=checks, runner=runner)
+    assert receipt["verifier_image"] == expected
+    assert receipt["checks"][0]["verifier_image"] == expected
+    assert [argv[1] for argv in calls] == ["run", "rm"]
 
 
 def test_ephemeral_verifier_mounts_configured_android_sdk_read_only(

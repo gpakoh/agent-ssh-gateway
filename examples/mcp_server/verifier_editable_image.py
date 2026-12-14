@@ -594,7 +594,26 @@ def bootstrap_candidate_environment(
     return key, env
 
 
+def verify_overlay_base(expected: str) -> None:
+    """Bind the image-owned base to the independently selected deployment pin."""
+    if os.geteuid() == 0:
+        raise ValueError("private overlay requires nonroot")
+    if _read_baked_base_reference(QUALIFIER_ROOT) != expected:
+        raise ValueError("private overlay base pin mismatch")
+    if not os.statvfs(image.INSTALLED_ROOT).f_flag & os.ST_RDONLY:
+        raise ValueError("private overlay requires read-only installed runtime")
+    image._trusted(image.INSTALLED_ROOT, directory=True)
+    image._trusted(image.INSTALLED_ROOT / "receipt.json")
+
+
 def candidate_bootstrap_main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "--verify-overlay-base":
+        try:
+            verify_overlay_base(argv[1])
+        except _BOOTSTRAP_ERRORS:
+            print("PRIVATE_OVERLAY_BASE_PIN_FAILED", file=sys.stderr)
+            return 90
+        return 0
     overlay = len(argv) == 2 and argv[0] == "--private-overlay"
     if not overlay and len(argv) != 1:
         return 90
@@ -843,7 +862,7 @@ def qualify_candidate_overlay(stream: BinaryIO, base: str, verifier_image: str) 
         run_id = "a" * 32
         script = verifier.build_candidate_verifier_script(
             staging_root=project, expected_sha=sha, required_checks=checks,
-            run_id=run_id, verifier_image=verifier_image,
+            run_id=run_id, verifier_image=verifier_image, overlay_base_image=base,
         ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(project))}", 1)
         result = subprocess.run(["/bin/sh"], input=script, env=env, cwd=scratch,
                                 text=True, capture_output=True, timeout=300, check=False)

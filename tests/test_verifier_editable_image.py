@@ -608,6 +608,35 @@ def test_private_overlay_candidate_entrypoint_is_fail_closed(tmp_path, monkeypat
         assert captured.err == "WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=private_overlay reason=unknown\n"
 
 
+@pytest.mark.parametrize("case", ["match", "mismatch", "writable", "corrupt", "root"])
+def test_overlay_base_pin_verified_before_graph_admission(tmp_path, monkeypatch, capsys, case):
+    from types import SimpleNamespace
+
+    expected = "registry.invalid/sshd@sha256:" + "a" * 64
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 0 if case == "root" else 1000)
+    monkeypatch.setattr(editable, "_read_baked_base_reference",
+                        lambda _path: expected if case != "mismatch" else "other")
+    monkeypatch.setattr(editable.os, "statvfs",
+                        lambda _path: SimpleNamespace(f_flag=0 if case == "writable" else os.ST_RDONLY))
+    calls = []
+
+    def trusted(path, **kwargs):
+        calls.append(path)
+        if case == "corrupt":
+            raise ValueError("private diagnostic")
+
+    monkeypatch.setattr(image, "_trusted", trusted)
+    monkeypatch.setattr(image, "INSTALLED_ROOT", tmp_path)
+    assert editable.candidate_bootstrap_main(["--verify-overlay-base", expected]) == (0 if case == "match" else 90)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    if case == "match":
+        assert calls == [tmp_path, tmp_path / "receipt.json"]
+        assert captured.err == ""
+    else:
+        assert captured.err == "PRIVATE_OVERLAY_BASE_PIN_FAILED\n"
+
+
 def test_private_overlay_workflow_reuses_same_image_without_new_pool():
     data = yaml.safe_load((ROOT / ".github/workflows/verifier-wheelhouse.yml").read_text())
     script = data["jobs"]["qualify-wheelhouse"]["steps"][1]["run"]

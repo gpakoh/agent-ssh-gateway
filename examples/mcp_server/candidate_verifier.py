@@ -1013,6 +1013,7 @@ def build_candidate_verifier_script(
     run_id: str | None = None,
     verifier_image: str = "",
     source_bundle: bool = False,
+    overlay_base_image: str = "",
 ) -> str:
     """Build a fail-closed verifier script that never writes candidate storage.
 
@@ -1077,6 +1078,17 @@ def build_candidate_verifier_script(
             *wheelhouse_bootstrap,
             '    fi',
         ]
+    overlay_preflight = []
+    if overlay_base_image:
+        if (not _private_overlay_checks_compatible(verifier_image, required_checks)
+                or not _pinned_image_reference(overlay_base_image)):
+            raise ValueError("invalid private overlay selection")
+        # Validate the selected image before looking at candidate-controlled
+        # metadata, including on a graph miss or non-Python project.
+        overlay_preflight = [
+            f'[ -d {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ ! -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ -f {_q(_WHEELHOUSE_HELPER)} ] && [ ! -L {_q(_WHEELHOUSE_HELPER)} ] || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+            f'{_WHEELHOUSE_COMMAND} --verify-overlay-base {_q(overlay_base_image)} >/dev/null 2>&1 || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+        ]
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -1087,6 +1099,7 @@ def build_candidate_verifier_script(
         'export MCP_TRUSTED_PATH',
         'MCP_CHECK_PATH=$MCP_TRUSTED_PATH',
         'export MCP_CHECK_PATH',
+        *overlay_preflight,
         'VERIFY_ROOT=$(mktemp -d /tmp/mcp-candidate-verify.XXXXXX) || exit 80',
         'cleanup() { chmod -R u+w "$VERIFY_ROOT" 2>/dev/null || true; rm -rf "$VERIFY_ROOT"; }',
         "trap cleanup EXIT",
@@ -1263,6 +1276,36 @@ def _validated_image() -> str:
     return value
 
 
+def _pinned_image_reference(value: str) -> bool:
+    return len(value) <= 512 and bool(
+        re.fullmatch(r"(?:[a-zA-Z0-9][a-zA-Z0-9_./:-]*@)?sha256:[0-9a-f]{64}", value)
+    )
+
+
+def _selected_verifier_image(required_checks: list[str]) -> tuple[str, str]:
+    """Select an independently operator-pinned overlay for the qualified subset.
+
+    Keep the ordinary SSHD image for all other checks. A later SSHD rollout
+    automatically disables the old overlay pin; invalid opt-in fails closed.
+    Neither a candidate nor an image-owned receipt may select the image.
+    """
+    base = _validated_image()
+    overlay = os.environ.get("MCP_VERIFIER_OVERLAY_IMAGE", "")
+    pinned_base = os.environ.get("MCP_VERIFIER_OVERLAY_BASE", "")
+    if not overlay and not pinned_base:
+        return base, ""
+    if (not _pinned_image_reference(overlay) or not _pinned_image_reference(pinned_base)
+            or overlay == pinned_base):
+        raise _cfg_failure(
+            "invalid private verifier overlay image/base pins",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+        )
+    if base != pinned_base or not _private_overlay_checks_compatible(overlay, required_checks):
+        return base, ""
+    return overlay, pinned_base
+
+
 def _validated_android_sdk_host_path(value: str | None = None) -> str | None:
     """Validate the operator-configured host SDK path used by Docker bind mount.
 
@@ -1354,6 +1397,7 @@ def build_ephemeral_verifier_argv(
     timeout_seconds: int,
     container_name: str | None = None,
     android_sdk_host_path: str | None = None,
+    local_image_only: bool = False,
 ) -> list[str]:
     """Build the fixed-security docker argv for one disposable verifier."""
     volume_subpath = _validated_volume_subpath(staging_root)
@@ -1370,6 +1414,7 @@ def build_ephemeral_verifier_argv(
     return [
         "docker",
         "run",
+        *(["--pull", "never"] if local_image_only else []),
         "-i",
         "--rm",
         "--name",
@@ -1449,7 +1494,7 @@ def verify_candidate_via_docker(
     """
     staging = _validated_staging_root(staging_root)
     volume_name = _validated_volume_name()
-    image = _validated_image()
+    image, overlay_base = _selected_verifier_image(required_checks)
     timeout = _verification_timeout()
     container_name = _new_verifier_container_name()
     run_id = secrets.token_hex(16)
@@ -1460,6 +1505,7 @@ def verify_candidate_via_docker(
         run_id=run_id,
         verifier_image=image,
         source_bundle=source_bundle,
+        overlay_base_image=overlay_base,
     )
     argv = build_ephemeral_verifier_argv(
         staging_root=staging,
@@ -1468,6 +1514,7 @@ def verify_candidate_via_docker(
         timeout_seconds=timeout,
         container_name=container_name,
         android_sdk_host_path=_validated_android_sdk_host_path(),
+        local_image_only=bool(overlay_base),
     )
 
     try:
