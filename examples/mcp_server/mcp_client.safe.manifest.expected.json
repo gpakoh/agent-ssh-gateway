@@ -51,6 +51,7 @@
     "coord_accept",
     "coord_update",
     "coord_close",
+    "gitea_add_issue_label",
     "docker_recover_deployment"
   ]
 }

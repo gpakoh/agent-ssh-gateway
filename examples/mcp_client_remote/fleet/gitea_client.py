@@ -1370,6 +1370,19 @@ class GiteaClient:
             number=issue_number,
         )
 
+    async def add_issue_label(
+        self, owner: str, repo: str, number: int, label_id: int,
+    ) -> None:
+        """One additive POST; caller owns exact state and durable intent guards."""
+        validate_repo_owner_or_name(owner, label="owner")
+        validate_repo_owner_or_name(repo, label="repo")
+        number = _validate_positive_int(number, "number")
+        label_id = _validate_positive_int(label_id, "label_id")
+        response = await self._client.post(
+            f"/repos/{owner}/{repo}/issues/{number}/labels", json={"labels": [label_id]},
+        )
+        response.raise_for_status()
+
     async def list_repo_labels(
         self, owner: str, repo: str, *, page: int = 1, limit: int = 30
     ) -> list[dict[str, Any]]:

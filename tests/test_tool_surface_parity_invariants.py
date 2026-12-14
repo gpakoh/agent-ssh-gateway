@@ -115,6 +115,10 @@ class TestLiveServerToolSurface:
         ],
         # A registered adapter and schema are not sufficient: the active
         # mcp_client_write allowlist must expose the tool in live tools/list.
+        "gitea_add_issue_label": [
+            "owner", "repo", "issue_number", "label_id", "expected_label_name",
+            "expected_label_color", "expected_label_ids", "expected_updated_at", "reason",
+        ],
         "gitea_close_issue": [
             "owner", "repo", "issue_number", "expected_updated_at", "reason",
         ],
