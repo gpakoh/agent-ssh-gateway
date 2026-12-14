@@ -97,6 +97,33 @@ class TestEnvelopeToCallToolResult:
         assert details["expected_head_sha"] == "5" * 40
 
 
+@pytest.mark.parametrize("phase,code", [
+    ("candidate_check", "CANDIDATE_CHECK_FAILED"),
+    ("verifier_env", "VERIFIER_ENV_UNAVAILABLE"),
+    ("verifier_bootstrap", "VERIFIER_BOOTSTRAP_FAILED"),
+])
+def test_unproven_verifier_cleanup_never_recommends_retry(phase, code):
+    from examples.mcp_server.candidate_verifier import CandidateVerificationError
+    from examples.mcp_server.mcp_infra.adapters.remote import _delivery_verification_error
+
+    result = _delivery_verification_error(
+        tool="gitea_push_verified_commit", project="demo", owner="owner",
+        repo="repo", destination_branch="fix/demo",
+        expected_base_sha="a" * 40, expected_head_sha="b" * 40,
+        allowed=["app.py"], checks=["true"],
+        exc=CandidateVerificationError(
+            "verification denied", code=code, phase=phase, retryable=False,
+            details={"cleanup_observation": "unproven", "mutation_occurred": False},
+        ),
+    )
+    assert result["ok"] is False
+    error = result["error"]
+    assert error["code"] == code
+    assert error["retryable"] is False
+    assert error["details"]["cleanup_observation"] == "unproven"
+    assert error["hint"] == "Reconcile the isolated verifier cleanup before considering another delivery attempt."
+
+
 class TestRegisteredToolIsErrorViaRealFastMCP:
     """Integration-level: drive real tool functions through the actual
     FastMCP instance's call_tool(), the same path a real MCP client hits."""

@@ -1468,11 +1468,44 @@ def _run(
     )
 
 
-def _force_remove(runner: Callable[..., Any], container_name: str) -> None:
+def _force_remove(runner: Callable[..., Any], container_name: str) -> bool:
+    """Observe removal or exact-name absence, not historical lifetime proof.
+
+    Normal --rm may have already removed the container. A failed rm is not
+    evidence of absence; require a successful, empty daemon inventory instead.
+    The name is generated here, not supplied by candidate code.
+    """
+    if not re.fullmatch(r"mcp-candidate-verifier-[0-9a-f]{24}", container_name):
+        return False
     try:
-        _run(runner, ["docker", "rm", "-f", container_name], timeout=30)
+        removed = _run(runner, ["docker", "rm", "-f", container_name], timeout=30)
+        rc = getattr(removed, "returncode", None)
+        if type(rc) is int and rc == 0:
+            return True
     except (OSError, subprocess.TimeoutExpired):
         pass
+    try:
+        inventory = _run(
+            runner,
+            ["docker", "ps", "-a", "--no-trunc", "--filter",
+             f"name=^/{container_name}$", "--format", "{{.Names}}"],
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    rc = getattr(inventory, "returncode", None)
+    return (
+        type(rc) is int and rc == 0
+        and getattr(inventory, "stdout", None) == ""
+        and getattr(inventory, "stderr", None) == ""
+    )
+
+
+def _mark_cleanup_unproven(error: CandidateVerificationError) -> None:
+    # Preserve the primary failure, but never recommend another attempt
+    # while the execution-scoped cleanup observation is unavailable.
+    error.retryable = False
+    error.details["cleanup_observation"] = "unproven"
 
 
 def verify_candidate_via_docker(
@@ -1517,49 +1550,71 @@ def verify_candidate_via_docker(
         local_image_only=bool(overlay_base),
     )
 
+    cleanup_observed = False
     try:
-        result = _run(runner, argv, input_text=script, timeout=timeout + 60)
-    except subprocess.TimeoutExpired as exc:
-        raise CandidateVerificationError(
-            "isolated candidate verification timed out",
-            code="VERIFIER_BOOTSTRAP_FAILED",
-            phase="verifier_bootstrap",
-            retryable=True,
-            details={
-                "phase": "verifier_bootstrap",
-                "mutation_occurred": False,
-                "exit_code": 124,
-            },
-        ) from exc
-    except OSError as exc:
-        raise CandidateVerificationError(
-            "isolated candidate verifier is unavailable",
-            code="VERIFIER_ENV_UNAVAILABLE",
-            phase="verifier_env",
-            retryable=True,
-            details={
-                "phase": "verifier_env",
-                "mutation_occurred": False,
-            },
-        ) from exc
-    finally:
-        # `--rm` handles the normal path; force removal covers timeout, client
-        # transport failure, or a verifier whose descendants kept PID 1 alive.
-        # The execution-scoped name guarantees cleanup cannot target another
-        # concurrent verifier. If the control-plane process itself dies, the
-        # in-container hard timeout bounds the orphan and `--rm` removes it.
-        _force_remove(runner, container_name)
+        try:
+            result = _run(runner, argv, input_text=script, timeout=timeout + 60)
+        except subprocess.TimeoutExpired as exc:
+            raise CandidateVerificationError(
+                "isolated candidate verification timed out",
+                code="VERIFIER_BOOTSTRAP_FAILED",
+                phase="verifier_bootstrap",
+                retryable=True,
+                details={
+                    "phase": "verifier_bootstrap",
+                    "mutation_occurred": False,
+                    "exit_code": 124,
+                },
+            ) from exc
+        except OSError as exc:
+            raise CandidateVerificationError(
+                "isolated candidate verifier is unavailable",
+                code="VERIFIER_ENV_UNAVAILABLE",
+                phase="verifier_env",
+                retryable=True,
+                details={
+                    "phase": "verifier_env",
+                    "mutation_occurred": False,
+                },
+            ) from exc
+        finally:
+            # --rm handles normal completion. An unsuccessful forced removal
+            # requires a fresh exact-name inventory; never infer absence from
+            # daemon error text. This is not a durable create/exit fence.
+            cleanup_observed = _force_remove(runner, container_name)
+    except BaseException as exc:
+        if not cleanup_observed:
+            if isinstance(exc, CandidateVerificationError):
+                _mark_cleanup_unproven(exc)
+            else:
+                logger.warning("verifier container cleanup observation unproven")
+        raise
 
     returncode = getattr(result, "returncode", None)
     exit_code = int(returncode) if returncode is not None else 1
     if exit_code != 0:
-        raise _structured_verifier_failure(
+        error = _structured_verifier_failure(
             exit_code,
             checks=required_checks,
             stdout=getattr(result, "stdout", "") or "",
             stderr=getattr(result, "stderr", "") or "",
             run_id=run_id,
             verifier_image=image,
+        )
+        if not cleanup_observed:
+            _mark_cleanup_unproven(error)
+        raise error
+    if not cleanup_observed:
+        raise CandidateVerificationError(
+            "isolated verifier cleanup could not be confirmed",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+            retryable=False,
+            details={
+                "phase": "verifier_env",
+                "mutation_occurred": False,
+                "cleanup_observation": "unproven",
+            },
         )
 
     checks = _parse_check_receipts(
@@ -1673,6 +1728,7 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> It
         ) from exc
 
     bundle_identity = None
+    retain_bundle = False
     try:
         try:
             materialize_registered_commit_bundle(
@@ -1710,10 +1766,22 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> It
                 code="CANDIDATE_SOURCE_UNAVAILABLE",
                 phase="source_resolution",
             ) from exc
-        yield staging
+        try:
+            yield staging
+        except CandidateVerificationError as exc:
+            retain_bundle = exc.details.get("cleanup_observation") == "unproven"
+            raise
+        except BaseException:
+            # An interruption may have lost the Docker create/exit evidence.
+            # Do not destroy a transport file potentially still in use.
+            retain_bundle = True
+            raise
     finally:
         try:
-            _cleanup_workspace_bundle(staging, fd, bundle_identity)
+            if retain_bundle:
+                logger.warning("verifier workspace bundle retained pending cleanup reconciliation")
+            else:
+                _cleanup_workspace_bundle(staging, fd, bundle_identity)
         finally:
             os.close(fd)
 

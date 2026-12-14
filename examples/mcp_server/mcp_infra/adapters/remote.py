@@ -307,7 +307,9 @@ def _delivery_verification_error(
             details.pop("output_tail", None)
 
     hint = None
-    if phase == "clean_tree_check":
+    if details.get("cleanup_observation") == "unproven":
+        hint = "Reconcile the isolated verifier cleanup before considering another delivery attempt."
+    elif phase == "clean_tree_check":
         hint = "Rebuild the candidate from the expected base so the delivery workspace is clean before the trusted push."
     elif phase == "allowed_files_check":
         hint = "Restrict the delivery commit to paths named by allowed_files and retry."
