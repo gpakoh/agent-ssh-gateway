@@ -226,7 +226,15 @@ def test_separate_qualification_workflow_never_deploys_or_publishes():
     data = yaml.safe_load(path.read_text())
     triggers = data.get("on", data.get(True))
     assert set(triggers) == {"pull_request", "workflow_dispatch"}
+    digest_input = triggers["workflow_dispatch"]["inputs"]["base_digest"]
+    assert digest_input["required"] is True and "default" not in digest_input
+    assert "scripts/qualify_verifier_base.py" in triggers["pull_request"]["paths"]
     job = data["jobs"]["qualify-wheelhouse"]
+    assert job["container"]["volumes"] == [
+        "ssh-gateway-deploy-state:/deploy/web-ssh-gateway-state:ro",
+    ]
+    assert job["env"]["BASE_DIGEST"] == "${{ inputs.base_digest || '' }}"
+    assert "scripts.qualify_verifier_base" in job["steps"][1]["run"]
     script = job["steps"][1]["run"]
     assert "docker image inspect \"$base\"" in script
     assert "docker image inspect --format '{{.Id}}' \"$image\"" in script
