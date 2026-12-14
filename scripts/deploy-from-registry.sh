@@ -622,8 +622,16 @@ deploy_services() {
     mcp_services=(mcp-oauth mcp-server)
   fi
   for service in "${mcp_services[@]}"; do
-    SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
+    # The plan is explicit for both directions; do not inherit stale pins
+    # from docker/.env or the calling shell when the executor base changes.
+    MCP_VERIFIER_OVERLAY_IMAGE="${DEPLOY_OVERLAY_IMAGE:-}" MCP_VERIFIER_OVERLAY_BASE="${DEPLOY_OVERLAY_BASE:-}" \
+      SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
   done
+}
+
+verify_overlay_release() {
+  python3 -m scripts.verifier_overlay_release verify --base "$1" \
+    --image="${DEPLOY_OVERLAY_IMAGE:-}" --overlay-base="${DEPLOY_OVERLAY_BASE:-}"
 }
 
 # Independently reconstruct a produced source bundle exactly as a consuming
@@ -828,6 +836,20 @@ NEW_GATEWAY_IMAGE=$(repo_digest "$GATEWAY_REPO:$DEPLOY_TAG")
 NEW_MCP_IMAGE=$(repo_digest "$MCP_REPO:$DEPLOY_TAG")
 NEW_EXECUTOR_IMAGE=$(repo_digest "$SSHD_REPO:$DEPLOY_TAG")
 
+# Snapshot the previously activated overlay before replacing OAuth. Reuse
+# only on the exact same executor digest; retain the old pair for rollback.
+# Unknown or malformed observations are a deployment blocker, not a miss.
+OVERLAY_PLAN=$(python3 -m scripts.verifier_overlay_release plan --state-dir "$STATE_DIR" \
+  --new-base "$NEW_EXECUTOR_IMAGE" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO") || exit 1
+read -r PREVIOUS_OVERLAY_IMAGE PREVIOUS_OVERLAY_BASE NEW_OVERLAY_IMAGE NEW_OVERLAY_BASE OVERLAY_EXTRA <<< "$OVERLAY_PLAN"
+if [[ "$OVERLAY_PLAN" == *$'\n'* || -n "$OVERLAY_EXTRA" || -z "$PREVIOUS_OVERLAY_IMAGE" ||
+      -z "$PREVIOUS_OVERLAY_BASE" || -z "$NEW_OVERLAY_IMAGE" || -z "$NEW_OVERLAY_BASE" ]]; then
+  log "Verifier overlay plan invalid; refusing deployment."
+  exit 1
+fi
+DEPLOY_OVERLAY_IMAGE="${NEW_OVERLAY_IMAGE#-}"
+DEPLOY_OVERLAY_BASE="${NEW_OVERLAY_BASE#-}"
+
 # MAJOR audit finding: rollback below reverts the application images but
 # has never reverted the DB schema -- Alembic has no downgrade step here,
 # and a real auto-downgrade is its own hazard (data loss on a migration
@@ -854,12 +876,16 @@ if $DEPLOY_SERVICES_OK; then
   elif ! restart_gateway_after_migrations; then
     log "Gateway restart after database migration FAILED."
   elif smoke; then
-    if publish_agent_source_bundle; then
-      write_state "$NEW_GATEWAY_IMAGE" "$NEW_MCP_IMAGE" "$NEW_EXECUTOR_IMAGE"
-      log "Deploy OK — recorded as last known good."
-      exit 0
+    if verify_overlay_release "$NEW_EXECUTOR_IMAGE"; then
+      if publish_agent_source_bundle; then
+        write_state "$NEW_GATEWAY_IMAGE" "$NEW_MCP_IMAGE" "$NEW_EXECUTOR_IMAGE"
+        log "Deploy OK — recorded as last known good."
+        exit 0
+      fi
+      log "Agent source publication FAILED."
+    else
+      log "Verifier overlay acceptance FAILED."
     fi
-    log "Agent source publication FAILED."
   else
     log "Smoke test FAILED."
   fi
@@ -911,6 +937,8 @@ if [ -n "${PRIVATE_MCP_ROLLBACK_OVERLAY:-}" ]; then
   COMPOSE="$COMPOSE -f $PRIVATE_MCP_ROLLBACK_OVERLAY"
 fi
 PRIVATE_MCP_TARGET_OWNER="${PRIVATE_MCP_ROLLBACK_OWNER:-}"
+DEPLOY_OVERLAY_IMAGE="${PREVIOUS_OVERLAY_IMAGE#-}"
+DEPLOY_OVERLAY_BASE="${PREVIOUS_OVERLAY_BASE#-}"
 log "Rolling back to $PREVIOUS_GATEWAY_IMAGE / $PREVIOUS_MCP_IMAGE / $PREVIOUS_SSHD_IMAGE"
 if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_IMAGE"; then
   log "Rollback deployment FAILED — manual investigation required."
@@ -923,6 +951,10 @@ if [ -n "$PRE_DEPLOY_REVISION" ] && [ -n "$POST_MIGRATION_REVISION" ] && [ "$PRE
 fi
 
 if smoke "$PREVIOUS_DEPLOY_SHA"; then
+  if ! verify_overlay_release "$PREVIOUS_SSHD_IMAGE"; then
+    log "Rollback overlay verification FAILED — manual investigation required."
+    exit 1
+  fi
   if [ "$SCHEMA_ADVANCED" = "true" ]; then
     log "Rollback PARTIAL — application reverted to $PREVIOUS_GATEWAY_IMAGE and passed smoke, but the DB schema was NOT reverted: still at '$POST_MIGRATION_REVISION' (was '$PRE_DEPLOY_REVISION' before this deploy). The rolled-back application is now running against a newer schema than it shipped with -- verify compatibility manually; downgrading the schema automatically is not attempted here (real data-loss risk on some migrations)."
   else
