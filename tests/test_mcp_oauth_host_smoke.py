@@ -51,7 +51,7 @@ def _docker_exec(*args: str) -> str:
 
 _SAFE_SMOKE_STAGES = frozenset({
     "register", "authorize", "consent", "token", "initialize",
-    "tools_list", "git_status", "docker_ps", "cleanup", "mcp_other",
+    "tools_list", "git_status", "docker_ps", "repo_labels", "cleanup", "mcp_other",
 })
 
 
@@ -116,6 +116,7 @@ def test_mcp_oauth_black_box_smoke_full_flow():
     # The production OAuth service is explicitly Docker-enabled. Exercise
     # one real read-only call in addition to the SSH smoke.
     env["MCP_SMOKE_DOCKER"] = "1"
+    env["MCP_SMOKE_REPO_LABELS"] = "1"
     env["MCP_SMOKE_REQUIRED_TOOL"] = "gitea_rerun_action_job"
     env["MCP_SMOKE_REQUIRED_INPUTS"] = "owner,repo,run_id,job_id,expected_head_sha"
     try:
@@ -141,3 +142,8 @@ def test_mcp_oauth_black_box_smoke_full_flow():
         "(raw output withheld)"
     )
     assert "OK" in result.stdout, "smoke succeeded without expected OK marker"
+    marker = re.search(r"(?m)^REPO_LABELS_PASS count=([0-9]{1,2}) more_pages_possible=(true|false)$", result.stdout)
+    assert marker is not None, "smoke succeeded without repository label read proof"
+    count = int(marker.group(1))
+    assert 0 <= count <= 50 and (marker.group(2) == "true") == (count == 50)
+    print(marker.group(0))
