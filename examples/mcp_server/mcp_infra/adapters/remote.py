@@ -30,6 +30,7 @@ import httpx
 from tool_results import tool_error, tool_success, validate_pagination
 
 from app.gitea_labels import observed_issue_labels
+from app.gitea_workflow_dispatch import DispatchRefused, digest, operation_lock, save_receipt
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_client_remote.fleet import gitea_client
 from examples.mcp_client_remote.fleet.gitea_client import (
@@ -2440,6 +2441,159 @@ def _issue_label_snapshot(issue: Any, number: int) -> list[dict[str, Any]] | Non
     if observed["labels_complete"] is not True:
         return None
     return sorted(observed["labels"], key=lambda label: label["id"])
+
+
+async def _read_bounded_label_catalog(
+    client: Any, owner: str, repo: str,
+) -> list[dict[str, Any]]:
+    seen: set[int] = set()
+    rows: list[dict[str, Any]] = []
+    for page in range(1, 11):
+        data = repo_label_page(
+            await client.list_repo_labels(owner, repo, page=page, limit=50),
+            page=page, limit=50,
+        )
+        for item in data["items"]:
+            if item["id"] in seen:
+                raise LabelCatalogSchemaError("Repeated label ID")
+            seen.add(item["id"])
+            rows.append(item)
+        if not data["more_pages_possible"]:
+            return sorted(rows, key=lambda item: item["id"])
+    raise LabelCatalogSchemaError("Complete label catalog not established")
+
+
+async def gitea_create_repo_label(
+    owner: str, repo: str, name: str, color: str, description: str, reason: str,
+) -> dict[str, Any]:
+    """Create one missing repository label without editing existing definitions.
+
+    A private name-scoped, durable attempt marker prevents another POST even
+    after a lost response/restart, regardless of caller or changed arguments.
+    Exact existing definitions are read-only success, not creation attribution.
+    External writers are not locked; no atomic server-side uniqueness guarantee.
+    """
+    tool = "gitea_create_repo_label"
+
+    def fail(code: str, message: str) -> dict[str, Any]:
+        return tool_error(tool, code, message, retryable=False, source="gitea")
+
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    if (
+        not isinstance(name, str) or not 1 <= len(name) <= 128
+        or not name.strip() or name != name.strip() or not name.isprintable()
+        or not isinstance(color, str) or not re.fullmatch(r"[0-9a-f]{6}", color)
+        or not isinstance(description, str) or len(description) > 2048
+        or any(not c.isprintable() and c not in "\n\r\t" for c in description)
+        or not isinstance(reason, str) or not 20 <= len(reason.strip()) <= 500
+        or _contains_ascii_control(reason)
+        or (name.casefold() in {"p0", "p1", "p2", "p3"} and name != name.upper())
+        or (name == "P0" and color != "ff0000")
+    ):
+        return fail("INVALID_INPUT", "Exact name, lowercase six-hex color, description and reason required")
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return fail("DEPENDENCY_MISSING", "GITEA_TOKEN not configured")
+    desired = {"name": name, "color": color, "description": description}
+
+    def matching(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [row for row in rows if row["name"].strip().casefold() == name.casefold()]
+
+    def exact(row: dict[str, Any]) -> bool:
+        return (
+            row["name"] == name and row["color"].removeprefix("#").lower() == color
+            and row["description"] == description
+        )
+
+    def success(row: dict[str, Any], *, already: bool) -> dict[str, Any]:
+        return tool_success(tool, result={
+            "label": row, "already_present": already, "verified": True,
+            "creation_attributed": not already, "atomic_cas": False,
+        }, source="gitea")
+
+    root = Path(os.environ.get("MCP_AUDIT_LOG_PATH", "logs/mcp_audit.jsonl")).parent / "gitea-label-create"
+    key = digest([owner.casefold(), repo.casefold(), name.casefold()])
+    try:
+        async with _server_gitea_client()(token) as client:
+            metadata = await client.get_repo(owner, repo)
+            if (
+                not isinstance(metadata, dict) or metadata.get("full_name") != f"{owner}/{repo}"
+                or metadata.get("archived") is not False
+            ):
+                return fail("POLICY_DENIED", "Repository identity or writable state unproven")
+            permissions = metadata.get("permissions")
+            if not isinstance(permissions, dict) or permissions.get("admin") is not True:
+                return fail("AUTH_ERROR", "Repository administrator permission required")
+            identity = await _require_gitea_identity(client)
+            if identity is None:
+                return fail("AUTH_ERROR", "Attributed authenticated caller required")
+            with operation_lock(root, key) as receipt:
+                first = await _read_bounded_label_catalog(client, owner, repo)
+                found = matching(first)
+                if found:
+                    if len(found) == 1 and exact(found[0]):
+                        return success(found[0], already=True)
+                    return fail("LABEL_CONFLICT", "Existing name has ambiguous or different definition; no edit")
+                # Even a malformed or historical receipt fences absent names.
+                # Never remove or rewrite it to authorize another attempt.
+                try:
+                    receipt.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return fail("MUTATION_OUTCOME_UNKNOWN", "Prior creation attempt; reconcile without another POST")
+                fresh = await _read_bounded_label_catalog(client, owner, repo)
+                if fresh != first:
+                    return fail("STALE_CATALOG", "Catalog changed during preflight")
+                username, fingerprint = identity
+                intent = McpAuditEvent(
+                    event_type="mcp.gitea_destructive_intent", tool=tool,
+                    action="create_repo_label", decision="allow", reason=reason.strip(),
+                    metadata={
+                        "owner": owner, "repo": repo, "name": name, "color": color,
+                        "definition_sha256": digest(desired), "gitea_username": username,
+                        "caller_fingerprint": fingerprint, "correlation_id": uuid.uuid4().hex,
+                    },
+                )
+                try:
+                    _get_gitea_audit_logger().append_required(intent)
+                    save_receipt(receipt, {
+                        "version": 1, "phase": "dispatched",
+                        "definition_sha256": digest(desired), "audit_intent_id": intent.event_id,
+                    })
+                except (AuditWriteError, OSError, DispatchRefused):
+                    return fail("RECEIPT_UNAVAILABLE", "Durable creation intent unavailable")
+                try:
+                    raw = await client.create_repo_label(owner, repo, name, color, description)
+                    returned = repo_label_page([raw], page=1, limit=1)["items"][0]
+                    after = await _read_bounded_label_catalog(client, owner, repo)
+                    found = matching(after)
+                    if (
+                        not exact(returned) or len(found) != 1 or found[0] != returned
+                        or returned["id"] in {row["id"] for row in first}
+                        or [row for row in after if row["id"] != returned["id"]] != first
+                    ):
+                        return fail("MUTATION_OUTCOME_UNKNOWN", "Creation not independently confirmed")
+                except Exception:
+                    return fail("MUTATION_OUTCOME_UNKNOWN", "Creation outcome unknown; read catalog without replay")
+                try:
+                    _get_gitea_audit_logger().append(McpAuditEvent(
+                        event_type="mcp.gitea_destructive_success", tool=tool,
+                        action="create_repo_label", decision="allow", reason=reason.strip(),
+                        metadata={**intent.metadata, "label_id": returned["id"]},
+                    ))
+                except Exception:
+                    pass
+                return success(returned, already=False)
+    except LabelCatalogSchemaError:
+        return fail("REMOTE_SCHEMA_INVALID", "Complete valid catalog required")
+    except DispatchRefused:
+        return fail("RECEIPT_UNAVAILABLE", "Creation journal unavailable or busy")
+    except OSError:
+        return fail("RECEIPT_UNAVAILABLE", "Creation journal or preflight unavailable")
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
 
 
 async def _read_exact_catalog_label(
@@ -9523,6 +9677,7 @@ def register_all() -> None:
     register_tool("gitea_get_issue")(gitea_get_issue)
     register_tool("gitea_list_repo_labels")(gitea_list_repo_labels)
     register_tool("gitea_list_issue_comments")(gitea_list_issue_comments)
+    register_tool("gitea_create_repo_label")(gitea_create_repo_label)
     register_tool("gitea_add_issue_label")(gitea_add_issue_label)
     register_tool("gitea_close_issue")(gitea_close_issue)
     register_tool("gitea_reopen_issue")(gitea_reopen_issue)
