@@ -27,6 +27,37 @@
     el.textContent = String(content ?? "");
     return el;
   }
+  function priorityView(item) {
+    // Only the server's validated projection may be a priority. Never parse
+    // a title, guess from a color, or use an upstream string as a CSS class.
+    const wrap = text("span","","priority-view");
+    const levels = ["P0","P1","P2","P3"];
+    if (item.priority_state === "assigned" && item.labels_complete === true
+        && levels.includes(item.priority) && Number.isSafeInteger(item.priority_label_id)
+        && item.priority_label_id > 0 && typeof item.priority_color === "string"
+        && /^#?[0-9a-f]{6}$/i.test(item.priority_color)) {
+      const color = item.priority_color.replace(/^#/,"").toLowerCase();
+      if (item.priority !== "P0" || color === "ff0000") {
+        wrap.append(text("span",item.priority,item.priority === "P0" ? "priority-p0" : "priority-assigned"));
+        wrap.append(text("span","Метка #"+item.priority_label_id+" · #"+color,"priority-detail"));
+        return wrap;
+      }
+    }
+    const warnings = {
+      conflict:"Конфликт меток приоритета",
+      noncanonical:"Неканоническая метка",
+      invalid_color:"Некорректный цвет P0"
+    };
+    if (Object.hasOwn(warnings,item.priority_state)) {
+      wrap.append(text("span",warnings[item.priority_state],"priority-warning"));
+    } else if (item.priority_state === "unassigned" && item.labels_complete === true) {
+      wrap.append(text("span",item.legacy_title_only_p0 === true
+        ? "P0 только в заголовке · метка не назначена" : "Приоритет не назначен","priority-detail"));
+    } else {
+      wrap.append(text("span","Приоритет не подтверждён","priority-detail"));
+    }
+    return wrap;
+  }
   async function json(url) {
     const response = await fetch(url, {credentials:"same-origin",headers:{"Accept":"application/json"},cache:"no-store"});
     if (!response.ok) {
@@ -49,6 +80,7 @@
       const data = await json("/api/coordination/thread?"+new URLSearchParams({project,issue_number:String(number)}));
       const thread = data.thread;
       $("thread-title").textContent=thread.title || ("Issue #"+number);
+      $("thread-priority").replaceChildren(priorityView(thread));
       const list=$("thread-history");list.replaceChildren();
       for (const item of thread.history || []) {
         const entry=text("div","","entry");
@@ -80,6 +112,7 @@
       for (const card of col.cards || []) {
         const btn=text("button","","card");btn.type="button";
         btn.append(text("span",card.title || "Issue #"+card.number,"card-title"));
+        btn.append(priorityView(card));
         btn.append(text("span","#"+card.number+" · "+(card.source_project || "неизвестный проект"),"meta"));
         if (card.gitea_issue_state === "closed") {
           btn.classList.add("closed");

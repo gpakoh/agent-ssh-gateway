@@ -423,3 +423,84 @@ class TestWebUiE2E:
         # place, i.e. it was actually escaped.
         assert "<img" in line.text, "escaped markup should still render as literal text"
         assert line.find_elements(By.TAG_NAME, "img") == [], "markup must not be parsed as a real element"
+
+
+    def test_coordination_renders_only_confirmed_priority(self, server, driver):
+        """Real DOM and CSS, synthetic read-only board data, no live Gitea write."""
+        import json
+
+        base, _ = server
+        rows = [
+            {"priority_state": "assigned", "priority": "P0",
+             "priority_label_id": 7, "priority_color": "#FF0000"},
+            {"priority_state": "assigned", "priority": "P1",
+             "priority_label_id": 8, "priority_color": "abcdef"},
+            {"priority_state": "unassigned", "legacy_title_only_p0": True},
+            {"priority_state": "invalid_color"},
+            {"priority_state": "conflict"},
+            {"priority_state": "unknown", "labels_complete": False},
+            {"priority_state": "assigned", "priority": "P0",
+             "priority_label_id": 9, "priority_color": "abcdef"},
+        ]
+        cards = [
+            {"number": index + 1, "title": "P0: example", "source_project": "fixture",
+             "gitea_issue_state": "open", "labels_complete": True, **row}
+            for index, row in enumerate(rows)
+        ]
+        board = {"source_origin": "https://git.example", "offset": 0,
+                 "previous_offset": None, "next_offset": None,
+                 "page_scan_count": len(cards), "count": len(cards), "truncated": False,
+                 "columns": [{"state": "open", "count": len(cards), "cards": cards}]}
+        thread = {"thread": {**cards[0], "history": []}}
+        setup = """
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = (url, options) => {
+              const parsed = new URL(url, location.href);
+              if (parsed.origin === location.origin) {
+                if (parsed.pathname === "/api/coordination/board")
+                  return Promise.resolve(new Response(JSON.stringify(BOARD)));
+                if (parsed.pathname === "/api/coordination/thread")
+                  return Promise.resolve(new Response(JSON.stringify(THREAD)));
+              }
+              return originalFetch(url, options);
+            };
+        """.replace("BOARD", json.dumps(board)).replace("THREAD", json.dumps(thread))
+        registration = driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument", {"source": setup},
+        )
+        try:
+            driver.get(f"{base}/coordination")
+            wait = WebDriverWait(driver, 20)
+            rendered = wait.until(
+                lambda d: (elements if len(elements := d.find_elements(
+                    By.CSS_SELECTOR, "#columns .card",
+                )) == len(cards) else False)
+            )
+            p0 = rendered[0].find_element(By.CSS_SELECTOR, ".priority-p0")
+            assert p0.get_attribute("textContent") == "P0"
+            assert p0.value_of_css_property("background-color") in {
+                "rgb(255, 0, 0)", "rgba(255, 0, 0, 1)",
+            }
+            assert "Метка #7 · #ff0000" in rendered[0].get_attribute("textContent")
+            assert rendered[1].find_element(
+                By.CSS_SELECTOR, ".priority-assigned",
+            ).get_attribute("textContent") == "P1"
+            for index, expected in enumerate((
+                "P0 только в заголовке", "Некорректный цвет P0",
+                "Конфликт меток приоритета", "Приоритет не подтверждён",
+                "Приоритет не подтверждён",
+            ), start=2):
+                assert expected in rendered[index].get_attribute("textContent")
+                assert not rendered[index].find_elements(
+                    By.CSS_SELECTOR, ".priority-p0, .priority-assigned",
+                )
+            rendered[0].click()
+            priority = wait.until(EC.visibility_of_element_located(
+                (By.CSS_SELECTOR, "#thread-priority .priority-p0"),
+            ))
+            assert priority.get_attribute("textContent") == "P0"
+        finally:
+            driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {
+                "identifier": registration["identifier"],
+            })
+            driver.get(f"{base}/")
