@@ -17,6 +17,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# An explicit manual CI mode, not a second release or an operator env
+# setting. Capture the typed dispatch inputs before sourcing runtime config.
+ACTIVATE_VERIFIER_OVERLAY=false
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 1 ] || [ "$1" != "--activate-verifier-overlay" ]; then
+    echo "Unsupported deploy argument" >&2
+    exit 1
+  fi
+  ACTIVATE_VERIFIER_OVERLAY=true
+fi
+readonly ACTIVATE_VERIFIER_OVERLAY
+if $ACTIVATE_VERIFIER_OVERLAY; then
+  readonly ACTIVATION_EXPECTED_SHA="${MANUAL_RELEASE_EXPECTED_SHA:?expected exact release SHA}"
+  readonly ACTIVATION_IMAGE="${VERIFIER_OVERLAY_ACTIVATION_IMAGE:-}"
+  readonly ACTIVATION_BASE="${VERIFIER_OVERLAY_ACTIVATION_BASE:-}"
+fi
+
 # WEB_SSH_GATEWAY_REPO / MCP_SERVER_REPO name the real registry host —
 # never hardcoded here (this script is tracked in a public repo). Real
 # values live in the gitignored docker/.env, same place
@@ -33,6 +50,10 @@ fi
 # Operator-controlled opt-in for the independent Quart Media API. Never let a
 # custom Compose override bypass the reviewed overlay or its secret preflight.
 BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
+if $ACTIVATE_VERIFIER_OVERLAY && [ -n "${COMPOSE:-}" ]; then
+  echo "Verifier overlay activation requires the standard Compose project" >&2
+  exit 1
+fi
 # ComfyUI is a host-specific, optional checkout. Keep its mount out of the
 # generic public Compose and preserve the overlay in every rollback path.
 COMFYUI_CONFIG_OVERLAY_ENABLED="${COMFYUI_CONFIG_OVERLAY_ENABLED:-false}"
@@ -742,6 +763,17 @@ alembic_revision() {
   # "unknown", not as "unchanged".
   docker exec "$1" alembic current 2>&1 | tail -1 || true
 }
+
+# Reuse the same deployment configuration and master concurrency, but do
+# not pull/rebuild any image, migrate the DB or rewrite last-known-good state.
+if $ACTIVATE_VERIFIER_OVERLAY; then
+  MANUAL_RELEASE_EXPECTED_SHA="$ACTIVATION_EXPECTED_SHA" python3 "$ROOT/scripts/ci_manual_release_guard.py"
+  python3 -m scripts.activate_verifier_overlay \
+    --state-dir "$STATE_DIR" --expected-sha "$ACTIVATION_EXPECTED_SHA" \
+    --image "$ACTIVATION_IMAGE" --base-digest "$ACTIVATION_BASE" \
+    --compose "$COMPOSE" --gateway-repo "$GATEWAY_REPO" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO"
+  exit $?
+fi
 
 log "=== deploy-from-registry: checking for a new image (tag: $DEPLOY_TAG) ==="
 
