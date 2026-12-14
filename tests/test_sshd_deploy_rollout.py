@@ -14,6 +14,42 @@ def _extract_bash_function(text: str, name: str) -> str:
     return f"{name}() {{\n" + text.split(f"{name}() {{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
 
 
+@pytest.mark.parametrize("defect", ["none", "wrong-id", "bad-ref", "foreign-ref", "missing-id", "inspect-failed"])
+def test_executor_build_binding_before_deploy(defect: str) -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    binding = _extract_bash_function(text, "verify_executor_build_binding")
+    assert text.index('verify_executor_build_binding "$NEW_EXECUTOR_IMAGE"') < text.index("OVERLAY_PLAN=")
+    assert text.index('readonly CI_EXPECTED_EXECUTOR_ID=') < text.index("source docker/.env")
+    expected = "sha256:" + "a" * 64
+    repo = "registry.invalid/gpakoh/ssh-gateway-sshd"
+    ref = repo + "@sha256:" + "b" * 64
+    if defect == "bad-ref":
+        ref = repo + ":latest"
+    elif defect == "foreign-ref":
+        ref = ref.replace("registry.invalid", "registryXinvalid")
+    script = """
+set -euo pipefail
+SSHD_REPO="$1"
+log() { printf '%s\\n' "$*"; }
+docker() {
+    test "$1" = image && test "$2" = inspect && test "$5" = "$2_ref"
+    [ "$DEFECT" != inspect-failed ] || return 1
+    printf '%s\\n' "$OBSERVED"
+}
+""".replace("$2_ref", "$EXPECTED_REF") + binding + 'verify_executor_build_binding "$2" "$3"\n'
+    result = subprocess.run(
+        ["bash", "-c", script, "--", repo, ref, "" if defect == "missing-id" else expected],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "DEFECT": defect,
+            "EXPECTED_REF": ref,
+            "OBSERVED": "sha256:" + "c" * 64 if defect == "wrong-id" else expected,
+        },
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == (0 if defect == "none" else 1), result.stdout + result.stderr
+
+
 def test_sshd_and_candidate_verifier_share_pinned_node22_toolchain() -> None:
     compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
     services = compose["services"]
