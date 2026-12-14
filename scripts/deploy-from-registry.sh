@@ -28,6 +28,8 @@ if [ "$#" -ne 0 ]; then
   ACTIVATE_VERIFIER_OVERLAY=true
 fi
 readonly ACTIVATE_VERIFIER_OVERLAY
+# Preserve the build job's exact image ID before reading operator env.
+readonly CI_EXPECTED_EXECUTOR_ID="${EXPECTED_SSHD_IMAGE_ID:-}"
 if $ACTIVATE_VERIFIER_OVERLAY; then
   readonly ACTIVATION_EXPECTED_SHA="${MANUAL_RELEASE_EXPECTED_SHA:?expected exact release SHA}"
   readonly ACTIVATION_IMAGE="${VERIFIER_OVERLAY_ACTIVATION_IMAGE:-}"
@@ -554,6 +556,21 @@ validate_sshd_image_ref() {
   [ -n "$expected_running_id" ] && [ "$ref" = "$expected_running_id" ] && [[ "$ref" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
+verify_executor_build_binding() {
+  local ref="$1" expected="$2" observed
+  if [[ ! "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+     [[ ! "$ref" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]] ||
+     [ "${ref%@sha256:*}" != "$SSHD_REPO" ]; then
+    log "Executor build binding invalid; refusing deployment."
+    return 1
+  fi
+  observed=$(docker image inspect --format '{{.Id}}' "$ref") || return 1
+  if [ "$observed" != "$expected" ]; then
+    log "Executor image differs from the smoke-tested build; refusing deployment."
+    return 1
+  fi
+}
+
 read_state_field() {
   python3 "$ROOT/scripts/deploy_state.py" read "$STATE_DIR" "$1"
 }
@@ -835,6 +852,12 @@ PREVIOUS_SSHD_IMAGE="${PREVIOUS_SSHD_IMAGE:-$RUNNING_SSHD_ID}"
 NEW_GATEWAY_IMAGE=$(repo_digest "$GATEWAY_REPO:$DEPLOY_TAG")
 NEW_MCP_IMAGE=$(repo_digest "$MCP_REPO:$DEPLOY_TAG")
 NEW_EXECUTOR_IMAGE=$(repo_digest "$SSHD_REPO:$DEPLOY_TAG")
+# CI requires a nonempty build receipt. Check the digest selected for
+# deployment, not a mutable local tag. Legacy standalone deploy has no
+# build-job receipt and continues through the digest/LKG acceptance gate.
+if [ -n "$CI_EXPECTED_EXECUTOR_ID" ]; then
+  verify_executor_build_binding "$NEW_EXECUTOR_IMAGE" "$CI_EXPECTED_EXECUTOR_ID" || exit 1
+fi
 
 # Snapshot the previously activated overlay before replacing OAuth. Reuse
 # only on the exact same executor digest; retain the old pair for rollback.

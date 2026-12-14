@@ -2756,11 +2756,20 @@ class TestCanonicalCiEntrypoints:
 class TestSshdVersionedArtifact:
     """The executor image must be built, smoke-tested and pushed by CI."""
 
-    def test_sshd_dockerfile_carries_build_provenance(self):
+    def test_sshd_dockerfile_has_no_release_specific_metadata(self):
         text = SSHD_DOCKERFILE.read_text(encoding="utf-8")
-        assert "ARG BUILD_SHA=unknown" in text
-        assert "ARG BUILD_TIME=unknown" in text
-        assert "ENV BUILD_SHA=${BUILD_SHA} BUILD_TIME=${BUILD_TIME}" in text
+        for name in ("BUILD_SHA", "BUILD_TIME"):
+            assert not re.search(rf"^(ARG|ENV|LABEL) .*{name}", text, re.MULTILINE)
+        wf = _load_workflow(CI_WORKFLOW_PATH)
+        steps = wf["jobs"]["build-and-push"]["steps"]
+        build = next(s for s in steps if s.get("name") == "Build sshd executor image")
+        assert "--build-arg BUILD_SHA" not in build["run"]
+        assert "--build-arg BUILD_TIME" not in build["run"]
+        assert "date -u" not in build["run"]
+        for name in ("Build web-ssh-gateway image", "Build mcp-server image"):
+            run = next(s for s in steps if s.get("name") == name)["run"]
+            assert "--build-arg BUILD_SHA" in run
+            assert "--build-arg BUILD_TIME" in run
 
     def test_ci_builds_and_smoke_tests_sshd_executor_image(self):
         wf = _load_workflow(CI_WORKFLOW_PATH)
@@ -2795,13 +2804,25 @@ class TestSshdVersionedArtifact:
         apk_line = next(line for line in text.splitlines() if "apk add" in line)
         assert "ripgrep" in apk_line
 
-    def test_sshd_build_provenance_does_not_invalidate_dependency_install_layer(self):
-        text = SSHD_DOCKERFILE.read_text(encoding="utf-8")
-        dependency_install = text.index("RUN apk add --no-cache")
-        build_sha = text.index("ARG BUILD_SHA=unknown")
-        build_time = text.index("ARG BUILD_TIME=unknown")
-        assert build_sha > dependency_install
-        assert build_time > dependency_install
+    def test_sshd_release_digest_flows_from_lkg_to_host_smoke(self):
+        wf = _load_workflow(CI_WORKFLOW_PATH)
+        build = wf["jobs"]["build-and-push"]
+        assert build["outputs"]["sshd_image_id"] == "${{ steps.push_executor.outputs.sshd_image_id }}"
+        push = next(s for s in build["steps"] if s.get("id") == "push_executor")
+        assert push["run"].index("ci-docker-push-pinned.sh") < push["run"].index("sshd_image_id=%s")
+        deploy = wf["jobs"]["deploy"]
+        assert deploy["outputs"]["sshd_ref"] == "${{ steps.deploy_release.outputs.sshd_ref }}"
+        step = next(s for s in deploy["steps"] if s.get("id") == "deploy_release")
+        assert step["env"]["EXPECTED_SSHD_IMAGE_ID"] == "${{ needs.build-and-push.outputs.sshd_image_id }}"
+        run = step["run"]
+        assert run.index('printf \'%s\\n\' "$EXPECTED_SSHD_IMAGE_ID"') < run.index("bash scripts/deploy-from-registry.sh")
+        assert run.index("bash scripts/deploy-from-registry.sh") < run.index("deploy_sha") < run.index("sshd_image")
+        assert 'test "$(python3 scripts/deploy_state.py read "$DEPLOY_STATE_DIR" deploy_sha)" = "$DEPLOY_SHA"' in run
+        assert 'printf \'sshd_ref=%s\\n\' "$sshd_ref" >> "$GITHUB_OUTPUT"' in run
+        host = next(s for s in wf["jobs"]["host-smoke"]["steps"]
+                    if s.get("name") == "Verify effective key-only SSH auth on both live executors")
+        assert host["env"]["EXPECTED_SSHD_REF"] == "${{ needs.deploy.outputs.sshd_ref }}"
+        assert host["run"] == 'bash scripts/ci-sshd-live-auth-check.sh "$EXPECTED_SSHD_REF"'
 
     def test_sshd_dependency_artifacts_are_pinned_and_retryable(self):
         text = SSHD_DOCKERFILE.read_text(encoding="utf-8")
@@ -3175,7 +3196,7 @@ class TestMcpServerBuildMetadataCacheBoundary:
         ):
             assert build_sha > text.index(marker), marker
 
-    @pytest.mark.parametrize("dockerfile", [GATEWAY_DOCKERFILE, MCP_SERVER_DOCKERFILE, SSHD_DOCKERFILE])
+    @pytest.mark.parametrize("dockerfile", [GATEWAY_DOCKERFILE, MCP_SERVER_DOCKERFILE])
     def test_volatile_args_and_env_follow_every_filesystem_layer(self, dockerfile):
         text = dockerfile.read_text(encoding="utf-8")
         lines = text.splitlines()

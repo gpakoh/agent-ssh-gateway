@@ -88,15 +88,23 @@ def verify_release(base: str, pins: overlay.Pins) -> None:
     if (env.get("MCP_VERIFIER_IMAGE") != base
             or tuple(env.get(k, "") for k in overlay.PIN_KEYS) != pins):
         raise overlay.ActivationError("effective release overlay pins differ")
+    # The release must prove its exact executor even when no overlay is
+    # enabled. The ordinary rollback can still use its explicitly validated
+    # legacy local image ID; an enabled overlay always needs a registry digest.
+    if not overlay.REF.fullmatch(base) and not (pins == DISABLED and overlay.ID.fullmatch(base)):
+        raise overlay.ActivationError("invalid expected executor reference")
+    parent = overlay._inspect("image", base)
+    if (not overlay.ID.fullmatch(parent["Id"])
+            or (base != parent["Id"] and base not in parent["RepoDigests"])):
+        raise overlay.ActivationError("release executor image unavailable")
+    for name in overlay.SERVICES[2:]:
+        executor = overlay._inspect("container", name)
+        if executor["Image"] != parent["Id"] or executor["Config"]["Image"] != base:
+            raise overlay.ActivationError("release executor base drift")
     if pins != DISABLED:
         image = overlay._inspect("image", pins[0])
-        parent = overlay._inspect("image", base)
-        if (image["Id"] != pins[0] or not overlay.ID.fullmatch(parent["Id"])
-                or base not in parent["RepoDigests"]):
+        if image["Id"] != pins[0]:
             raise overlay.ActivationError("release overlay image unavailable")
-        for name in overlay.SERVICES[2:]:
-            if overlay._inspect("container", name)["Image"] != parent["Id"]:
-                raise overlay.ActivationError("release executor base drift")
         # Confirm that the newly deployed verifier actually selects the pins,
         # not just that Compose recorded the expected environment.
         selector = (
