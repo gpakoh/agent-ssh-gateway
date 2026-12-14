@@ -10,6 +10,8 @@ from typing import Any, TypedDict
 import httpx
 from starlette.requests import Request
 
+from app.gitea_labels import observed_issue_labels
+
 # Gitea/GitHub owner and repo names never legitimately contain "/" — this is
 # also what stops path-segment injection: gitea_client.py/github_client.py
 # build request paths via "/repos/{owner}/{repo}/...".format(owner=owner,
@@ -239,14 +241,17 @@ def minimize_issue_payload(data: dict[str, Any], *, provider: str) -> dict[str, 
         "title": data.get("title"),
         "state": data.get("state"),
         "user": minimize_user_payload(data.get("user")),
-        "labels": [
-            {"name": label.get("name"), "color": label.get("color")}
-            for label in (data.get("labels") or [])
-            if isinstance(label, dict)
-        ],
         "created_at": data.get("created_at"),
         "updated_at": data.get("updated_at"),
     }
+    if provider == "gitea":
+        result.update(observed_issue_labels(data))
+    else:
+        result["labels"] = [
+            {"name": label.get("name"), "color": label.get("color")}
+            for label in (data.get("labels") or [])
+            if isinstance(label, dict)
+        ]
     body = data.get("body")
     if body:
         result["body"], result["body_truncated"] = _truncate_body(body)
