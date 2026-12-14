@@ -191,7 +191,8 @@ def test_premerge_ci_checks_exact_built_image_before_push() -> None:
     assert smoke in ci
     assert ci.index(smoke) < ci.index("- name: Push web-ssh-gateway image")
     # Live validation is a separate script; the workflow only orchestrates it.
-    assert 'bash scripts/ci-sshd-live-auth-check.sh "${{ github.sha }}"' in ci
+    assert 'bash scripts/ci-sshd-live-auth-check.sh "$EXPECTED_SSHD_REF"' in ci
+    assert "EXPECTED_SSHD_REF: ${{ needs.deploy.outputs.sshd_ref }}" in ci
     verify = "- name: Verify effective key-only SSH auth on both live executors"
     assert ci.index(verify) < ci.index("- name: Make host-smoke (full suite)")
 
@@ -200,7 +201,9 @@ def test_postdeploy_verifier_has_single_scoped_responsibility() -> None:
     script = (ROOT / "scripts/ci-sshd-live-auth-check.sh").read_text(encoding="utf-8")
     assert "verify_live_executor ssh-gateway-sshd" in script
     assert "verify_live_executor ssh-gateway-agent-sshd" in script
-    assert 'running_sha="$(docker exec "$name" printenv BUILD_SHA)"' in script
+    assert "printenv BUILD_SHA" not in script
+    assert '.Id}} {{.Image}} {{.Config.Image}}' in script
+    assert 'docker exec "$container_id" sshd' in script
     assert "sshd -T -C user=mcpuser,host=localhost,addr=127.0.0.1" in script
     assert "authenticationmethods publickey" in script
     # No grep -q pipeline under pipefail: it may falsely reject a good setting.
@@ -217,7 +220,11 @@ def test_postdeploy_verifier_has_single_scoped_responsibility() -> None:
         ("missing-method", 1, "authenticationmethods publickey"),
         ("password-enabled", 1, "passwordauthentication no"),
         ("missing-sentinel", 1, "missing the non-crypt mcpuser password sentinel"),
-        ("wrong-sha", 1, "runs unexpected build SHA"),
+        ("wrong-id", 1, "runs unexpected executor image"),
+        ("wrong-ref", 1, "runs unexpected executor image"),
+        ("missing-digest", 1, "not bound to a local immutable image"),
+        ("generation", 1, "generation changed during acceptance"),
+        ("malformed-ref", 2, "invalid deployed executor digest"),
     ],
 )
 def test_postdeploy_sshd_gate_rejects_effective_runtime_drift(
@@ -234,32 +241,49 @@ def test_postdeploy_sshd_gate_rejects_effective_runtime_drift(
     fake_docker.write_text(
         "#!/bin/sh\n"
         "set -eu\n"
-        'test "$1" = exec\n'
+        'case "$1" in\n'
+        '  image)\n'
+        '    test "$2" = inspect && test "$5" = "$SSH_SMOKE_REF"\n'
+        '    case "$4" in\n'
+        '      *RepoDigests*)\n'
+        '        if [ "$SSH_SMOKE_DRIFT" != missing-digest ]; then printf "%s\\n" "$SSH_SMOKE_REF"; fi;;\n'
+        '      *Id*) printf "%s\\n" "$SSH_SMOKE_ID";;\n'
+        '      *) exit 99;;\n'
+        '    esac\n'
+        '    exit 0;;\n'
+        '  inspect)\n'
+        '    name="$4"; image="$SSH_SMOKE_ID"; ref="$SSH_SMOKE_REF"\n'
+        '    if [ "$name" = ssh-gateway-agent-sshd ]; then\n'
+        '      id="$SSH_SMOKE_AGENT"\n'
+        '      case "$SSH_SMOKE_DRIFT" in\n'
+        '        wrong-id) image="$SSH_SMOKE_WRONG_ID";;\n'
+        '        wrong-ref) ref=other:latest;;\n'
+        '        generation) if [ -e "$SSH_SMOKE_MARKER" ]; then id="$SSH_SMOKE_GENERAL"; fi;;\n'
+        '      esac\n'
+        '    else id="$SSH_SMOKE_GENERAL"; fi\n'
+        '    printf "%s %s %s\\n" "$id" "$image" "$ref"\n'
+        '    exit 0;;\n'
+        '  exec) ;;\n'
+        '  *) exit 99;;\n'
+        'esac\n'
         'case "$3" in\n'
-        '  printenv)\n'
-        '    test "$4" = BUILD_SHA\n'
-        '    if [ "$SSH_SMOKE_DRIFT" = wrong-sha ] && [ "$2" = ssh-gateway-agent-sshd ]; then\n'
-        '      printf "%s\\n" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"\n'
-        '    else\n'
-        '      printf "%s\\n" "$SSH_SMOKE_SHA"\n'
-        '    fi\n'
-        '    ;;\n'
         '  sshd)\n'
         '    test "$4" = -T\n'
+        '    if [ "$2" = "$SSH_SMOKE_AGENT" ] && [ "$SSH_SMOKE_DRIFT" = generation ]; then touch "$SSH_SMOKE_MARKER"; fi\n'
         '    printf "%s\\n" "kbdinteractiveauthentication no" "permitemptypasswords no" "pubkeyauthentication yes"\n'
-        '    if [ "$SSH_SMOKE_DRIFT" = password-enabled ] && [ "$2" = ssh-gateway-agent-sshd ]; then\n'
+        '    if [ "$SSH_SMOKE_DRIFT" = password-enabled ] && [ "$2" = "$SSH_SMOKE_AGENT" ]; then\n'
         '      printf "%s\\n" "passwordauthentication yes"\n'
         '    else\n'
         '      printf "%s\\n" "passwordauthentication no"\n'
         '    fi\n'
-        '    if [ "$SSH_SMOKE_DRIFT" != missing-method ] || [ "$2" != ssh-gateway-agent-sshd ]; then\n'
+        '    if [ "$SSH_SMOKE_DRIFT" != missing-method ] || [ "$2" != "$SSH_SMOKE_AGENT" ]; then\n'
         '      printf "%s\\n" "authenticationmethods publickey"\n'
         '    fi\n'
         '    ;;\n'
         '  /bin/sh)\n'
         '    test "$4" = -c\n'
         '    test "$5" = \'grep -Eq "^mcpuser:NP:" /etc/shadow\'\n'
-        '    if [ "$SSH_SMOKE_DRIFT" = missing-sentinel ] && [ "$2" = ssh-gateway-agent-sshd ]; then\n'
+        '    if [ "$SSH_SMOKE_DRIFT" = missing-sentinel ] && [ "$2" = "$SSH_SMOKE_AGENT" ]; then\n'
         '      exit 1\n'
         '    fi\n'
         '    ;;\n'
@@ -268,13 +292,20 @@ def test_postdeploy_sshd_gate_rejects_effective_runtime_drift(
         encoding="utf-8",
     )
     fake_docker.chmod(0o700)
-    deployed_sha = "a" * 40
+    ref = "registry.invalid/gpakoh/ssh-gateway-sshd@sha256:" + "a" * 64
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["SSH_SMOKE_SHA"] = deployed_sha
+    env["REGISTRY"] = "registry.invalid"
+    env["SSH_SMOKE_REF"] = ref
+    env["SSH_SMOKE_ID"] = "sha256:" + "b" * 64
+    env["SSH_SMOKE_WRONG_ID"] = "sha256:" + "c" * 64
+    env["SSH_SMOKE_AGENT"] = "d" * 64
+    env["SSH_SMOKE_GENERAL"] = "e" * 64
+    env["SSH_SMOKE_MARKER"] = str(tmp_path / "replaced")
     env["SSH_SMOKE_DRIFT"] = drift
     result = subprocess.run(
-        ["bash", str(ROOT / "scripts/ci-sshd-live-auth-check.sh"), deployed_sha],
+        ["bash", str(ROOT / "scripts/ci-sshd-live-auth-check.sh"),
+         "registry.invalid/gpakoh/ssh-gateway-sshd:latest" if drift == "malformed-ref" else ref],
         cwd=ROOT,
         env=env,
         text=True,

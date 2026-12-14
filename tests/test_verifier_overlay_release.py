@@ -31,7 +31,7 @@ def live(monkeypatch):
     }
     containers = {
         overlay.OAUTH: {"Id": "oauth", "Image": MCP_ID, "Config": {"Env": []}},
-        **{name: {"Id": name, "Image": BASE_ID} for name in overlay.SERVICES[2:]},
+        **{name: {"Id": name, "Image": BASE_ID, "Config": {"Image": BASE}} for name in overlay.SERVICES[2:]},
     }
     images = {
         BASE: {"Id": BASE_ID, "RepoDigests": [BASE]},
@@ -158,6 +158,22 @@ def test_postdeploy_refuses_drift(live, monkeypatch, defect):
         monkeypatch.setattr(overlay, "_run", replace)
     with pytest.raises(overlay.ActivationError):
         release.verify_release(BASE, PINS)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("defect", ["executor-id", "base-digest", "executor-ref"])
+def test_release_requires_exact_executor_even_without_overlay(live, enabled, defect):
+    _, env, containers, images, _, _ = live
+    pins = PINS if enabled else release.DISABLED
+    env.update(dict(zip(overlay.PIN_KEYS, pins, strict=True)))
+    if defect == "executor-id":
+        containers[overlay.SERVICES[3]]["Image"] = MCP_ID
+    elif defect == "base-digest":
+        images[BASE]["RepoDigests"] = []
+    else:
+        containers[overlay.SERVICES[3]]["Config"]["Image"] = NEW_BASE
+    with pytest.raises(overlay.ActivationError):
+        release.verify_release(BASE, pins)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
