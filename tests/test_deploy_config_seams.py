@@ -163,6 +163,8 @@ class TestAgentRuntimeIsolationWiring:
         assert env["MCP_VERIFIER_IMAGE"] == (
             "${SSH_GATEWAY_SSHD_IMAGE:-web-ssh-gateway-sshd:latest}"
         )
+        assert env["MCP_VERIFIER_OVERLAY_IMAGE"] == "${MCP_VERIFIER_OVERLAY_IMAGE:-}"
+        assert env["MCP_VERIFIER_OVERLAY_BASE"] == "${MCP_VERIFIER_OVERLAY_BASE:-}"
         assert env["MCP_ANDROID_SDK_HOST_PATH"] == (
             "${ANDROID_SDK_HOST_PATH:-/opt/android-sdk}"
         )
