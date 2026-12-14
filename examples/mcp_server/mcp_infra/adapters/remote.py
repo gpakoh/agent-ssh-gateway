@@ -29,7 +29,7 @@ from typing import Any
 import httpx
 from tool_results import tool_error, tool_success, validate_pagination
 
-from app.gitea_labels import observed_issue_labels
+from app.gitea_labels import observed_issue_labels, priority_name_hint
 from app.gitea_workflow_dispatch import DispatchRefused, digest, operation_lock, save_receipt
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_client_remote.fleet import gitea_client
@@ -2666,6 +2666,12 @@ async def gitea_add_issue_label(
             raise ValueError
     except ValueError:
         return fail("INVALID_INPUT", "Expected timezone-aware Issue timestamp")
+    priority = priority_name_hint(expected_label_name)
+    if priority is not None and (
+        expected_label_name != priority
+        or (priority == "P0" and expected_label_color.removeprefix("#").lower() != "ff0000")
+    ):
+        return fail("INVALID_INPUT", "Priority assignment requires canonical name and red P0")
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return fail("DEPENDENCY_MISSING", "GITEA_TOKEN not configured")
@@ -2695,9 +2701,8 @@ async def gitea_add_issue_label(
             )
             if target is None:
                 return fail("LABEL_UNPROVEN", "Exact unambiguous label definition not established")
-            priority_names = {"p0", "p1", "p2", "p3"}
-            if expected_label_name.strip().casefold() in priority_names and any(
-                x["id"] != label_id and x["name"].strip().casefold() in priority_names for x in before
+            if priority is not None and any(
+                x["id"] != label_id and priority_name_hint(x["name"]) is not None for x in before
             ):
                 return fail("POLICY_DENIED", "A different priority label is already assigned")
             already = next((x for x in before if x["id"] == label_id), None)

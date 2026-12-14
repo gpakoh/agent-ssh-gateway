@@ -10,7 +10,7 @@ from typing import Any, TypedDict
 import httpx
 from starlette.requests import Request
 
-from app.gitea_labels import observed_issue_labels
+from app.gitea_labels import observed_issue_labels, observed_priority
 
 # Gitea/GitHub owner and repo names never legitimately contain "/" — this is
 # also what stops path-segment injection: gitea_client.py/github_client.py
@@ -246,6 +246,7 @@ def minimize_issue_payload(data: dict[str, Any], *, provider: str) -> dict[str, 
     }
     if provider == "gitea":
         result.update(observed_issue_labels(data))
+        result.update(observed_priority(data.get("title"), result))
     else:
         result["labels"] = [
             {"name": label.get("name"), "color": label.get("color")}
