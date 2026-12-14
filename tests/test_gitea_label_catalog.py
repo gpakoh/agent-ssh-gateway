@@ -107,6 +107,47 @@ async def test_full_last_allowed_page_does_not_claim_completeness(monkeypatch):
     assert result["result"]["next_page"] is None
 
 
+@pytest.mark.parametrize("pull_request", [False, True])
+@pytest.mark.parametrize("raw,expected,complete", [
+    ({}, [], False),
+    ({"labels": []}, [], True),
+    ({"labels": None}, [], False),
+    ({"labels": 7}, [], False),
+    ({"labels": "bad"}, [], False),
+    ({"labels": {}}, [], False),
+    ({"labels": [None]}, [], False),
+    ({"labels": [_label()]}, [{"id": 1, "name": "P0", "color": "ff0000"}], True),
+    ({"labels": [_label(1), _label(2)]}, [
+        {"id": 1, "name": "P0", "color": "ff0000"},
+        {"id": 2, "name": "P0", "color": "ff0000"},
+    ], True),
+    ({"labels": [_label(1), _label(1)]}, [], False),
+    ({"labels": [{**_label(), "id": True}]}, [], False),
+    ({"labels": [{**_label(), "id": 0}]}, [], False),
+    ({"labels": [{**_label(), "color": "red"}]}, [], False),
+    ({"labels": [{**_label(), "name": "bad\nname"}]}, [], False),
+    ({"labels": [{**_label(), "name": " "}]}, [], False),
+    ({"labels": [_label(i + 1) for i in range(101)]}, [], False),
+])
+def test_gitea_assigned_label_identity(raw, expected, complete, pull_request):
+    from examples.mcp_client_remote.fleet.shared import minimize_issue_payload
+
+    issue = {"number": 42, "title": "P0 legacy title", **raw}
+    if pull_request:
+        issue["pull_request"] = {}
+    result = minimize_issue_payload(issue, provider="gitea")
+    assert result["labels"] == expected
+    assert result["labels_complete"] is complete
+
+
+def test_github_label_projection_unchanged():
+    from examples.mcp_client_remote.fleet.shared import minimize_issue_payload
+
+    result = minimize_issue_payload({"labels": [_label()]}, provider="github")
+    assert result["labels"] == [{"name": "P0", "color": "ff0000"}]
+    assert "labels_complete" not in result
+
+
 def test_registered_read_only_catalog():
     from examples.mcp_server import server, tool_modes, tool_scopes
 

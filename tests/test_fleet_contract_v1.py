@@ -408,7 +408,7 @@ async def test_fleet_gitea_list_issues_strips_user_pii(monkeypatch: pytest.Monke
     assert item["number"] == 42
     assert item["user"] == {"login": "gpakoh", "full_name": "Real Name"}
     assert item["assignees"] == [{"login": "alice"}]
-    assert item["labels"] == [{"name": "bug", "color": "d73a4a"}]
+    assert item["labels"] == [{"id": 7, "name": "bug", "color": "d73a4a"}]
     assert item["milestone"] == {"title": "v1.1", "state": "open", "due_on": "2026-09-01T00:00:00Z"}
     assert "email" not in str(result)
     assert "is_admin" not in str(result)

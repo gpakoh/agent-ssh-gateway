@@ -681,7 +681,7 @@ class TestIssuePayloadMinimization:
         assert item["state"] == "open"
         assert item["user"] == {"login": "gpakoh", "full_name": "Real Name"}
         assert item["assignees"] == [{"login": "alice", "full_name": "Alice"}]
-        assert item["labels"] == [{"name": "bug", "color": "d73a4a"}]
+        assert item["labels"] == [{"id": 7, "name": "bug", "color": "d73a4a"}]
         assert item["milestone"] == {
             "title": "v1.1",
             "state": "open",
