@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tool_results import _redact_error_message
 
@@ -1468,7 +1468,7 @@ def _run(
     )
 
 
-def _force_remove(runner: Callable[..., Any], container_name: str) -> bool:
+def _force_remove(runner: Callable[..., Any], container_name: str) -> Literal["removed", "absent", "unproven"]:
     """Observe removal or exact-name absence, not historical lifetime proof.
 
     Normal --rm may have already removed the container. A failed rm is not
@@ -1476,12 +1476,12 @@ def _force_remove(runner: Callable[..., Any], container_name: str) -> bool:
     The name is generated here, not supplied by candidate code.
     """
     if not re.fullmatch(r"mcp-candidate-verifier-[0-9a-f]{24}", container_name):
-        return False
+        return "unproven"
     try:
         removed = _run(runner, ["docker", "rm", "-f", container_name], timeout=30)
         rc = getattr(removed, "returncode", None)
         if type(rc) is int and rc == 0:
-            return True
+            return "removed"
     except (OSError, subprocess.TimeoutExpired):
         pass
     try:
@@ -1492,13 +1492,14 @@ def _force_remove(runner: Callable[..., Any], container_name: str) -> bool:
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return "unproven"
     rc = getattr(inventory, "returncode", None)
-    return (
+    absent = (
         type(rc) is int and rc == 0
         and getattr(inventory, "stdout", None) == ""
         and getattr(inventory, "stderr", None) == ""
     )
+    return "absent" if absent else "unproven"
 
 
 def _mark_cleanup_unproven(error: CandidateVerificationError) -> None:
@@ -1550,11 +1551,13 @@ def verify_candidate_via_docker(
         local_image_only=bool(overlay_base),
     )
 
-    cleanup_observed = False
+    cleanup: Literal["removed", "absent", "unproven"] = "unproven"
+    dispatch_uncertain = False
     try:
         try:
             result = _run(runner, argv, input_text=script, timeout=timeout + 60)
         except subprocess.TimeoutExpired as exc:
+            dispatch_uncertain = True
             raise CandidateVerificationError(
                 "isolated candidate verification timed out",
                 code="VERIFIER_BOOTSTRAP_FAILED",
@@ -1567,6 +1570,7 @@ def verify_candidate_via_docker(
                 },
             ) from exc
         except OSError as exc:
+            dispatch_uncertain = True
             raise CandidateVerificationError(
                 "isolated candidate verifier is unavailable",
                 code="VERIFIER_ENV_UNAVAILABLE",
@@ -1581,11 +1585,14 @@ def verify_candidate_via_docker(
             # --rm handles normal completion. An unsuccessful forced removal
             # requires a fresh exact-name inventory; never infer absence from
             # daemon error text. This is not a durable create/exit fence.
-            cleanup_observed = _force_remove(runner, container_name)
+            cleanup = _force_remove(runner, container_name)
     except BaseException as exc:
-        if not cleanup_observed:
+        # An empty inventory after loss of the Docker client is not a
+        # create/exit fence: the daemon could still be processing creation.
+        if cleanup == "unproven" or (dispatch_uncertain and cleanup == "absent"):
             if isinstance(exc, CandidateVerificationError):
                 _mark_cleanup_unproven(exc)
+                exc.details["cleanup_inventory"] = cleanup
             else:
                 logger.warning("verifier container cleanup observation unproven")
         raise
@@ -1601,10 +1608,10 @@ def verify_candidate_via_docker(
             run_id=run_id,
             verifier_image=image,
         )
-        if not cleanup_observed:
+        if cleanup == "unproven":
             _mark_cleanup_unproven(error)
         raise error
-    if not cleanup_observed:
+    if cleanup == "unproven":
         raise CandidateVerificationError(
             "isolated verifier cleanup could not be confirmed",
             code="VERIFIER_ENV_UNAVAILABLE",

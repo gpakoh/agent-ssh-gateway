@@ -1070,7 +1070,10 @@ def test_workspace_materializer_avoids_host_object_database_clone(
             assert (retained / "source.bundle").is_file()
 
 
-@pytest.mark.parametrize("cleanup", ["removed", "absent", "unproven", "cancelled"])
+@pytest.mark.parametrize("cleanup", [
+    "removed", "absent", "unproven", "cancelled", "timeout_absent", "oserror_absent",
+    "timeout_removed", "oserror_removed",
+])
 def test_workspace_verifier_materializes_external_workspace_under_candidate_root(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup: str
 ) -> None:
@@ -1098,10 +1101,14 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
         if len(argv) > 1 and argv[1] == "run":
             if cleanup == "cancelled":
                 raise asyncio.CancelledError
+            if cleanup.startswith("timeout_"):
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if cleanup.startswith("oserror_"):
+                raise OSError("private diagnostic")
             return subprocess.CompletedProcess(
                 argv, 0, _stdout_from_script(kwargs["input"]), ""
             )
-        if argv[1] == "rm" and cleanup != "removed":
+        if argv[1] == "rm" and cleanup not in {"removed", "timeout_removed", "oserror_removed"}:
             return subprocess.CompletedProcess(argv, 1, "", "")
         if argv[1] == "ps" and cleanup in {"unproven", "cancelled"}:
             return subprocess.CompletedProcess(argv, 1, "", "")
@@ -1110,10 +1117,21 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
     args = dict(
         workspace_root=repo, expected_sha=expected_sha, required_checks=["true"], runner=runner,
     )
-    if cleanup == "unproven":
+    if cleanup == "unproven" or cleanup.endswith("_absent"):
         with pytest.raises(CandidateVerificationError) as caught:
             verify_workspace_via_docker(**args)
         assert caught.value.details["cleanup_observation"] == "unproven"
+        assert caught.value.retryable is False
+        if cleanup.endswith("_absent"):
+            assert caught.value.details["cleanup_inventory"] == "absent"
+            assert caught.value.code == (
+                "VERIFIER_BOOTSTRAP_FAILED" if cleanup.startswith("timeout_") else "VERIFIER_ENV_UNAVAILABLE"
+            )
+    elif cleanup in {"timeout_removed", "oserror_removed"}:
+        with pytest.raises(CandidateVerificationError) as caught:
+            verify_workspace_via_docker(**args)
+        assert caught.value.retryable is True
+        assert "cleanup_observation" not in caught.value.details
     elif cleanup == "cancelled":
         with pytest.raises(asyncio.CancelledError):
             verify_workspace_via_docker(**args)
@@ -1129,7 +1147,7 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
     assert str(repo) not in kwargs["input"]
     assert "SOURCE=/candidate-src/source.bundle" in kwargs["input"]
     remaining = list((candidate_root / "verified-workspaces").iterdir())
-    if cleanup in {"unproven", "cancelled"}:
+    if cleanup in {"unproven", "cancelled", "timeout_absent", "oserror_absent"}:
         retained, = remaining
         assert list(retained.iterdir()) == [retained / "source.bundle"]
         assert subprocess.check_output(
