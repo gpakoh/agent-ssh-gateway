@@ -653,6 +653,7 @@ gitea_list_issues = remote.gitea_list_issues
 gitea_get_issue = remote.gitea_get_issue
 gitea_list_repo_labels = remote.gitea_list_repo_labels
 gitea_list_issue_comments = remote.gitea_list_issue_comments
+gitea_create_repo_label = remote.gitea_create_repo_label
 gitea_add_issue_label = remote.gitea_add_issue_label
 gitea_close_issue = remote.gitea_close_issue
 gitea_reopen_issue = remote.gitea_reopen_issue
