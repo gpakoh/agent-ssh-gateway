@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ import pytest
 import pytest_asyncio
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from pydantic import ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.engine.url import make_url
@@ -19,6 +22,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.agent_mail import MailActor, MailConflict, MailDenied, MailStore, SendMail
 from app.agent_mail_models import Mailbox, MailboxGrant, MailMessage
 from examples.mcp_client_remote.fleet.postgres_client import PostgresClient, QueryIsolationError
+from examples.mcp_server.mail_identity import mail_actor_for_request
+from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
+from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
 
 A = MailActor(principal="actor-a", project="project-a")
 B = MailActor(principal="actor-b", project="project-b")
@@ -181,6 +187,128 @@ async def test_failed_reply_does_not_consume_sequence(mail_db):
         await store.send(A, request(reply_to=uuid4().hex))
     first = await store.send(A, request())
     assert first.sequence == 1
+
+
+@pytest.mark.asyncio
+async def test_unread_summary_is_scoped_bounded_and_non_mutating(mail_db):
+    store = MailStore(mail_db)
+    zero = await store.unread_summary(B)
+    assert zero.model_dump() == {
+        "project": B.project, "unread": 0, "senders": (), "senders_truncated": False
+    }
+    first = await store.send(A, request("first", body="Private content"))
+    await store.send(A, request("second"))
+    other = await store.send(C, request("third"))
+    await store.send(B, request("outgoing", recipient=A.project))
+    summary = await store.unread_summary(B, sender_limit=1)
+    assert summary.unread == 3
+    assert summary.senders == (A.project,)
+    assert summary.senders_truncated is True
+    assert "Private content" not in summary.model_dump_json()
+    assert first.id not in summary.model_dump_json()
+    assert (await store.open_message(B, first.id)).read_at is None
+    assert (await store.open_message(A, first.id)) == first
+    with pytest.raises(MailDenied, match="Message unavailable"):
+        await store.open_message(C, first.id)
+    with pytest.raises(MailDenied, match="Message unavailable"):
+        await store.open_message(C, uuid4().hex)
+    assert (await store.unread_summary(B)).unread == 3
+    await store.acknowledge(B, first.id, read_only=True)
+    summary = await store.unread_summary(B)
+    assert summary.unread == 2
+    assert summary.senders == (A.project, C.project)
+    assert not summary.senders_truncated
+    await store.acknowledge(B, other.id)
+    assert (await store.unread_summary(B)).unread == 1
+    forged = MailActor(principal=C.principal, project=B.project)
+    with pytest.raises(MailDenied):
+        await store.unread_summary(forged)
+    with pytest.raises(MailDenied):
+        await store.open_message(forged, first.id)
+    async with mail_db.begin() as session:
+        grant = await session.get(MailboxGrant, (B.project, B.principal))
+        grant.can_read = False
+    with pytest.raises(MailDenied):
+        await store.unread_summary(B)
+    with pytest.raises(MailDenied):
+        await store.open_message(B, first.id)
+
+
+@pytest.mark.parametrize("limit", [0, 11, -1, True, 1.5])
+@pytest.mark.asyncio
+async def test_summary_rejects_invalid_limit_before_db(limit):
+    store = MailStore(None)
+    with pytest.raises(ValueError, match="Invalid mail sender limit"):
+        await store.unread_summary(B, sender_limit=limit)
+
+
+@pytest.mark.asyncio
+async def test_authenticated_project_mail_round_trip(mail_db, tmp_path):
+    """Actual provider + SDK request context + durable PG grant on each call."""
+    token_store = TokenStore(str(tmp_path / "mail_tokens.json"))
+    token_store.prepare_durable_storage()
+    credentials = {
+        project: "synthetic-mail-" + uuid4().hex for project in (A.project, B.project)
+    }
+    for project, credential in credentials.items():
+        token_store.add(StoredTokenEntry(
+            id=uuid4().hex,
+            token_hash=hash_token(credential),
+            name=project,
+            profile="mail-agent",
+            scopes=["mcp:mail:read", "mcp:mail:send"],
+            created_at=datetime.now(UTC).isoformat(),
+        ))
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(token_store)
+    assert provider.load_tokens() == 2
+
+    async def resolve(project, credential_project, scope):
+        token = await provider.load_access_token(credentials[credential_project])
+        assert token is not None
+        reset = auth_context_var.set(AuthenticatedUser(auth_info=token))
+        try:
+            return await mail_actor_for_request(project, scope=scope, token_store=token_store)
+        finally:
+            auth_context_var.reset(reset)
+
+    # This fixture is the explicit provisioning authority, not the client.
+    # Merely naming a project is insufficient to obtain its grant.
+    actors = {
+        project: await resolve(project, project, "mcp:mail:read") for project in credentials
+    }
+    async with mail_db.begin() as session:
+        for actor in actors.values():
+            session.add(MailboxGrant(project=actor.project, principal=actor.principal,
+                                     can_read=True, can_send=True))
+    store = MailStore(mail_db)
+    forged = await resolve(B.project, A.project, "mcp:mail:read")
+    with pytest.raises(MailDenied):
+        await store.unread_summary(forged)
+    forged_send = await resolve(B.project, A.project, "mcp:mail:send")
+    with pytest.raises(MailDenied):
+        await store.send(forged_send, request("forged", recipient=A.project))
+
+    first = await store.send(await resolve(A.project, A.project, "mcp:mail:send"),
+                             request("authenticated-request"))
+    reopened = MailStore(mail_db)
+    recipient = await resolve(B.project, B.project, "mcp:mail:read")
+    assert (await reopened.unread_summary(recipient)).unread == 1
+    assert (await reopened.open_message(recipient, first.id)) == first
+    assert (await reopened.acknowledge(recipient, first.id)).ack_at is not None
+    assert (await reopened.unread_summary(recipient)).unread == 0
+    reply = await reopened.send(
+        await resolve(B.project, B.project, "mcp:mail:send"),
+        request("authenticated-reply", recipient=A.project, reply_to=first.id, body="Done"),
+    )
+    assert reply.thread_id == first.thread_id
+    assert await reopened.inbox(await resolve(A.project, A.project, "mcp:mail:read")) == [reply]
+
+    # Revoke the durable credential while the provider still has it cached.
+    entry = token_store.find_by_hash(hash_token(credentials[B.project]))
+    assert entry is not None and token_store.revoke(entry.id) is not None
+    with pytest.raises(MailDenied):
+        await resolve(B.project, B.project, "mcp:mail:read")
 
 
 @pytest.mark.asyncio

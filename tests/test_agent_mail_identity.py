@@ -4,11 +4,13 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 
 from app.agent_mail import MailDenied
 from examples.mcp_server import mail_identity
-from examples.mcp_server.oauth_provider import hash_token
+from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
 from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
 
 READ = "mcp:mail:read"
@@ -47,6 +49,12 @@ def store(tmp_path):
     return result
 
 
+@pytest.mark.parametrize("value", ["", TOKEN_A, "sha256:" + "g" * 64, "sha256:" + "a" * 63])
+def test_operator_hash_derivation_rejects_noncanonical_values(value):
+    with pytest.raises(MailDenied, match="^Mail access denied$"):
+        mail_identity.mail_principal_from_token_hash(value)
+
+
 @pytest.mark.asyncio
 async def test_exact_identity_stable_across_context_and_store_reopen(monkeypatch, store):
     store.add(_entry())
@@ -57,6 +65,7 @@ async def test_exact_identity_stable_across_context_and_store_reopen(monkeypatch
         "project-a", scope=SEND, token_store=TokenStore(store._path)
     )
     assert actor == again
+    assert actor.principal == mail_identity.mail_principal_from_token_hash(hash_token(TOKEN_A))
     assert actor.principal.startswith("mail-v1:")
     assert len(actor.principal) == 72
     assert TOKEN_A not in actor.model_dump_json()
@@ -83,6 +92,7 @@ async def test_shared_static_alias_does_not_alias_principals(monkeypatch, store)
     "no_context", "wrong_client", "sdk_scope_missing", "durable_scope_missing",
     "wrong_profile", "wrong_durable_client", "refresh", "revoked",
     "expired", "invalid_expiry", "sdk_expired", "missing_record", "duplicate",
+    "durable_mixed_scope", "sdk_mixed_scope", "malformed_scope",
 ])
 async def test_identity_fails_closed(monkeypatch, store, kind):
     entry = _entry()
@@ -95,6 +105,12 @@ async def test_identity_fails_closed(monkeypatch, store, kind):
         access = _access(scopes=[READ])
     elif kind == "durable_scope_missing":
         entry = replace(entry, scopes=[READ])
+    elif kind == "durable_mixed_scope":
+        entry = replace(entry, scopes=[READ, SEND, "mcp:admin"])
+    elif kind == "sdk_mixed_scope":
+        access = _access(scopes=[READ, SEND, "mcp:admin"])
+    elif kind == "malformed_scope":
+        entry = replace(entry, scopes=SEND)
     elif kind == "wrong_profile":
         entry = replace(entry, profile="full")
     elif kind == "wrong_durable_client":
@@ -116,6 +132,31 @@ async def test_identity_fails_closed(monkeypatch, store, kind):
     _authenticated(monkeypatch, access)
     with pytest.raises(MailDenied, match="^Mail access denied$"):
         await mail_identity.mail_actor_for_request("project-a", scope=SEND, token_store=store)
+
+
+@pytest.mark.asyncio
+async def test_real_provider_and_sdk_context_with_durable_revocation(store):
+    entry = _entry()
+    store.add(entry)
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(store)
+    assert provider.load_tokens() == 1
+    access = await provider.load_access_token(TOKEN_A)
+    assert access is not None
+    with pytest.raises(MailDenied):
+        await mail_identity.mail_actor_for_request("project-a", scope=READ, token_store=store)
+    reset = auth_context_var.set(AuthenticatedUser(auth_info=access))
+    try:
+        actor = await mail_identity.mail_actor_for_request("project-a", scope=READ, token_store=store)
+        assert actor.project == "project-a"
+        assert store.revoke(entry.id) is not None
+        # The provider still recognizes its cached credential. The mail
+        # boundary independently rejects the durable revocation.
+        assert await provider.load_access_token(TOKEN_A) is not None
+        with pytest.raises(MailDenied):
+            await mail_identity.mail_actor_for_request("project-a", scope=READ, token_store=store)
+    finally:
+        auth_context_var.reset(reset)
 
 
 @pytest.mark.asyncio
