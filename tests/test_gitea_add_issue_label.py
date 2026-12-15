@@ -77,6 +77,7 @@ async def call(**overrides):
 @pytest.mark.asyncio
 async def test_exact_additive_write_preserves_unrelated_label(monkeypatch):
     client = Client()
+    client.catalog.append({**LABEL, "id": 8, "name": "P1", "color": "abcdef"})
     audit = configure(monkeypatch, client)
     result = await call()
     assert result["ok"] is True
@@ -103,7 +104,8 @@ async def test_already_present_is_read_only(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", [
     "stale", "drift", "pr", "unknown", "bad_labels", "missing_catalog",
-    "wrong_color", "duplicate_name", "duplicate_id", "full_catalog", "priority_conflict",
+    "wrong_color", "duplicate_name", "legacy_catalog_conflict", "duplicate_id",
+    "full_catalog", "priority_conflict",
     "legacy_priority_conflict",
     "no_admin", "audit_failed",
 ])
@@ -126,6 +128,8 @@ async def test_preflight_refuses_without_post(monkeypatch, kind):
         client.catalog = [{**LABEL, "color": "123456"}]
     elif kind == "duplicate_name":
         client.catalog.append({**LABEL, "id": 8})
+    elif kind == "legacy_catalog_conflict":
+        client.catalog.append({**LABEL, "id": 8, "name": "priority/p0"})
     elif kind == "duplicate_id":
         client.catalog.append({**LABEL, "name": "other"})
     elif kind == "full_catalog":
