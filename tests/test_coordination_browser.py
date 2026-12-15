@@ -511,5 +511,9 @@ def test_browser_pagination_controls_are_read_only_and_closed_state_is_visible()
     assert "previous.disabled" in script and "next.disabled" in script
     assert "priorityView(card)" in script and "priorityView(thread)" in script
     assert 'id="thread-priority"' in html
+    assert 'id="priority-filter"' in html
+    assert 'id="priority-order"' in html
+    assert "confirmedPriority(card)" in script
+    assert "pageData=null" in script
     assert "innerHTML" not in script
     assert "credentials:\"same-origin\"" in script
