@@ -94,7 +94,32 @@ def _inspect(kind: str, name: str) -> dict[str, Any]:
 
 
 def _env(container: dict[str, Any]) -> dict[str, str]:
-    return dict(item.split("=", 1) for item in container["Config"]["Env"])
+    """Normalize Docker's explicit unset marker for the optional query DSN.
+
+    Compose can preserve a bare passthrough key in Config.Env when the
+    variable is unset. Do not equate that with an explicitly empty DSN:
+    empty means the isolated query configuration must fail closed.
+    Unknown bare keys or duplicate assignments remain ambiguous evidence.
+    Never include environment values in diagnostics.
+    """
+    entries = container["Config"]["Env"]
+    if not isinstance(entries, list):
+        raise ActivationError("invalid Docker environment evidence")
+    result: dict[str, str] = {}
+    seen: set[str] = set()
+    for item in entries:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ActivationError("invalid Docker environment evidence")
+        key, separator, value = item.partition("=")
+        if not key or key in seen:
+            raise ActivationError("invalid Docker environment evidence")
+        seen.add(key)
+        if not separator:
+            if key != "MCP_POSTGRES_QUERY_DSN":
+                raise ActivationError("invalid Docker environment evidence")
+            continue
+        result[key] = value
+    return result
 
 
 def _healthy(container: dict[str, Any]) -> bool:
