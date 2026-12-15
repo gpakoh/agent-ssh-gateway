@@ -29,7 +29,7 @@ from typing import Any
 import httpx
 from tool_results import tool_error, tool_success, validate_pagination
 
-from app.gitea_labels import observed_issue_labels, priority_name_hint
+from app.gitea_labels import label_names_conflict, observed_issue_labels, priority_name_hint
 from app.gitea_workflow_dispatch import DispatchRefused, digest, operation_lock, save_receipt
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_client_remote.fleet import gitea_client
@@ -2488,7 +2488,7 @@ async def gitea_create_repo_label(
         or any(not c.isprintable() and c not in "\n\r\t" for c in description)
         or not isinstance(reason, str) or not 20 <= len(reason.strip()) <= 500
         or _contains_ascii_control(reason)
-        or (name.casefold() in {"p0", "p1", "p2", "p3"} and name != name.upper())
+        or (priority_name_hint(name) is not None and name != priority_name_hint(name))
         or (name == "P0" and color != "ff0000")
     ):
         return fail("INVALID_INPUT", "Exact name, lowercase six-hex color, description and reason required")
@@ -2498,7 +2498,7 @@ async def gitea_create_repo_label(
     desired = {"name": name, "color": color, "description": description}
 
     def matching(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [row for row in rows if row["name"].strip().casefold() == name.casefold()]
+        return [row for row in rows if label_names_conflict(row["name"], name)]
 
     def exact(row: dict[str, Any]) -> bool:
         return (
@@ -2611,7 +2611,7 @@ async def _read_exact_catalog_label(
             if item["id"] in seen:
                 return None
             seen.add(item["id"])
-            if item["id"] == label_id or item["name"].strip().casefold() == name.strip().casefold():
+            if item["id"] == label_id or label_names_conflict(item["name"], name):
                 matches.append(item)
         if not data["more_pages_possible"]:
             if len(matches) != 1:

@@ -44,6 +44,14 @@ def priority_name_hint(name: str) -> str | None:
     return normalized if normalized in _PRIORITY_NAMES else None
 
 
+def label_names_conflict(left: str, right: str) -> bool:
+    """Compare names for catalog ambiguity, not assignment authority."""
+    if left.strip().casefold() == right.strip().casefold():
+        return True
+    priority = priority_name_hint(left)
+    return priority is not None and priority == priority_name_hint(right)
+
+
 def observed_priority(title: Any, observation: dict[str, Any]) -> dict[str, Any]:
     """Describe only observed assigned labels; a title hint is never authority.
 

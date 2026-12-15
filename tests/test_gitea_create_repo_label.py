@@ -76,6 +76,8 @@ async def call(**overrides):
 @pytest.mark.asyncio
 async def test_creation_then_read_only_exact_replay(monkeypatch):
     client = Client()
+    other = {**LABEL, "id": 8, "name": "P1", "color": "abcdef"}
+    client.catalog = [other.copy()]
     audit = configure(monkeypatch, client)
     result = await call()
     assert result["ok"] is True
@@ -84,6 +86,7 @@ async def test_creation_then_read_only_exact_replay(monkeypatch):
     assert result["result"]["verified"] is True
     assert client.order == ["read", "read", "audit:intent", "post", "read", "audit:success"]
     assert client.writes == 1
+    assert other in client.catalog
     assert len(audit.intents) == 1
     again = await call()
     assert again["ok"] is True
@@ -105,7 +108,8 @@ async def test_existing_exact_definition_needs_no_post(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", [
-    "color", "description", "case", "duplicate_name", "duplicate_id",
+    "color", "description", "case", "legacy", "canonical_and_legacy",
+    "duplicate_name", "duplicate_id",
     "malformed", "full", "drift", "no_admin", "archived", "audit_failed",
 ])
 async def test_preflight_refuses_without_post(monkeypatch, kind):
@@ -116,6 +120,10 @@ async def test_preflight_refuses_without_post(monkeypatch, kind):
         client.catalog = [{**LABEL, "description": "other"}]
     elif kind == "case":
         client.catalog = [{**LABEL, "name": "p0"}]
+    elif kind == "legacy":
+        client.catalog = [{**LABEL, "name": "priority/P0"}]
+    elif kind == "canonical_and_legacy":
+        client.catalog = [LABEL.copy(), {**LABEL, "id": 8, "name": "priority/p0"}]
     elif kind == "duplicate_name":
         client.catalog = [LABEL.copy(), {**LABEL, "id": 8}]
     elif kind == "duplicate_id":
@@ -167,6 +175,7 @@ async def test_ambiguous_post_never_replayed(monkeypatch, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kwargs", [
     {"owner": "../bad"}, {"name": ""}, {"name": " P0"}, {"name": "P0\n"},
+    {"name": "priority/P0"}, {"name": "Priority/p1"}, {"name": "p2"},
     {"color": "red"}, {"color": "abcdef"}, {"description": "x" * 2049},
     {"description": "bad\x00"}, {"reason": "x"},
 ])
