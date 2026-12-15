@@ -11,6 +11,16 @@ on:
         description: Exact current master commit to rebuild and deploy (40 lowercase hex)
         type: string
         required: true
+      overlay_image_id:
+        description: Exact previously qualified local image ID, or disabled (empty for normal release)
+        type: string
+        required: false
+        default: ''
+      overlay_base_digest:
+        description: Exact current deployed SSHD digest (64 lowercase hex; required for overlay operation)
+        type: string
+        required: false
+        default: ''
 
 # MAJOR audit finding: this workflow's deploy job runs
 # scripts/deploy-from-registry.sh directly against the host's live
@@ -1417,6 +1427,8 @@ jobs:
         run: bash scripts/ci-selenium-sidecar.sh finalize
 
   build-and-push:
+    outputs:
+      sshd_image_id: ${{ steps.push_executor.outputs.sshd_image_id }}
     # Runs the build+smoke-test steps on BOTH a real push to master AND a
     # pull_request -- only the final push-to-registry steps are gated to
     # master pushes. P1 BLOCKER audit finding: before this, a PR's `test`
@@ -1440,7 +1452,7 @@ jobs:
     # deploy's container an explicit image (nod-ci-docker-e2e, the same
     # job image the Gitea runner's label already uses).
     needs: [scope]
-    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))))
+    if: needs.scope.outputs.full_ci == 'true' && github.server_url != 'https://github.com' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository) || (github.ref_name == 'master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha && !inputs.overlay_image_id && !inputs.overlay_base_digest))))
     runs-on: docker-e2e-ci
     timeout-minutes: 20
     # The pinned runner image defaults to POSIX sh (dash), but image smoke
@@ -1531,10 +1543,10 @@ jobs:
           set -euo pipefail
           iidfile="$(mktemp)"
           trap 'rm -f -- "$iidfile"' EXIT
+          # The release tag binds the smoke-tested immutable executor ID.
+          # Release-specific metadata must not change its runtime digest.
           bash scripts/ci-docker-build-retry.sh -f docker/sshd/Dockerfile \
             --iidfile "$iidfile" \
-            --build-arg BUILD_SHA=${{ github.sha }} \
-            --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
             --build-arg https_proxy="$DOCKER_HTTPS_PROXY" \
             --build-arg no_proxy="$DOCKER_NO_PROXY" \
@@ -1797,12 +1809,18 @@ jobs:
         run: |
           bash scripts/ci-docker-push-pinned.sh "$CI_SMOKE_MCP_IMAGE_ID" "$REGISTRY/gpakoh/mcp-server" "${{ github.sha }}"
       - name: Push sshd executor image
+        id: push_executor
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha))
         run: |
+          set -euo pipefail
           bash scripts/ci-docker-push-pinned.sh "$CI_SMOKE_SSHD_IMAGE_ID" "$REGISTRY/gpakoh/ssh-gateway-sshd" "${{ github.sha }}"
+          printf '%s\n' "$CI_SMOKE_SSHD_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          printf 'sshd_image_id=%s\n' "$CI_SMOKE_SSHD_IMAGE_ID" >> "$GITHUB_OUTPUT"
 
 
   deploy:
+    outputs:
+      sshd_ref: ${{ steps.deploy_release.outputs.sshd_ref }}
     # Runs right after real images are pushed — pulls them, redeploys
     # web-ssh-gateway + mcp-server, smoke-tests, and rolls back to the
     # last known-good digest if the smoke check fails. The bind mount
@@ -1970,6 +1988,8 @@ jobs:
           MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: python3 scripts/ci_manual_release_guard.py
       - name: Deploy, smoke-test, roll back on failure
+        id: deploy_release
+        shell: bash
         # DEPLOY_SHA pins deploy-from-registry.sh to the exact commit that
         # triggered this run (build-and-push already tagged images with
         # both :latest and :${{ github.sha }}) instead of letting it
@@ -1982,7 +2002,57 @@ jobs:
         # other than the commit that started this specific run.
         env:
           DEPLOY_SHA: ${{ github.sha }}
-        run: bash scripts/deploy-from-registry.sh
+          EXPECTED_SSHD_IMAGE_ID: ${{ needs.build-and-push.outputs.sshd_image_id }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$EXPECTED_SSHD_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          bash scripts/deploy-from-registry.sh
+          # A successful LKG write and exact release binding are required
+          # before handing the executor digest to the independent host gate.
+          test "$(python3 scripts/deploy_state.py read "$DEPLOY_STATE_DIR" deploy_sha)" = "$DEPLOY_SHA"
+          sshd_ref="$(python3 scripts/deploy_state.py read "$DEPLOY_STATE_DIR" sshd_image)"
+          test "${sshd_ref%@sha256:*}" = "$REGISTRY/gpakoh/ssh-gateway-sshd"
+          printf '%s\n' "${sshd_ref##*@sha256:}" | grep -Eq '^[0-9a-f]{64}$'
+          printf 'sshd_ref=%s\n' "$sshd_ref" >> "$GITHUB_OUTPUT"
+
+  activate-verifier-overlay:
+    # Same master workflow concurrency as normal release. Explicit overlay
+    # input selects this job instead of build-and-push/deploy. Partial input
+    # reaches the activation validator, never falls through to a rebuild.
+    needs: [scope]
+    if: github.server_url != 'https://github.com' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.expected_sha == github.sha && (inputs.overlay_image_id || inputs.overlay_base_digest)
+    runs-on: docker-e2e-ci
+    timeout-minutes: 20
+    container:
+      image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
+      volumes:
+        - /media/1TB/Python/web_ssh/web-ssh-gateway/docker/.env:/deploy/web-ssh-gateway.env:ro
+        - ssh-gateway-deploy-state:/deploy/web-ssh-gateway-state:ro
+    env:
+      MCP_COMPOSE_DOCKER_CONFIG_VOLUME: mcp-compose-registry-auth
+      MCP_ACTIONS_SECRET_SOURCE_VOLUME: mcp-actions-secret-sources
+      DEPLOY_STATE_DIR: /deploy/web-ssh-gateway-state
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Link read-only runtime inputs and verify master
+        shell: bash
+        env:
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          test ! -e docker/.env
+          ln -s /deploy/web-ssh-gateway.env docker/.env
+          python3 scripts/ci_manual_release_guard.py
+      - name: Activate qualified image without rebuilding
+        shell: bash
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+          MANUAL_RELEASE_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          VERIFIER_OVERLAY_ACTIVATION_IMAGE: ${{ inputs.overlay_image_id }}
+          VERIFIER_OVERLAY_ACTIVATION_BASE: ${{ inputs.overlay_base_digest }}
+        run: bash scripts/deploy-from-registry.sh --activate-verifier-overlay
 
   host-smoke:
     # Authoritative live host-smoke gate. Sequential regression contract
@@ -2235,7 +2305,7 @@ jobs:
         run: |
           set -euo pipefail
           log_file="$(mktemp)"
-          if ! /media/1TB/Anaconda/bin/uv run pytest tests/test_mcp_oauth_host_smoke.py -v --tb=short >"$log_file" 2>&1; then
+          if ! /media/1TB/Anaconda/bin/uv run pytest tests/test_mcp_oauth_host_smoke.py -v -rP --tb=short >"$log_file" 2>&1; then
             cat "$log_file"
             echo "::group::Recent OAuth DCR/provisioning phases (fixed-shape only)"
             # Strict fixed-shape filter: never print raw Docker logs or secrets.
@@ -2256,6 +2326,10 @@ jobs:
             echo "::error::OAuth black-box host-smoke must be exactly 1 PASS, never SKIP"
             exit 1
           fi
+          if ! grep -Eq '^REPO_LABELS_PASS count=([0-9]|[1-4][0-9]) more_pages_possible=false$|^REPO_LABELS_PASS count=50 more_pages_possible=true$' "$log_file"; then
+            echo "::error::OAuth black-box host-smoke missing repository label read proof"
+            exit 1
+          fi
 
       - name: Fail-closed post-OAuth — containers still on this commit
         run: |
@@ -2271,7 +2345,10 @@ jobs:
           done
 
       - name: Verify effective key-only SSH auth on both live executors
-        run: bash scripts/ci-sshd-live-auth-check.sh "${{ github.sha }}"
+        env:
+          EXPECTED_SSHD_REF: ${{ needs.deploy.outputs.sshd_ref }}
+          REGISTRY: 192.168.1.103:3005
+        run: bash scripts/ci-sshd-live-auth-check.sh "$EXPECTED_SSHD_REF"
 
       - name: Make host-smoke (full suite)
         run: |

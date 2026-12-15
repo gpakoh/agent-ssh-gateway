@@ -149,3 +149,86 @@ class TestJobManagerPersistsToRedis:
 
         redis_queue.save_terminal_job.assert_awaited_once()
         assert redis_queue.save_terminal_job.call_args.kwargs["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 7])
+async def test_nondurable_mirror_retains_original_terminal_evidence(exit_code):
+    import fakeredis.aioredis
+
+    from app.job_serializer import serialize_job
+    from app.redis_queue import RedisJobQueue
+
+    rq = RedisJobQueue("redis://unused")
+    async with fakeredis.aioredis.FakeRedis(decode_responses=True) as backend:
+        rq._redis = backend
+        jm = _make_job_manager(_make_stream([("exit", str(exit_code))]), rq)
+        job_id = await jm.create_job("s1", "echo fixture", owner_id="fp-a")
+        job = await jm.get_job(job_id)
+        assert job is not None
+        await asyncio.wait_for(asyncio.shield(jm._job_tasks[job_id]), timeout=5)
+        first = await rq.get_job(job_id)
+        assert first is not None
+        assert first["created_at"] == job.created_at
+        assert first["started_at"] == job.started_at
+        assert first["completed_at"] == job.completed_at
+        assert first["progress"] == job.progress
+        public = serialize_job(first, redact=True)
+        assert not public["progress"].get("remote_exit_evidence_unproven")
+        assert await jm.force_cleanup() == 1
+        second = await rq.get_job(job_id)
+        assert second is not None
+        for field in ("created_at", "started_at", "completed_at", "progress"):
+            assert second[field] == first[field]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_first", [False, True])
+async def test_force_cleanup_never_replaces_durable_envelope(finish_first, monkeypatch):
+    import fakeredis.aioredis
+
+    from app.redis_queue import RedisJobQueue
+
+    rq = RedisJobQueue("redis://unused")
+    calls = []
+
+    async def stream(*args, **kwargs):
+        calls.append(True)
+        yield "exit", "0"
+
+    async with fakeredis.aioredis.FakeRedis(decode_responses=True) as backend:
+        rq._redis = backend
+        jm = _make_job_manager(stream, rq)
+        parked = asyncio.Event()
+        if not finish_first:
+            # Redis reads can yield to the scheduled worker. Explicitly hold
+            # the execution boundary before its claim, rather than assuming
+            # the pending record survives an arbitrary scheduling turn.
+            async def park_before_claim(_job_id):
+                parked.set()
+                await asyncio.Future()
+
+            monkeypatch.setattr(jm, "_run_job_impl", park_before_claim)
+        job_id = await jm.create_job(
+            "s1", "echo fixture", owner_id="fp-a", submission_key="fixture-only"
+        )
+        job = await jm.get_job(job_id)
+        assert job is not None
+        if finish_first:
+            await asyncio.wait_for(asyncio.shield(jm._job_tasks[job_id]), timeout=5)
+        else:
+            await asyncio.wait_for(parked.wait(), timeout=5)
+        assert job.status == ("completed" if finish_first else "pending")
+        key = rq._job_prefix + job_id
+        before = await backend.get(key)
+        assert before is not None
+        assert await jm.force_cleanup() == 1
+        assert await backend.get(key) == before
+        assert job.status == ("completed" if finish_first else "pending")
+        assert job.completed_event.is_set() is finish_first
+        assert len(calls) == int(finish_first)
+        recovered = await rq.recover_durable_job(job_id)
+        assert recovered is not None
+        assert recovered["version"] == 1
+        assert recovered["submission_key"] == "fixture-only"
+        assert recovered["status"] == ("completed" if finish_first else "pending")

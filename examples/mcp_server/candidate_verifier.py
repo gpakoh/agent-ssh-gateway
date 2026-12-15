@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tool_results import _redact_error_message
 
@@ -74,7 +74,7 @@ _MCP_VERIFY_CHECK_RE = re.compile(r"^MCP_VERIFY_CHECK=(\d+)$", re.MULTILINE)
 _MCP_VERIFY_ENV_STAGE_RE = re.compile(r"^MCP_VERIFY_ENV_STAGE=([a-z_]+)$", re.MULTILINE)
 _BOOTSTRAP_STAGES = frozenset({
     "python_missing", "metadata_invalid", "uv_missing", "uv_sync", "venv_missing",
-    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse",
+    "requirements_invalid", "requirements_venv", "requirements_sync", "wheelhouse", "locked_ruff", "private_overlay",
 })
 
 _MCP_VERIFY_REQUIREMENTS_FAILURE_PREFIX = "MCP_VERIFY_REQUIREMENTS_FAILURE="
@@ -929,6 +929,7 @@ def _structured_verifier_failure(
 # helper. It is not selected by candidate code or a required-check command.
 _WHEELHOUSE_HELPER = "/opt/mcp-wheelhouse-qualifier/examples/mcp_server/verifier_editable_image.py"
 _WHEELHOUSE_ARTIFACT = "/opt/mcp-verifier/wheelhouse"
+_PRIVATE_OVERLAY_ARTIFACT = "/opt/mcp-verifier/installed-runtime"
 _WHEELHOUSE_COMMAND = "/usr/bin/python3 -I -S -B -c " + shlex.quote(
     "import sys; sys.path.insert(0, '/opt/mcp-wheelhouse-qualifier'); "
     "from examples.mcp_server.verifier_editable_image import candidate_bootstrap_main; "
@@ -940,6 +941,24 @@ _WHEELHOUSE_CHECK = re.compile(
 )
 
 
+_LOCKED_RUFF_HELPER = "/usr/local/libexec/mcp-verifier/locked-ruff-admission.py"
+_LOCKED_RUFF_COMMAND = "/usr/bin/python3 -I -S -B " + shlex.quote(_LOCKED_RUFF_HELPER)
+_LOCKED_RUFF_BIN_DIR = "/usr/bin"
+_LOCKED_RUFF_CHECK = re.compile(r"ruff check(?: [A-Za-z0-9_.][A-Za-z0-9_./-]*)*\Z")
+
+
+def _locked_ruff_checks_compatible(image: str, checks: list[str]) -> bool:
+    # Only literal, lint-only invocations. Mixed checks and any options retain
+    # their original dependency bootstrap; never reinterpret shell syntax.
+    return bool(
+        re.fullmatch(r"(?:[A-Za-z0-9_./:-]+@)?sha256:[0-9a-f]{64}", image)
+        and checks
+        and all(_LOCKED_RUFF_CHECK.fullmatch(check)
+                and all(".." not in path.split("/") for path in check.split()[2:])
+                for check in checks)
+    )
+
+
 def _wheelhouse_checks_compatible(image: str, checks: list[str]) -> bool:
     # Preserve the old sync for other extras, compound shell commands,
     # arbitrary executables, and mutable image references.
@@ -947,6 +966,43 @@ def _wheelhouse_checks_compatible(image: str, checks: list[str]) -> bool:
         re.fullmatch(r"(?:[A-Za-z0-9_./:-]+@)?sha256:[0-9a-f]{64}", image)
         and checks and all(_WHEELHOUSE_CHECK.fullmatch(check) for check in checks)
     )
+
+
+def _private_overlay_checks_compatible(image: str, checks: list[str]) -> bool:
+    # First admission scope is the actual qualified Gateway source subset.
+    # Other tools and unqualified tests may depend on additional installed
+    # console scripts, so preserve the existing full environment for them.
+    if not _wheelhouse_checks_compatible(image, checks):
+        return False
+    for check in checks:
+        args = check.split(" ")
+        if args[:4] == ["uv", "run", "--extra", "dev"]:
+            args = args[4:]
+        elif args[:5] == ["uv", "run", "--frozen", "--extra", "dev"]:
+            args = args[5:]
+        if not args:
+            return False
+        tool, *args = args
+        if tool == "pytest":
+            targets = {"tests/test_build_info.py", "tests/test_circuit_breaker.py"}
+            options = {"-q", "-v", "-vv", "-x"}
+        elif tool == "mypy":
+            targets = {"app/build_info.py", "app/circuit_breaker.py"}
+            options = {"--no-incremental"}
+        else:
+            return False
+        selected = set()
+        while args:
+            arg = args.pop(0)
+            if tool == "pytest" and arg == "-p" and args and args[0] == "no:cacheprovider":
+                args.pop(0)
+            elif arg in targets:
+                selected.add(arg)
+            elif arg not in options:
+                return False
+        if not selected:
+            return False
+    return True
 
 
 def build_candidate_verifier_script(
@@ -957,6 +1013,7 @@ def build_candidate_verifier_script(
     run_id: str | None = None,
     verifier_image: str = "",
     source_bundle: bool = False,
+    overlay_base_image: str = "",
 ) -> str:
     """Build a fail-closed verifier script that never writes candidate storage.
 
@@ -973,6 +1030,21 @@ def build_candidate_verifier_script(
     # Only the trusted external-workspace materializer selects bundle mode.
     # Direct candidate verification continues to clone the existing repository.
     source = _CONTAINER_SOURCE + "/source.bundle" if source_bundle else _CONTAINER_SOURCE
+    locked_ruff_bootstrap = []
+    if _locked_ruff_checks_compatible(verifier_image, required_checks):
+        locked_ruff_bootstrap = [
+            f'    if [ -f {_q(_LOCKED_RUFF_HELPER)} ] && [ ! -L {_q(_LOCKED_RUFF_HELPER)} ]; then',
+            f'      {_LOCKED_RUFF_COMMAND} --dev-only "$VERIFY_ROOT/repo" >/dev/null 2>&1',
+            '      LOCKED_RUFF_RC=$?',
+            '      case "$LOCKED_RUFF_RC" in',
+            '        0) LOCKED_RUFF_USED=1 ;;',
+            '        3) ;;',
+            '        *) echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82 ;;',
+            '      esac',
+            f'    elif [ -e {_q(_LOCKED_RUFF_HELPER)} ] || [ -L {_q(_LOCKED_RUFF_HELPER)} ]; then',
+            '      echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82',
+            '    fi',
+        ]
     wheelhouse_bootstrap = []
     if _wheelhouse_checks_compatible(verifier_image, required_checks):
         wheelhouse_bootstrap = [
@@ -988,6 +1060,35 @@ def build_candidate_verifier_script(
             '      echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82',
             '    fi',
         ]
+    if _private_overlay_checks_compatible(verifier_image, required_checks):
+        # The operator-selected immutable image opts in by containing the
+        # installed artifact. An old image without it retains its behavior.
+        wheelhouse_bootstrap = [
+            f'    if [ -e {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] || [ -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ]; then',
+            '      WHEELHOUSE_MODE=private_overlay',
+            f'      [ -d {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ ! -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ -f {_q(_WHEELHOUSE_HELPER)} ] && [ ! -L {_q(_WHEELHOUSE_HELPER)} ] || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+            f'      {_WHEELHOUSE_COMMAND} --private-overlay "$VERIFY_ROOT/repo" >/dev/null 2>&1',
+            '      OVERLAY_RC=$?',
+            '      case "$OVERLAY_RC" in',
+            '        0) WHEELHOUSE_USED=1; export UV_NO_SYNC=1 UV_OFFLINE=1 UV_NO_CACHE=1 UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never ;;',
+            '        3) ;;',
+            '        *) echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82 ;;',
+            '      esac',
+            '    else',
+            *wheelhouse_bootstrap,
+            '    fi',
+        ]
+    overlay_preflight = []
+    if overlay_base_image:
+        if (not _private_overlay_checks_compatible(verifier_image, required_checks)
+                or not _pinned_image_reference(overlay_base_image)):
+            raise ValueError("invalid private overlay selection")
+        # Validate the selected image before looking at candidate-controlled
+        # metadata, including on a graph miss or non-Python project.
+        overlay_preflight = [
+            f'[ -d {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ ! -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ -f {_q(_WHEELHOUSE_HELPER)} ] && [ ! -L {_q(_WHEELHOUSE_HELPER)} ] || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+            f'{_WHEELHOUSE_COMMAND} --verify-overlay-base {_q(overlay_base_image)} >/dev/null 2>&1 || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
+        ]
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -998,6 +1099,7 @@ def build_candidate_verifier_script(
         'export MCP_TRUSTED_PATH',
         'MCP_CHECK_PATH=$MCP_TRUSTED_PATH',
         'export MCP_CHECK_PATH',
+        *overlay_preflight,
         'VERIFY_ROOT=$(mktemp -d /tmp/mcp-candidate-verify.XXXXXX) || exit 80',
         'cleanup() { chmod -R u+w "$VERIFY_ROOT" 2>/dev/null || true; rm -rf "$VERIFY_ROOT"; }',
         "trap cleanup EXIT",
@@ -1026,16 +1128,25 @@ def build_candidate_verifier_script(
         "  DEV_EXTRA=$(cd \"$VERIFY_ROOT/repo\" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV python3 -c 'import tomllib; data=tomllib.load(open(\"pyproject.toml\", \"rb\")); print(\"1\" if \"dev\" in data.get(\"project\", {}).get(\"optional-dependencies\", {}) else \"0\")' 2>/dev/null) || { echo MCP_VERIFY_ENV_STAGE=metadata_invalid; exit 82; }",
         '  if [ "$DEV_EXTRA" = "1" ]; then',
         '    command -v uv >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_missing; exit 82; }',
+        '    LOCKED_RUFF_USED=0',
+        *locked_ruff_bootstrap,
+        '    if [ "$LOCKED_RUFF_USED" = "1" ]; then',
+        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo MCP_VERIFY_ENV_STAGE=locked_ruff; exit 82; }',
+        f'      MCP_CHECK_PATH={_q(_LOCKED_RUFF_BIN_DIR)}:"$MCP_TRUSTED_PATH"',
+        '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=locked_ruff',
+        '    else',
         '    WHEELHOUSE_USED=0',
+        '    WHEELHOUSE_MODE=wheelhouse',
         *wheelhouse_bootstrap,
         '    if [ "$WHEELHOUSE_USED" = "0" ]; then',
         '      (cd "$VERIFY_ROOT/repo" && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv sync --frozen --extra dev) >/dev/null 2>&1 || { echo MCP_VERIFY_ENV_STAGE=uv_sync; exit 82; }',
         '    else',
-        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo MCP_VERIFY_ENV_STAGE=wheelhouse; exit 82; }',
-        '      echo MCP_VERIFY_DEPENDENCY_BOOTSTRAP=wheelhouse',
+        '      git -C "$VERIFY_ROOT/repo" diff --quiet --no-ext-diff --no-textconv HEAD -- || { echo "MCP_VERIFY_ENV_STAGE=$WHEELHOUSE_MODE"; exit 82; }',
+        '      echo "MCP_VERIFY_DEPENDENCY_BOOTSTRAP=$WHEELHOUSE_MODE"',
         '    fi',
         '    [ -d "$VERIFY_ROOT/repo/.venv/bin" ] && [ ! -L "$VERIFY_ROOT/repo/.venv" ] && [ ! -L "$VERIFY_ROOT/repo/.venv/bin" ] || { echo MCP_VERIFY_ENV_STAGE=venv_missing; exit 82; }',
         '    MCP_CHECK_PATH="$VERIFY_ROOT/repo/.venv/bin:$MCP_TRUSTED_PATH"',
+        '    fi',
         "  fi",
         'elif [ "$CHECKS_PRESENT" = "1" ] && [ ! -e "$VERIFY_ROOT/repo/uv.lock" ] && [ ! -L "$VERIFY_ROOT/repo/uv.lock" ]; then',
         # Root requirements are supported by the specialized Python verifier too.
@@ -1165,6 +1276,36 @@ def _validated_image() -> str:
     return value
 
 
+def _pinned_image_reference(value: str) -> bool:
+    return len(value) <= 512 and bool(
+        re.fullmatch(r"(?:[a-zA-Z0-9][a-zA-Z0-9_./:-]*@)?sha256:[0-9a-f]{64}", value)
+    )
+
+
+def _selected_verifier_image(required_checks: list[str]) -> tuple[str, str]:
+    """Select an independently operator-pinned overlay for the qualified subset.
+
+    Keep the ordinary SSHD image for all other checks. A later SSHD rollout
+    automatically disables the old overlay pin; invalid opt-in fails closed.
+    Neither a candidate nor an image-owned receipt may select the image.
+    """
+    base = _validated_image()
+    overlay = os.environ.get("MCP_VERIFIER_OVERLAY_IMAGE", "")
+    pinned_base = os.environ.get("MCP_VERIFIER_OVERLAY_BASE", "")
+    if not overlay and not pinned_base:
+        return base, ""
+    if (not _pinned_image_reference(overlay) or not _pinned_image_reference(pinned_base)
+            or overlay == pinned_base):
+        raise _cfg_failure(
+            "invalid private verifier overlay image/base pins",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+        )
+    if base != pinned_base or not _private_overlay_checks_compatible(overlay, required_checks):
+        return base, ""
+    return overlay, pinned_base
+
+
 def _validated_android_sdk_host_path(value: str | None = None) -> str | None:
     """Validate the operator-configured host SDK path used by Docker bind mount.
 
@@ -1256,6 +1397,7 @@ def build_ephemeral_verifier_argv(
     timeout_seconds: int,
     container_name: str | None = None,
     android_sdk_host_path: str | None = None,
+    local_image_only: bool = False,
 ) -> list[str]:
     """Build the fixed-security docker argv for one disposable verifier."""
     volume_subpath = _validated_volume_subpath(staging_root)
@@ -1272,6 +1414,7 @@ def build_ephemeral_verifier_argv(
     return [
         "docker",
         "run",
+        *(["--pull", "never"] if local_image_only else []),
         "-i",
         "--rm",
         "--name",
@@ -1325,11 +1468,45 @@ def _run(
     )
 
 
-def _force_remove(runner: Callable[..., Any], container_name: str) -> None:
+def _force_remove(runner: Callable[..., Any], container_name: str) -> Literal["removed", "absent", "unproven"]:
+    """Observe removal or exact-name absence, not historical lifetime proof.
+
+    Normal --rm may have already removed the container. A failed rm is not
+    evidence of absence; require a successful, empty daemon inventory instead.
+    The name is generated here, not supplied by candidate code.
+    """
+    if not re.fullmatch(r"mcp-candidate-verifier-[0-9a-f]{24}", container_name):
+        return "unproven"
     try:
-        _run(runner, ["docker", "rm", "-f", container_name], timeout=30)
+        removed = _run(runner, ["docker", "rm", "-f", container_name], timeout=30)
+        rc = getattr(removed, "returncode", None)
+        if type(rc) is int and rc == 0:
+            return "removed"
     except (OSError, subprocess.TimeoutExpired):
         pass
+    try:
+        inventory = _run(
+            runner,
+            ["docker", "ps", "-a", "--no-trunc", "--filter",
+             f"name=^/{container_name}$", "--format", "{{.Names}}"],
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unproven"
+    rc = getattr(inventory, "returncode", None)
+    absent = (
+        type(rc) is int and rc == 0
+        and getattr(inventory, "stdout", None) == ""
+        and getattr(inventory, "stderr", None) == ""
+    )
+    return "absent" if absent else "unproven"
+
+
+def _mark_cleanup_unproven(error: CandidateVerificationError) -> None:
+    # Preserve the primary failure, but never recommend another attempt
+    # while the execution-scoped cleanup observation is unavailable.
+    error.retryable = False
+    error.details["cleanup_observation"] = "unproven"
 
 
 def verify_candidate_via_docker(
@@ -1351,7 +1528,7 @@ def verify_candidate_via_docker(
     """
     staging = _validated_staging_root(staging_root)
     volume_name = _validated_volume_name()
-    image = _validated_image()
+    image, overlay_base = _selected_verifier_image(required_checks)
     timeout = _verification_timeout()
     container_name = _new_verifier_container_name()
     run_id = secrets.token_hex(16)
@@ -1362,6 +1539,7 @@ def verify_candidate_via_docker(
         run_id=run_id,
         verifier_image=image,
         source_bundle=source_bundle,
+        overlay_base_image=overlay_base,
     )
     argv = build_ephemeral_verifier_argv(
         staging_root=staging,
@@ -1370,51 +1548,80 @@ def verify_candidate_via_docker(
         timeout_seconds=timeout,
         container_name=container_name,
         android_sdk_host_path=_validated_android_sdk_host_path(),
+        local_image_only=bool(overlay_base),
     )
 
+    cleanup: Literal["removed", "absent", "unproven"] = "unproven"
+    dispatch_uncertain = False
     try:
-        result = _run(runner, argv, input_text=script, timeout=timeout + 60)
-    except subprocess.TimeoutExpired as exc:
-        raise CandidateVerificationError(
-            "isolated candidate verification timed out",
-            code="VERIFIER_BOOTSTRAP_FAILED",
-            phase="verifier_bootstrap",
-            retryable=True,
-            details={
-                "phase": "verifier_bootstrap",
-                "mutation_occurred": False,
-                "exit_code": 124,
-            },
-        ) from exc
-    except OSError as exc:
-        raise CandidateVerificationError(
-            "isolated candidate verifier is unavailable",
-            code="VERIFIER_ENV_UNAVAILABLE",
-            phase="verifier_env",
-            retryable=True,
-            details={
-                "phase": "verifier_env",
-                "mutation_occurred": False,
-            },
-        ) from exc
-    finally:
-        # `--rm` handles the normal path; force removal covers timeout, client
-        # transport failure, or a verifier whose descendants kept PID 1 alive.
-        # The execution-scoped name guarantees cleanup cannot target another
-        # concurrent verifier. If the control-plane process itself dies, the
-        # in-container hard timeout bounds the orphan and `--rm` removes it.
-        _force_remove(runner, container_name)
+        try:
+            result = _run(runner, argv, input_text=script, timeout=timeout + 60)
+        except subprocess.TimeoutExpired as exc:
+            dispatch_uncertain = True
+            raise CandidateVerificationError(
+                "isolated candidate verification timed out",
+                code="VERIFIER_BOOTSTRAP_FAILED",
+                phase="verifier_bootstrap",
+                retryable=True,
+                details={
+                    "phase": "verifier_bootstrap",
+                    "mutation_occurred": False,
+                    "exit_code": 124,
+                },
+            ) from exc
+        except OSError as exc:
+            dispatch_uncertain = True
+            raise CandidateVerificationError(
+                "isolated candidate verifier is unavailable",
+                code="VERIFIER_ENV_UNAVAILABLE",
+                phase="verifier_env",
+                retryable=True,
+                details={
+                    "phase": "verifier_env",
+                    "mutation_occurred": False,
+                },
+            ) from exc
+        finally:
+            # --rm handles normal completion. An unsuccessful forced removal
+            # requires a fresh exact-name inventory; never infer absence from
+            # daemon error text. This is not a durable create/exit fence.
+            cleanup = _force_remove(runner, container_name)
+    except BaseException as exc:
+        # An empty inventory after loss of the Docker client is not a
+        # create/exit fence: the daemon could still be processing creation.
+        if cleanup == "unproven" or (dispatch_uncertain and cleanup == "absent"):
+            if isinstance(exc, CandidateVerificationError):
+                _mark_cleanup_unproven(exc)
+                exc.details["cleanup_inventory"] = cleanup
+            else:
+                logger.warning("verifier container cleanup observation unproven")
+        raise
 
     returncode = getattr(result, "returncode", None)
     exit_code = int(returncode) if returncode is not None else 1
     if exit_code != 0:
-        raise _structured_verifier_failure(
+        error = _structured_verifier_failure(
             exit_code,
             checks=required_checks,
             stdout=getattr(result, "stdout", "") or "",
             stderr=getattr(result, "stderr", "") or "",
             run_id=run_id,
             verifier_image=image,
+        )
+        if cleanup == "unproven":
+            _mark_cleanup_unproven(error)
+        raise error
+    if cleanup == "unproven":
+        raise CandidateVerificationError(
+            "isolated verifier cleanup could not be confirmed",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+            retryable=False,
+            details={
+                "phase": "verifier_env",
+                "mutation_occurred": False,
+                "cleanup_observation": "unproven",
+            },
         )
 
     checks = _parse_check_receipts(
@@ -1528,6 +1735,7 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> It
         ) from exc
 
     bundle_identity = None
+    retain_bundle = False
     try:
         try:
             materialize_registered_commit_bundle(
@@ -1565,10 +1773,22 @@ def _materialize_workspace_source(workspace_root: Path, expected_sha: str) -> It
                 code="CANDIDATE_SOURCE_UNAVAILABLE",
                 phase="source_resolution",
             ) from exc
-        yield staging
+        try:
+            yield staging
+        except CandidateVerificationError as exc:
+            retain_bundle = exc.details.get("cleanup_observation") == "unproven"
+            raise
+        except BaseException:
+            # An interruption may have lost the Docker create/exit evidence.
+            # Do not destroy a transport file potentially still in use.
+            retain_bundle = True
+            raise
     finally:
         try:
-            _cleanup_workspace_bundle(staging, fd, bundle_identity)
+            if retain_bundle:
+                logger.warning("verifier workspace bundle retained pending cleanup reconciliation")
+            else:
+                _cleanup_workspace_bundle(staging, fd, bundle_identity)
         finally:
             os.close(fd)
 

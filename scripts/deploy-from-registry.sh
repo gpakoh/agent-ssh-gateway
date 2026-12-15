@@ -17,6 +17,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# An explicit manual CI mode, not a second release or an operator env
+# setting. Capture the typed dispatch inputs before sourcing runtime config.
+ACTIVATE_VERIFIER_OVERLAY=false
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 1 ] || [ "$1" != "--activate-verifier-overlay" ]; then
+    echo "Unsupported deploy argument" >&2
+    exit 1
+  fi
+  ACTIVATE_VERIFIER_OVERLAY=true
+fi
+readonly ACTIVATE_VERIFIER_OVERLAY
+# Preserve the build job's exact image ID before reading operator env.
+readonly CI_EXPECTED_EXECUTOR_ID="${EXPECTED_SSHD_IMAGE_ID:-}"
+if $ACTIVATE_VERIFIER_OVERLAY; then
+  readonly ACTIVATION_EXPECTED_SHA="${MANUAL_RELEASE_EXPECTED_SHA:?expected exact release SHA}"
+  readonly ACTIVATION_IMAGE="${VERIFIER_OVERLAY_ACTIVATION_IMAGE:-}"
+  readonly ACTIVATION_BASE="${VERIFIER_OVERLAY_ACTIVATION_BASE:-}"
+fi
+
 # WEB_SSH_GATEWAY_REPO / MCP_SERVER_REPO name the real registry host —
 # never hardcoded here (this script is tracked in a public repo). Real
 # values live in the gitignored docker/.env, same place
@@ -32,6 +51,10 @@ fi
 
 # Operator-controlled opt-in for the independent Quart Media API. Never let a
 # custom Compose override bypass the reviewed overlay or its secret preflight.
+if $ACTIVATE_VERIFIER_OVERLAY && [ -n "${COMPOSE:-}" ]; then
+  echo "Verifier overlay activation requires the standard Compose project" >&2
+  exit 1
+fi
 BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
 # ComfyUI is a host-specific, optional checkout. Keep its mount out of the
 # generic public Compose and preserve the overlay in every rollback path.
@@ -533,6 +556,21 @@ validate_sshd_image_ref() {
   [ -n "$expected_running_id" ] && [ "$ref" = "$expected_running_id" ] && [[ "$ref" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
+verify_executor_build_binding() {
+  local ref="$1" expected="$2" observed
+  if [[ ! "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+     [[ ! "$ref" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]] ||
+     [ "${ref%@sha256:*}" != "$SSHD_REPO" ]; then
+    log "Executor build binding invalid; refusing deployment."
+    return 1
+  fi
+  observed=$(docker image inspect --format '{{.Id}}' "$ref") || return 1
+  if [ "$observed" != "$expected" ]; then
+    log "Executor image differs from the smoke-tested build; refusing deployment."
+    return 1
+  fi
+}
+
 read_state_field() {
   python3 "$ROOT/scripts/deploy_state.py" read "$STATE_DIR" "$1"
 }
@@ -601,8 +639,16 @@ deploy_services() {
     mcp_services=(mcp-oauth mcp-server)
   fi
   for service in "${mcp_services[@]}"; do
-    SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
+    # The plan is explicit for both directions; do not inherit stale pins
+    # from docker/.env or the calling shell when the executor base changes.
+    MCP_VERIFIER_OVERLAY_IMAGE="${DEPLOY_OVERLAY_IMAGE:-}" MCP_VERIFIER_OVERLAY_BASE="${DEPLOY_OVERLAY_BASE:-}" \
+      SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
   done
+}
+
+verify_overlay_release() {
+  python3 -m scripts.verifier_overlay_release verify --base "$1" \
+    --image="${DEPLOY_OVERLAY_IMAGE:-}" --overlay-base="${DEPLOY_OVERLAY_BASE:-}"
 }
 
 # Independently reconstruct a produced source bundle exactly as a consuming
@@ -743,6 +789,17 @@ alembic_revision() {
   docker exec "$1" alembic current 2>&1 | tail -1 || true
 }
 
+# Reuse the same deployment configuration and master concurrency, but do
+# not pull/rebuild any image, migrate the DB or rewrite last-known-good state.
+if $ACTIVATE_VERIFIER_OVERLAY; then
+  MANUAL_RELEASE_EXPECTED_SHA="$ACTIVATION_EXPECTED_SHA" python3 "$ROOT/scripts/ci_manual_release_guard.py"
+  python3 -m scripts.activate_verifier_overlay \
+    --state-dir "$STATE_DIR" --expected-sha "$ACTIVATION_EXPECTED_SHA" \
+    --image "$ACTIVATION_IMAGE" --base-digest "$ACTIVATION_BASE" \
+    --compose "$COMPOSE" --gateway-repo "$GATEWAY_REPO" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO"
+  exit $?
+fi
+
 log "=== deploy-from-registry: checking for a new image (tag: $DEPLOY_TAG) ==="
 
 # Pull the exact tag we're about to check/deploy directly -- not via
@@ -795,6 +852,26 @@ PREVIOUS_SSHD_IMAGE="${PREVIOUS_SSHD_IMAGE:-$RUNNING_SSHD_ID}"
 NEW_GATEWAY_IMAGE=$(repo_digest "$GATEWAY_REPO:$DEPLOY_TAG")
 NEW_MCP_IMAGE=$(repo_digest "$MCP_REPO:$DEPLOY_TAG")
 NEW_EXECUTOR_IMAGE=$(repo_digest "$SSHD_REPO:$DEPLOY_TAG")
+# CI requires a nonempty build receipt. Check the digest selected for
+# deployment, not a mutable local tag. Legacy standalone deploy has no
+# build-job receipt and continues through the digest/LKG acceptance gate.
+if [ -n "$CI_EXPECTED_EXECUTOR_ID" ]; then
+  verify_executor_build_binding "$NEW_EXECUTOR_IMAGE" "$CI_EXPECTED_EXECUTOR_ID" || exit 1
+fi
+
+# Snapshot the previously activated overlay before replacing OAuth. Reuse
+# only on the exact same executor digest; retain the old pair for rollback.
+# Unknown or malformed observations are a deployment blocker, not a miss.
+OVERLAY_PLAN=$(python3 -m scripts.verifier_overlay_release plan --state-dir "$STATE_DIR" \
+  --new-base "$NEW_EXECUTOR_IMAGE" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO") || exit 1
+read -r PREVIOUS_OVERLAY_IMAGE PREVIOUS_OVERLAY_BASE NEW_OVERLAY_IMAGE NEW_OVERLAY_BASE OVERLAY_EXTRA <<< "$OVERLAY_PLAN"
+if [[ "$OVERLAY_PLAN" == *$'\n'* || -n "$OVERLAY_EXTRA" || -z "$PREVIOUS_OVERLAY_IMAGE" ||
+      -z "$PREVIOUS_OVERLAY_BASE" || -z "$NEW_OVERLAY_IMAGE" || -z "$NEW_OVERLAY_BASE" ]]; then
+  log "Verifier overlay plan invalid; refusing deployment."
+  exit 1
+fi
+DEPLOY_OVERLAY_IMAGE="${NEW_OVERLAY_IMAGE#-}"
+DEPLOY_OVERLAY_BASE="${NEW_OVERLAY_BASE#-}"
 
 # MAJOR audit finding: rollback below reverts the application images but
 # has never reverted the DB schema -- Alembic has no downgrade step here,
@@ -822,12 +899,16 @@ if $DEPLOY_SERVICES_OK; then
   elif ! restart_gateway_after_migrations; then
     log "Gateway restart after database migration FAILED."
   elif smoke; then
-    if publish_agent_source_bundle; then
-      write_state "$NEW_GATEWAY_IMAGE" "$NEW_MCP_IMAGE" "$NEW_EXECUTOR_IMAGE"
-      log "Deploy OK — recorded as last known good."
-      exit 0
+    if verify_overlay_release "$NEW_EXECUTOR_IMAGE"; then
+      if publish_agent_source_bundle; then
+        write_state "$NEW_GATEWAY_IMAGE" "$NEW_MCP_IMAGE" "$NEW_EXECUTOR_IMAGE"
+        log "Deploy OK — recorded as last known good."
+        exit 0
+      fi
+      log "Agent source publication FAILED."
+    else
+      log "Verifier overlay acceptance FAILED."
     fi
-    log "Agent source publication FAILED."
   else
     log "Smoke test FAILED."
   fi
@@ -879,6 +960,8 @@ if [ -n "${PRIVATE_MCP_ROLLBACK_OVERLAY:-}" ]; then
   COMPOSE="$COMPOSE -f $PRIVATE_MCP_ROLLBACK_OVERLAY"
 fi
 PRIVATE_MCP_TARGET_OWNER="${PRIVATE_MCP_ROLLBACK_OWNER:-}"
+DEPLOY_OVERLAY_IMAGE="${PREVIOUS_OVERLAY_IMAGE#-}"
+DEPLOY_OVERLAY_BASE="${PREVIOUS_OVERLAY_BASE#-}"
 log "Rolling back to $PREVIOUS_GATEWAY_IMAGE / $PREVIOUS_MCP_IMAGE / $PREVIOUS_SSHD_IMAGE"
 if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_IMAGE"; then
   log "Rollback deployment FAILED — manual investigation required."
@@ -891,6 +974,10 @@ if [ -n "$PRE_DEPLOY_REVISION" ] && [ -n "$POST_MIGRATION_REVISION" ] && [ "$PRE
 fi
 
 if smoke "$PREVIOUS_DEPLOY_SHA"; then
+  if ! verify_overlay_release "$PREVIOUS_SSHD_IMAGE"; then
+    log "Rollback overlay verification FAILED — manual investigation required."
+    exit 1
+  fi
   if [ "$SCHEMA_ADVANCED" = "true" ]; then
     log "Rollback PARTIAL — application reverted to $PREVIOUS_GATEWAY_IMAGE and passed smoke, but the DB schema was NOT reverted: still at '$POST_MIGRATION_REVISION' (was '$PRE_DEPLOY_REVISION' before this deploy). The rolled-back application is now running against a newer schema than it shipped with -- verify compatibility manually; downgrading the schema automatically is not attempted here (real data-loss risk on some migrations)."
   else

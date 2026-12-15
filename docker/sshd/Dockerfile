@@ -104,10 +104,11 @@ RUN chown -R mcpuser:mcpuser /home/mcpuser/.ssh && \
     echo "SetEnv JAVA_HOME=/usr/lib/jvm/java-17-openjdk ANDROID_HOME=/opt/android-sdk ANDROID_SDK_ROOT=/opt/android-sdk PATH=/usr/lib/jvm/java-17-openjdk/bin:/opt/android-sdk/platform-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /etc/ssh/sshd_config && \
     git config --system safe.directory '*'
 
-ARG BUILD_SHA=unknown
-ARG BUILD_TIME=unknown
-ENV BUILD_SHA=${BUILD_SHA} BUILD_TIME=${BUILD_TIME} \
-    JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
+# Executor identity is its immutable registry digest, not an application
+# release SHA or wall-clock build time. CI still builds and smoke-tests the
+# exact artifact, publishes it under the release tag and records its digest
+# in LKG. Do not introduce release-only metadata that churns the verifier base.
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
     ANDROID_HOME=/opt/android-sdk \
     ANDROID_SDK_ROOT=/opt/android-sdk \
     PATH="/usr/lib/jvm/java-17-openjdk/bin:/opt/android-sdk/platform-tools:${PATH}"

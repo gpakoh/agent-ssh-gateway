@@ -10,7 +10,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import state as _state
 from app.auth_middleware import AuthIdentity, ensure_session_owner, require_scope
-from app.exceptions import JobNotFoundError, PermissionDeniedError, SubmissionUnavailableError
+from app.exceptions import (
+    JobNotFoundError,
+    JobSnapshotUnprovenError,
+    PermissionDeniedError,
+    SubmissionUnavailableError,
+)
 from app.job_manager import SSE_LISTENER_QUEUE_SIZE, TERMINAL_STATES
 from app.job_serializer import serialize_job
 from app.metrics import metrics
@@ -104,6 +109,19 @@ async def _get_owned_job(job_id: str, identity: AuthIdentity):
     return job
 
 
+def _snapshot_matches_job(snapshot: object, job_id: str) -> bool:
+    """Bind the retained record, not just its storage key, to the requested job."""
+    return (
+        isinstance(snapshot, dict)
+        and any(key in snapshot for key in ("id", "job_id"))
+        and all(
+            isinstance(snapshot[key], str) and snapshot[key] == job_id
+            for key in ("id", "job_id")
+            if key in snapshot
+        )
+    )
+
+
 async def _get_owned_job_or_redis(job_id: str, identity: AuthIdentity):
     """Fetch an owned job, falling back to the Redis terminal snapshot.
 
@@ -113,16 +131,55 @@ async def _get_owned_job_or_redis(job_id: str, identity: AuthIdentity):
     rows). Keep status/result/wait queryable from that snapshot with the
     same ownership and redaction semantics as in-memory jobs. Only terminal
     snapshots are honored -- a running or missing Redis job must never
-    surface as finished state, so lookups fail closed (404) instead.
+    surface as finished state. A malformed record or failed backend read
+    is distinct from a missing key and must not imply job absence.
     """
     job = await _state.job_manager.get_job(job_id)
     if job is None and _state.redis_queue is not None:
         try:
             snapshot = await _state.redis_queue.get_job(job_id)
+        except JobSnapshotUnprovenError:
+            raise HTTPException(
+                status_code=409,
+                detail=_err(
+                    409,
+                    "Retained job snapshot cannot be decoded",
+                    code="JOB_SNAPSHOT_UNPROVEN",
+                    retryable=False,
+                    hint="Preserve the original job identity and inspect its retained record.",
+                ),
+            ) from None
         except Exception:
-            snapshot = None
-        if snapshot is not None and str(snapshot.get("status", "")) in TERMINAL_STATES:
-            job = snapshot
+            # A failed read is not proof of absence. Never expose backend
+            # exception text (it may contain sensitive transport details).
+            raise HTTPException(
+                status_code=503,
+                detail=_err(
+                    503,
+                    "Retained job snapshot is unavailable",
+                    code="JOB_SNAPSHOT_UNAVAILABLE",
+                    retryable=True,
+                    hint="Retry the read of the same job; do not submit a replacement.",
+                ),
+            ) from None
+        if snapshot is not None:
+            # A retained row is not authoritative merely because the Redis key
+            # matches. Legacy and durable identity aliases must agree exactly.
+            if not _snapshot_matches_job(snapshot, job_id):
+                # Corrupt evidence is not absence: do not advertise JOB_NOT_FOUND
+                # or permit a caller to infer that a replacement is safe.
+                raise HTTPException(
+                    status_code=409,
+                    detail=_err(
+                        409,
+                        "Retained job snapshot identity cannot be verified",
+                        code="JOB_SNAPSHOT_UNPROVEN",
+                        retryable=False,
+                        hint="Preserve the original job identity and inspect its retained record.",
+                    ),
+                )
+            if str(snapshot.get("status", "")) in TERMINAL_STATES:
+                job = snapshot
     if not job:
         raise HTTPException(status_code=404, detail=_err(404, f"Job {job_id} not found"))
     if not job_visible_to(job, identity):
@@ -242,6 +299,7 @@ async def jobs_resolve_submission(
             snapshot = None
         if (
             not isinstance(snapshot, dict)
+            or not _snapshot_matches_job(snapshot, job_id)
             or str(snapshot.get("status", "")) not in TERMINAL_STATES
             or str(snapshot.get("owner_id", "")) != claim["owner_id"]
         ):
@@ -263,9 +321,9 @@ async def jobs_status(job_id: str, _identity: AuthIdentity = Depends(require_sco
     job = await _get_owned_job_or_redis(job_id, _identity)
     if isinstance(job, dict):
         status = {
-            "job_id": job.get("job_id", job.get("id", job_id)),
+            "job_id": job["job_id"] if "job_id" in job else job["id"],
             "status": job.get("status", ""),
-            "progress": job.get("progress") or {},
+            "progress": serialize_job(job, redact=False, include_output=False).get("progress") or {},
             "duration": job.get("duration"),
         }
     else:
@@ -307,6 +365,15 @@ async def jobs_queue_stats(_identity: AuthIdentity = Depends(require_scope("jobs
     return stats
 
 
+def _serialize_public_job(job, *, redact: bool) -> dict:
+    public = serialize_job(job, redact=redact, include_output=True)
+    # Retain previously exposed, documented monotonic timing metadata.
+    allowed = set(JobResultResponse.model_fields) | {
+        "wait_timed_out", "owner_id", "queued_at_mono", "completed_at_mono"
+    }
+    return {key: value for key, value in public.items() if key in allowed}
+
+
 @router.get("/api/jobs/queue/dead")
 async def jobs_dead_letter(
     limit: int = 100, _identity: AuthIdentity = Depends(require_scope("jobs:read"))
@@ -317,7 +384,7 @@ async def jobs_dead_letter(
 
     jobs = await _state.redis_queue.get_dead_letter_jobs(limit)
     jobs = [
-        serialize_job(j, redact=should_redact_command_output(None), include_output=True)
+        _serialize_public_job(j, redact=should_redact_command_output(None))
         for j in jobs
         if job_visible_to(j, _identity)
     ]
@@ -524,11 +591,7 @@ async def jobs_wait(
                 detail=_err(403, "Job belongs to a different owner"),
             ) from None
 
-    return serialize_job(
-        result,
-        redact=should_redact_command_output(None),
-        include_output=True,
-    )
+    return _serialize_public_job(result, redact=should_redact_command_output(None))
 
 
 @router.get("/api/jobs/{job_id}/stream", response_class=StreamingResponse)

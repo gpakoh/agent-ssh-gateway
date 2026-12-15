@@ -67,10 +67,11 @@ def _production_rollback_branches() -> str:
         ({"internal_net": {}}, "false", "false", "base-and-media", "false"),
     ],
 )
+@pytest.mark.parametrize("pins", [("-", "-"), ("sha256:" + "a" * 64, "registry.invalid/sshd@sha256:" + "b" * 64)])
 def test_first_attach_rollback_in_unprivileged_bash_sandbox(
     tmp_path: Path, existing_networks: dict[str, dict],
     overlay_enabled: str, expected_first: str,
-    expected_compose: str, expected_enabled: str,
+    expected_compose: str, expected_enabled: str, pins: tuple[str, str],
 ) -> None:
     # This executes the exact inspect + topology restoration branches from
     # production code with a fake read-only Docker inspector and a fake
@@ -87,12 +88,17 @@ COMPOSE=base-and-media
 PREVIOUS_GATEWAY_IMAGE=sha256:gateway-lkg
 PREVIOUS_MCP_IMAGE=sha256:mcp-lkg
 PREVIOUS_SSHD_IMAGE=sha256:sshd-lkg
+PREVIOUS_OVERLAY_IMAGE="$1"
+PREVIOUS_OVERLAY_BASE="$2"
+DEPLOY_OVERLAY_IMAGE=stale-image
+DEPLOY_OVERLAY_BASE=stale-base
 """ + _production_rollback_branches() + """
 printf 'FIRST=%s\\nCOMPOSE=%s\\nOVERLAY=%s\\n' \\
     "$SITE_MEDIA_FIRST_ATTACHMENT" "$COMPOSE" "$SITE_MEDIA_OVERLAY_ENABLED"
 # In the real deploy script this is the guarded LKG restore invocation.
 deploy_services() {
   printf 'RESTORE=%s,%s,%s COMPOSE=%s\\n' "$1" "$2" "$3" "$COMPOSE"
+  printf 'VERIFIER=%s|%s\\n' "$DEPLOY_OVERLAY_IMAGE" "$DEPLOY_OVERLAY_BASE"
 }
 deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_IMAGE"
 """
@@ -102,7 +108,7 @@ deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_
         "MOCK_DOCKER_NETWORKS": json.dumps(existing_networks),
     }
     result = subprocess.run(
-        ["bash", "-c", script], cwd=tmp_path, env=env,
+        ["bash", "-c", script, "--", *pins], cwd=tmp_path, env=env,
         capture_output=True, text=True, check=False, timeout=15,
     )
     assert result.returncode == 0, result.stderr
@@ -111,6 +117,7 @@ deploy_services "$PREVIOUS_GATEWAY_IMAGE" "$PREVIOUS_MCP_IMAGE" "$PREVIOUS_SSHD_
     assert f"OVERLAY={expected_enabled}" in result.stdout
     assert "RESTORE=sha256:gateway-lkg,sha256:mcp-lkg,sha256:sshd-lkg" in result.stdout
     assert f"COMPOSE={expected_compose}" in result.stdout.split("RESTORE=", 1)[1]
+    assert "VERIFIER=" + "|".join("" if pin == "-" else pin for pin in pins) in result.stdout.splitlines()
     if expected_first == "true":
         assert "Rolling back the first Media attachment" in result.stderr
     else:

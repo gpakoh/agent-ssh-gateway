@@ -383,3 +383,40 @@ async def test_archived_untrusted_wire_metadata_rejected(monkeypatch, payload):
     assert requests[0].headers["Authorization"] == "token PRIVATE"
     assert "PRIVATE" not in str(caught.value)
     assert "evil.example" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [None, 0, "false", "true", True, False, "missing"])
+async def test_exact_pr_unmerged_boolean_wire_contract(merged, monkeypatch):
+    pr = dict(PR)
+    if merged == "missing":
+        pr.pop("merged")
+    else:
+        pr["merged"] = merged
+    paths = []
+
+    def handler(req):
+        path = req.url.path
+        paths.append(path)
+        if path.endswith("/pulls/54"):
+            return httpx.Response(200, json=pr)
+        if path.endswith("/actions/runs/200"):
+            return httpx.Response(200, json=RUN)
+        if path.endswith("/actions/runs/200/artifacts"):
+            return httpx.Response(200, json={"total_count": 1, "artifacts": [ARTIFACT]})
+        raise AssertionError(path)
+
+    client = GiteaClient("fixture-only")
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url="https://fixture.invalid/api/v1",
+        transport=httpx.MockTransport(handler),
+    )
+    monkeypatch.setenv("GITEA_TOKEN", "fixture-only")
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: lambda _: client)
+    result = await remote.gitea_list_action_run_artifacts("gpakoh", "xloud", 54, 200, HEAD, 2)
+    if merged is False:
+        assert result["ok"] and len(paths) == 5
+    else:
+        assert not result["ok"] and len(paths) == 1
+        assert result["result"] is None

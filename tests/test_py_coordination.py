@@ -2023,13 +2023,15 @@ async def test_coordination_thread_and_board_preserve_actual_gitea_label_identit
     thread = await core.open_thread(client, "gpakoh", "agent-ssh-gateway", 1)
     assert thread["labels"] == expected
     assert thread["labels_complete"] is True
-    assert "priority" not in thread
+    assert thread["priority"] is None
+    assert thread["priority_state"] == "noncanonical"
     preview, truncated = await core.list_threads_preview(client, "gpakoh", "agent-ssh-gateway")
     assert not truncated
     card = core.board_from_threads([{**preview[0], "coord_state": "open"}])[0]["cards"][0]
     assert card["labels"] == expected
     assert card["labels_complete"] is True
-    assert "priority" not in card
+    assert card["priority"] is None
+    assert card["priority_state"] == "noncanonical"
 
 
 @pytest.mark.parametrize("raw", [

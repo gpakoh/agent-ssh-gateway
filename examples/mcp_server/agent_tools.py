@@ -44,6 +44,7 @@ from examples.mcp_server.agent_tasks import (
     AttemptStateError,
     build_gate_specs,
     build_gates_markdown,
+    gateway_terminal_evidence_unproven,
     resolve_gate_specs,
     resolve_task_source_contract,
     validate_workflow_phase,
@@ -158,7 +159,11 @@ def _agent_attempt_key(project: str, task_id: str, attempt_id: str | None) -> st
 
 def _job_status_terminal(snapshot: dict[str, Any] | None) -> bool:
     """Terminally decided gateway job status, or False when unknown."""
-    return snapshot is not None and snapshot.get("status") in {"completed", "failed", "cancelled"}
+    return (
+        snapshot is not None
+        and snapshot.get("status") in {"completed", "failed", "cancelled"}
+        and not gateway_terminal_evidence_unproven(snapshot)
+    )
 
 
 def _job_status_active(snapshot: dict[str, Any] | None) -> bool:

@@ -99,6 +99,7 @@ def _clear_schema_requirement(monkeypatch):
     monkeypatch.delenv("MCP_SMOKE_REQUIRED_TOOL", raising=False)
     monkeypatch.delenv("MCP_SMOKE_REQUIRED_INPUTS", raising=False)
     monkeypatch.delenv("MCP_SMOKE_DOCKER", raising=False)
+    monkeypatch.delenv("MCP_SMOKE_REPO_LABELS", raising=False)
 
 
 class TestSmokeStageDeadlines:
@@ -493,6 +494,74 @@ class TestMcpOauthBlackBoxSmoke:
         assert "stage=docker_ps" in captured.err
         assert ("OK" in captured.out) == (expected == 0)
         assert "DOCKER_COMMAND_FAILED" not in captured.err
+
+    @pytest.mark.parametrize("kind", [
+        "empty", "valid", "full", "wrong_repo", "wrong_tool", "bad_count",
+        "duplicate_id", "bad_color", "missing_page", "false_complete", "error",
+    ])
+    def test_opt_in_repo_label_probe_requires_exact_success(self, monkeypatch, capsys, kind):
+        monkeypatch.setenv("MCP_AUTHORIZE_PASSWORD", "secret")
+        monkeypatch.setenv("MCP_SMOKE_REPO_LABELS", "1")
+        label = {"id": 7, "name": "P0", "color": "ff0000", "description": None}
+        items = [] if kind == "empty" else [label]
+        if kind == "full":
+            items = [{**label, "id": i + 1} for i in range(50)]
+        if kind == "duplicate_id":
+            items = [label, label]
+        if kind == "bad_color":
+            items = [{**label, "color": "bad"}]
+        more = len(items) == 50
+        data = {
+            "owner": "gpakoh", "repo": "agent-ssh-gateway", "page": 1,
+            "per_page": 50, "count": len(items), "items": items,
+            "more_pages_possible": more, "truncated": more,
+            "next_page": 2 if more else None, "page_limit_reached": False,
+        }
+        payload = {"ok": True, "tool": "gitea_list_repo_labels", "result": data}
+        if kind == "wrong_repo":
+            data["repo"] = "other"
+        if kind == "wrong_tool":
+            payload["tool"] = "gitea_list_issues"
+        if kind == "bad_count":
+            data["count"] = True
+        if kind == "missing_page":
+            del data["page"]
+        if kind == "false_complete":
+            data["more_pages_possible"] = True
+        if kind == "error":
+            payload["ok"] = False
+        expected = 0 if kind in {"empty", "valid", "full"} else 1
+        responses = [
+            _json(201, {"client_id": "cid"}),
+            _FakeResponse(302, b"", location="http://localhost" + CONSENT_URL.replace(
+                "mcp%3Aproject", "mcp%3Aproject%20mcp%3Arepo",
+            )),
+            _FakeResponse(303, b"", location=CALLBACK_URL),
+            _json(200, {"access_token": "at-1"}),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": {}}, sid="sid-1"),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": {
+                "isError": False, "content": [{"type": "text", "text": GIT_STATUS_TEXT}],
+            }}),
+            _sse({"jsonrpc": "2.0", "id": 1, "result": {
+                "isError": False, "content": [{"type": "text", "text": json.dumps(payload)}],
+            }}),
+            _FakeResponse(204, b""),
+        ]
+        fake_conn = MagicMock()
+        fake_conn.getresponse.side_effect = responses
+        with patch.object(smoke.http.client, "HTTPConnection", return_value=fake_conn):
+            assert smoke.main() == expected
+        calls = fake_conn.request.call_args_list
+        assert json.loads(calls[0].args[2])["scope"] == "mcp:read mcp:project mcp:repo"
+        assert json.loads(calls[-2].args[2])["params"] == {
+            "name": "gitea_list_repo_labels",
+            "arguments": {"owner": "gpakoh", "repo": "agent-ssh-gateway", "page": 1, "limit": 50},
+        }
+        assert calls[-1].args[:2] == ("DELETE", "/mcp")
+        captured = capsys.readouterr()
+        assert "stage=repo_labels" in captured.err
+        assert ("REPO_LABELS_PASS" in captured.out) == (expected == 0)
+        assert ("OK" in captured.out) == (expected == 0)
 
     def test_register_failure_fails(self, monkeypatch):
         monkeypatch.setenv("MCP_AUTHORIZE_PASSWORD", "secret")

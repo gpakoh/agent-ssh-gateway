@@ -423,3 +423,180 @@ class TestWebUiE2E:
         # place, i.e. it was actually escaped.
         assert "<img" in line.text, "escaped markup should still render as literal text"
         assert line.find_elements(By.TAG_NAME, "img") == [], "markup must not be parsed as a real element"
+
+
+    def test_coordination_renders_only_confirmed_priority(self, server, driver):
+        """Real DOM and CSS, synthetic read-only board data, no live Gitea write."""
+        import json
+
+        base, _ = server
+        rows = [
+            {"priority_state": "assigned", "priority": "P0",
+             "priority_label_id": 7, "priority_color": "#FF0000"},
+            {"priority_state": "assigned", "priority": "P1",
+             "priority_label_id": 8, "priority_color": "abcdef"},
+            {"priority_state": "unassigned", "legacy_title_only_p0": True},
+            {"priority_state": "invalid_color"},
+            {"priority_state": "conflict"},
+            {"priority_state": "unknown", "labels_complete": False},
+            {"priority_state": "assigned", "priority": "P0",
+             "priority_label_id": 9, "priority_color": "abcdef"},
+        ]
+        cards = [
+            {"number": index + 1, "title": "P0: example", "source_project": "fixture",
+             "gitea_issue_state": "open", "labels_complete": True, **row}
+            for index, row in enumerate(rows)
+        ]
+        board = {"source_origin": "https://git.example", "offset": 0,
+                 "previous_offset": None, "next_offset": 7,
+                 "page_scan_count": len(cards), "count": len(cards), "truncated": True,
+                 "columns": [{"state": "open", "count": len(cards),
+                              "cards": [cards[1], cards[0], *cards[2:]]}]}
+        second = {**board, "offset": 7, "previous_offset": 0, "next_offset": None,
+                  "page_scan_count": 1, "count": 1, "truncated": False,
+                  "columns": [{"state": "open", "count": 1, "cards": [
+                      {**cards[0], "number": 8, "priority": "P3", "priority_label_id": 10,
+                       "priority_color": "abcdef"},
+                  ]}]}
+        thread = {"thread": {**cards[0], "history": []}}
+        setup = """
+            const originalFetch = window.fetch.bind(window);
+            window.heldThreads = null;
+            window.fetch = (url, options) => {
+              const parsed = new URL(url, location.href);
+              if (parsed.origin === location.origin) {
+                if (parsed.pathname === "/api/coordination/board")
+                  return Promise.resolve(new Response(JSON.stringify(
+                    parsed.searchParams.get("offset") === "7" ? SECOND : BOARD)));
+                if (parsed.pathname === "/api/coordination/thread") {
+                  if (window.heldThreads !== null)
+                    return new Promise(resolve => window.heldThreads.push(resolve));
+                  return Promise.resolve(new Response(JSON.stringify(THREAD)));
+                }
+              }
+              return originalFetch(url, options);
+            };
+        """.replace("SECOND", json.dumps(second)).replace("BOARD", json.dumps(board)).replace("THREAD", json.dumps(thread))
+        registration = driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument", {"source": setup},
+        )
+        try:
+            driver.get(f"{base}/coordination")
+            wait = WebDriverWait(driver, 20)
+            rendered = wait.until(
+                lambda d: (elements if len(elements := d.find_elements(
+                    By.CSS_SELECTOR, "#columns .card",
+                )) == len(cards) else False)
+            )
+            p0 = rendered[1].find_element(By.CSS_SELECTOR, ".priority-p0")
+            assert p0.get_attribute("textContent") == "P0"
+            assert p0.value_of_css_property("background-color") in {
+                "rgb(255, 0, 0)", "rgba(255, 0, 0, 1)",
+            }
+            assert "Метка #7 · #ff0000" in rendered[1].get_attribute("textContent")
+            assert rendered[0].find_element(
+                By.CSS_SELECTOR, ".priority-assigned",
+            ).get_attribute("textContent") == "P1"
+            for index, expected in enumerate((
+                "P0 только в заголовке", "Некорректный цвет P0",
+                "Конфликт меток приоритета", "Приоритет не подтверждён",
+                "Приоритет не подтверждён",
+            ), start=2):
+                assert expected in rendered[index].get_attribute("textContent")
+                assert not rendered[index].find_elements(
+                    By.CSS_SELECTOR, ".priority-p0, .priority-assigned",
+                )
+            rendered[1].click()
+            priority = wait.until(EC.visibility_of_element_located(
+                (By.CSS_SELECTOR, "#thread-priority .priority-p0"),
+            ))
+            assert priority.get_attribute("textContent") == "P0"
+
+            from selenium.webdriver.support.ui import Select
+
+            selector = Select(driver.find_element(By.ID, "priority-filter"))
+            selector.select_by_value("P0")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 1
+            assert driver.find_element(By.ID, "priority-count").get_attribute("textContent") == "На странице: 1 из 7"
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
+            selector.select_by_value("legacy")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 1
+            assert "P0 только в заголовке" in driver.find_element(
+                By.CSS_SELECTOR, "#columns .card",
+            ).get_attribute("textContent")
+            selector.select_by_value("uncertain")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 4
+            selector.select_by_value("P3")
+            assert not driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            assert "Нет совпадений на странице" in driver.find_element(
+                By.CSS_SELECTOR, "#columns .empty",
+            ).get_attribute("textContent")
+            assert driver.find_element(By.ID, "next").is_enabled()
+            driver.find_element(By.ID, "next").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-count").get_attribute(
+                "textContent",
+            ) == "На странице: 1 из 1")
+            assert selector.first_selected_option.get_attribute("value") == "P3"
+            assert driver.find_element(
+                By.CSS_SELECTOR, "#columns .priority-assigned",
+            ).get_attribute("textContent") == "P3"
+            driver.find_element(By.ID, "previous").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-count").get_attribute(
+                "textContent",
+            ) == "На странице: 0 из 7")
+            wait.until(lambda d: d.find_element(By.ID, "priority-filter").is_enabled())
+            selector.select_by_value("all")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 7
+            order = Select(driver.find_element(By.ID, "priority-order"))
+            order.select_by_value("priority")
+            ordered = driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            assert ordered[0].find_element(By.CSS_SELECTOR, ".priority-p0")
+            assert ordered[1].find_element(By.CSS_SELECTOR, ".priority-assigned")
+            assert "P0 только в заголовке" in ordered[2].get_attribute("textContent")
+            order.select_by_value("source")
+            assert driver.find_elements(
+                By.CSS_SELECTOR, "#columns .card",
+            )[0].find_element(By.CSS_SELECTOR, ".priority-assigned")
+
+            # Explicitly control response order; no timing assumptions about
+            # the upstream server. Only the current view may consume a reply.
+            driver.execute_script("window.heldThreads = [];")
+
+            def finish_thread(index, title, *, failed=False):
+                driver.execute_async_script(
+                    """
+                    const [index, title, failed, done] = arguments;
+                    window.heldThreads[index]({
+                      ok: !failed, status: 502,
+                      json: async () => failed ? {detail:title} :
+                        {thread:{title, history:[]}}
+                    });
+                    requestAnimationFrame(() => requestAnimationFrame(done));
+                    """,
+                    index, title, failed,
+                )
+
+            driver.find_elements(By.CSS_SELECTOR, "#columns .card")[1].click()
+            selector.select_by_value("P1")
+            finish_thread(0, "stale filtered issue")
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
+
+            selector.select_by_value("all")
+            fresh_cards = driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            fresh_cards[0].click()
+            fresh_cards[1].click()
+            finish_thread(2, "latest selection")
+            finish_thread(1, "stale selection")
+            assert driver.find_element(By.ID, "thread-title").text == "latest selection"
+
+            driver.find_elements(By.CSS_SELECTOR, "#columns .card")[0].click()
+            driver.find_element(By.ID, "refresh").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-filter").is_enabled())
+            finish_thread(3, "stale failure", failed=True)
+            assert not driver.find_element(By.ID, "error").is_displayed()
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
+        finally:
+            driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {
+                "identifier": registration["identifier"],
+            })
+            driver.get(f"{base}/")

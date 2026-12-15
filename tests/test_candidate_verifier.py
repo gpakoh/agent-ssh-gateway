@@ -34,6 +34,32 @@ def _configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return staging
 
 
+@pytest.mark.parametrize("case", ["disabled", "eligible", "unsupported", "stale-base", "incomplete", "mutable", "same-image"])
+def test_explicit_overlay_pin_selection(monkeypatch, tmp_path, case):
+    _configure(monkeypatch, tmp_path)
+    base = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    overlay = "registry.invalid/verifier-overlay@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_VERIFIER_IMAGE", base)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_IMAGE", raising=False)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_BASE", raising=False)
+    checks = ["uv run --extra dev pytest -q tests/test_build_info.py"]
+    if case != "disabled":
+        monkeypatch.setenv("MCP_VERIFIER_OVERLAY_IMAGE",
+                           "registry.invalid/overlay:latest" if case == "mutable" else base if case == "same-image" else overlay)
+        if case != "incomplete":
+            monkeypatch.setenv("MCP_VERIFIER_OVERLAY_BASE",
+                               base.replace("a" * 64, "c" * 64) if case == "stale-base" else base)
+    if case == "unsupported":
+        checks.append("ruff check app")
+    if case in {"incomplete", "mutable", "same-image"}:
+        with pytest.raises(CandidateVerificationError) as caught:
+            candidate_verifier_module._selected_verifier_image(checks)
+        assert caught.value.code == "VERIFIER_ENV_UNAVAILABLE"
+    else:
+        expected = (overlay, base) if case == "eligible" else (base, "")
+        assert candidate_verifier_module._selected_verifier_image(checks) == expected
+
+
 def _run_id_from_script(script: str) -> str:
     match = re.search(r"(?m)^RUN_ID=([0-9a-f]+)$", script)
     assert match is not None, "verifier script must embed RUN_ID"
@@ -318,6 +344,41 @@ def test_ephemeral_docker_argv_has_narrow_security_boundary(
     assert "verifier_net" not in joined
 
 
+@pytest.mark.parametrize("eligible", [True, False])
+def test_overlay_selection_binds_actual_container_and_receipt(monkeypatch, tmp_path, eligible):
+    staging = _configure(monkeypatch, tmp_path)
+    base = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    overlay = "registry.invalid/verifier-overlay@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_VERIFIER_IMAGE", base)
+    monkeypatch.setenv("MCP_VERIFIER_OVERLAY_IMAGE", overlay)
+    monkeypatch.setenv("MCP_VERIFIER_OVERLAY_BASE", base)
+    expected = overlay if eligible else base
+    checks = ["pytest -q tests/test_build_info.py"] if eligible else ["pytest -q tests"]
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "run":
+            assert argv[argv.index("--entrypoint") + 2] == expected
+            assert ("--pull" in argv) == eligible
+            if eligible:
+                assert argv[argv.index("--pull") + 1] == "never"
+            script = kwargs["input"]
+            assert ("--verify-overlay-base " + base in script) == eligible
+            if eligible:
+                assert script.index("--verify-overlay-base") < script.index("git clone")
+            return subprocess.CompletedProcess(
+                argv, 0, _receipt_line(_run_id_from_script(script), expected, 0, checks[0]), ""
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    receipt = verify_candidate_via_docker(staging_root=staging, expected_sha="3" * 40,
+                                          required_checks=checks, runner=runner)
+    assert receipt["verifier_image"] == expected
+    assert receipt["checks"][0]["verifier_image"] == expected
+    assert [argv[1] for argv in calls] == ["run", "rm"]
+
+
 def test_ephemeral_verifier_mounts_configured_android_sdk_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -532,6 +593,91 @@ def test_timeout_forces_container_cleanup(
     assert [argv[1] for argv in calls] == ["run", "rm"]
     run_name = calls[0][calls[0].index("--name") + 1]
     assert calls[1][-1] == run_name
+
+
+@pytest.mark.parametrize("remove", ["nonzero", "timeout", "oserror", "malformed"])
+@pytest.mark.parametrize("inventory", ["absent", "present", "error", "warning", "malformed", "timeout", "oserror"])
+def test_failed_remove_requires_successful_exact_name_inventory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remove: str, inventory: str,
+) -> None:
+    staging = _configure(monkeypatch, tmp_path)
+    calls: list[list[str]] = []
+    name = ""
+
+    def runner(argv: list[str], **kwargs: Any) -> Any:
+        nonlocal name
+        calls.append(list(argv))
+        if argv[1] == "run":
+            name = argv[argv.index("--name") + 1]
+            return _success_runner(argv, **kwargs)
+        if argv[1] == "rm":
+            assert argv == ["docker", "rm", "-f", name]
+            if remove == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if remove == "oserror":
+                raise OSError("private diagnostic")
+            return subprocess.CompletedProcess(argv, None if remove == "malformed" else 1, "", "")
+        assert argv == [
+            "docker", "ps", "-a", "--no-trunc", "--filter",
+            f"name=^/{name}$", "--format", "{{.Names}}",
+        ]
+        assert kwargs["timeout"] == 15
+        if inventory == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if inventory == "oserror":
+            raise OSError("private diagnostic")
+        return subprocess.CompletedProcess(
+            argv, 1 if inventory == "error" else 0,
+            name + "\n" if inventory == "present" else None if inventory == "malformed" else "",
+            "private diagnostic" if inventory == "warning" else "",
+        )
+
+    kwargs = dict(
+        staging_root=staging, expected_sha="4" * 40,
+        required_checks=["true"], runner=runner,
+    )
+    if inventory == "absent":
+        assert verify_candidate_via_docker(**kwargs)["check_count"] == 1
+    else:
+        with pytest.raises(CandidateVerificationError) as caught:
+            verify_candidate_via_docker(**kwargs)
+        assert caught.value.code == "VERIFIER_ENV_UNAVAILABLE"
+        assert caught.value.retryable is False
+        assert caught.value.details["cleanup_observation"] == "unproven"
+        assert "private diagnostic" not in repr(caught.value.details)
+    assert [argv[1] for argv in calls] == ["run", "rm", "ps"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "oserror", "nonzero", "cancelled"])
+def test_cleanup_uncertainty_preserves_original_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    staging = _configure(monkeypatch, tmp_path)
+
+    def runner(argv: list[str], **kwargs: Any) -> Any:
+        if argv[1] == "run":
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if failure == "oserror":
+                raise OSError("private diagnostic")
+            if failure == "cancelled":
+                raise asyncio.CancelledError
+            return subprocess.CompletedProcess(argv, 83, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", "private diagnostic")
+
+    args = dict(staging_root=staging, expected_sha="4" * 40, required_checks=["true"], runner=runner)
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            verify_candidate_via_docker(**args)
+    else:
+        with pytest.raises(CandidateVerificationError) as caught:
+            verify_candidate_via_docker(**args)
+        assert caught.value.code == {
+            "timeout": "VERIFIER_BOOTSTRAP_FAILED", "oserror": "VERIFIER_ENV_UNAVAILABLE",
+            "nonzero": "CANDIDATE_CHECK_FAILED",
+        }[failure]
+        assert caught.value.retryable is False
+        assert caught.value.details["cleanup_observation"] == "unproven"
 
 
 def test_verifier_nonzero_is_fail_closed(
@@ -924,8 +1070,12 @@ def test_workspace_materializer_avoids_host_object_database_clone(
             assert (retained / "source.bundle").is_file()
 
 
+@pytest.mark.parametrize("cleanup", [
+    "removed", "absent", "unproven", "cancelled", "timeout_absent", "oserror_absent",
+    "timeout_removed", "oserror_removed",
+])
 def test_workspace_verifier_materializes_external_workspace_under_candidate_root(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cleanup: str
 ) -> None:
     staging = _configure(monkeypatch, tmp_path)
     candidate_root = staging.parents[3]
@@ -949,17 +1099,44 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
     def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((list(argv), dict(kwargs)))
         if len(argv) > 1 and argv[1] == "run":
+            if cleanup == "cancelled":
+                raise asyncio.CancelledError
+            if cleanup.startswith("timeout_"):
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if cleanup.startswith("oserror_"):
+                raise OSError("private diagnostic")
             return subprocess.CompletedProcess(
                 argv, 0, _stdout_from_script(kwargs["input"]), ""
             )
+        if argv[1] == "rm" and cleanup not in {"removed", "timeout_removed", "oserror_removed"}:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if argv[1] == "ps" and cleanup in {"unproven", "cancelled"}:
+            return subprocess.CompletedProcess(argv, 1, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    verify_workspace_via_docker(
-        workspace_root=repo,
-        expected_sha=expected_sha,
-        required_checks=["true"],
-        runner=runner,
+    args = dict(
+        workspace_root=repo, expected_sha=expected_sha, required_checks=["true"], runner=runner,
     )
+    if cleanup == "unproven" or cleanup.endswith("_absent"):
+        with pytest.raises(CandidateVerificationError) as caught:
+            verify_workspace_via_docker(**args)
+        assert caught.value.details["cleanup_observation"] == "unproven"
+        assert caught.value.retryable is False
+        if cleanup.endswith("_absent"):
+            assert caught.value.details["cleanup_inventory"] == "absent"
+            assert caught.value.code == (
+                "VERIFIER_BOOTSTRAP_FAILED" if cleanup.startswith("timeout_") else "VERIFIER_ENV_UNAVAILABLE"
+            )
+    elif cleanup in {"timeout_removed", "oserror_removed"}:
+        with pytest.raises(CandidateVerificationError) as caught:
+            verify_workspace_via_docker(**args)
+        assert caught.value.retryable is True
+        assert "cleanup_observation" not in caught.value.details
+    elif cleanup == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            verify_workspace_via_docker(**args)
+    else:
+        verify_workspace_via_docker(**args)
 
     run_calls = [call for call in calls if len(call[0]) > 1 and call[0][1] == "run"]
     assert len(run_calls) == 1
@@ -969,7 +1146,15 @@ def test_workspace_verifier_materializes_external_workspace_under_candidate_root
     assert str(repo) not in joined
     assert str(repo) not in kwargs["input"]
     assert "SOURCE=/candidate-src/source.bundle" in kwargs["input"]
-    assert list((candidate_root / "verified-workspaces").iterdir()) == []
+    remaining = list((candidate_root / "verified-workspaces").iterdir())
+    if cleanup in {"unproven", "cancelled", "timeout_absent", "oserror_absent"}:
+        retained, = remaining
+        assert list(retained.iterdir()) == [retained / "source.bundle"]
+        assert subprocess.check_output(
+            ["git", "bundle", "list-heads", str(retained / "source.bundle")], text=True,
+        ).strip() == f"{expected_sha} refs/heads/source"
+    else:
+        assert remaining == []
 
 
 def test_empty_check_contract_skips_dependency_bootstrap() -> None:

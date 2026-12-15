@@ -443,6 +443,213 @@ def test_candidate_bootstrap_exit_contract(monkeypatch, capsys, tmp_path, outcom
     assert captured.err == ("WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=unknown reason=unknown\n" if rc == 90 else "")
 
 
+def test_installed_qualification_runs_only_checks_with_private_source(monkeypatch, capsys, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("actual nonroot permission check")
+    runtime = tmp_path / "immutable-runtime"
+    runtime.mkdir()
+    content = b"demo==1.0 --hash=sha256:unused\n"
+    calls = []
+
+    def observe(base, *, project):
+        assert base == "fixture-base"
+        assert not (project / ".venv").exists()
+        return "a" * 64, runtime, content
+
+    def run(argv, *, cwd, env, check, timeout):
+        assert argv[0] == str(runtime / "bin/python3")
+        assert argv[1:3] == ["-B", "-m"]
+        assert not os.access(cwd, os.W_OK)
+        assert not (cwd / ".venv").exists()
+        assert check and timeout == 120
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert Path(env["HOME"]).is_relative_to(cwd.parent)
+        assert not any(name.startswith("UV_") for name in env)
+        calls.append(argv[3])
+
+    monkeypatch.setattr(image, "observe_installed_runtime", observe)
+    monkeypatch.setattr(image, "_check_installed_graph", lambda *_args: None)
+    monkeypatch.setattr(editable.subprocess, "run", run)
+    monkeypatch.setattr(editable, "install_project_environment",
+                        lambda *_a, **_kw: pytest.fail("unexpected installation"))
+    editable.qualify_installed(_archive(_files()), "fixture-base")
+    assert calls == ["pytest", "mypy"]
+    assert "installations=0 copied_dependency_envs=0" in capsys.readouterr().out
+
+
+def test_distribution_set_actual_empty_venv_is_empty_list(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    uv = shutil.which("uv")
+    assert uv is not None
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "UV_OFFLINE": "1",
+           "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never"}
+    destination = tmp_path / "empty"
+    subprocess.run([uv, "venv", "--offline", "--no-cache", "--no-config",
+                    "--python", sys.executable, str(destination)],
+                   cwd=tmp_path, env=env, check=True, timeout=30)
+    assert editable._distribution_set(destination / "bin/python3", env, tmp_path) == []
+
+
+def test_private_overlay_key_separates_installed_graph_and_backend():
+    key = editable.private_overlay_key("a" * 64, "b" * 64)
+    assert len(key) == 64
+    assert key != editable.editable_key("a" * 64, "b" * 64)
+    assert key != editable.private_overlay_key("c" * 64, "b" * 64)
+    assert key != editable.private_overlay_key("a" * 64, "c" * 64)
+    with pytest.raises(ValueError):
+        editable.private_overlay_key("bad", "b" * 64)
+
+
+@pytest.mark.parametrize("damage", ["none", "copied-dependency", "foreign-project", "extra-dist", "missing-dist"])
+def test_private_overlay_distribution_origins(tmp_path, monkeypatch, damage):
+    import json
+
+    shared = tmp_path / "shared"
+    private = tmp_path / "private"
+    content = b"demo==1.0 --hash=sha256:unused\n"
+    rows = [["demo==1.0", str(shared)], [f"{editable.PROJECT}==2", str(private)]]
+    if damage == "copied-dependency":
+        rows[0][1] = str(private)
+    elif damage == "foreign-project":
+        rows[1][1] = str(shared)
+    elif damage == "extra-dist":
+        rows.append(["other==1", str(private)])
+    elif damage == "missing-dist":
+        rows.pop(0)
+    monkeypatch.setattr(editable.subprocess, "check_output",
+                        lambda *_a, **_kw: json.dumps(sorted(rows)).encode())
+    if damage == "none":
+        editable._verify_overlay_graph(tmp_path / "python", private, shared, content, "2", {}, tmp_path)
+    else:
+        with pytest.raises(ValueError, match="distribution origin mismatch"):
+            editable._verify_overlay_graph(tmp_path / "python", private, shared, content, "2", {}, tmp_path)
+
+
+def test_private_overlay_budget_counts_symlink_not_shared_target(tmp_path, monkeypatch):
+    destination = tmp_path / "overlay"
+    destination.mkdir()
+    shared = tmp_path / "shared"
+    shared.write_bytes(b"x" * (64 * 1024))
+    (destination / "link").symlink_to(shared)
+    expected = destination.lstat().st_blocks * 512 + (destination / "link").lstat().st_blocks * 512
+    assert editable._overlay_allocated(destination) == expected
+    monkeypatch.setattr(editable, "_MAX_PRIVATE_OVERLAY_BYTES", expected)
+    (destination / "private-copy").write_bytes(b"x" * 8192)
+    with pytest.raises(ValueError, match="allocation budget"):
+        editable._overlay_allocated(destination)
+
+
+def test_private_overlay_requires_nonroot_readonly_backend(tmp_path, monkeypatch):
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 0)
+    with pytest.raises(ValueError, match="nonroot"):
+        editable.install_private_overlay(tmp_path / "project", tmp_path, base="unused", build_root=tmp_path)
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 1000)
+    with pytest.raises(ValueError, match="read-only"):
+        editable.install_private_overlay(tmp_path / "project", tmp_path, base="unused", build_root=tmp_path)
+
+
+def test_private_overlay_launchers_preserve_real_console_entrypoints(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+
+    destination = tmp_path / "overlay with spaces"
+    bin_dir = destination / "bin"
+    bin_dir.mkdir(parents=True)
+    # Use the already installed test interpreter, not a second dependency
+    # environment. Native image qualification exercises the real overlay.
+    python = bin_dir / "python3"
+    python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    python.chmod(0o700)
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    editable._write_overlay_launchers(destination, Path(sys.prefix), env, tmp_path)
+    for name in ("pytest", "mypy"):
+        output = subprocess.check_output([str(bin_dir / name), "--version"], env=env,
+                                         cwd=tmp_path, timeout=30, text=True)
+        assert name in output.lower()
+    assert {path.name for path in bin_dir.iterdir()} == {"python3", "pytest", "mypy"}
+
+
+def test_private_overlay_refuses_entrypoint_drift(tmp_path, monkeypatch):
+    monkeypatch.setattr(editable.subprocess, "check_output",
+                        lambda *_a, **_kw: b'{"pytest":["other:main"],"mypy":["mypy.__main__:console_entry"]}')
+    with pytest.raises(ValueError, match="console entry point mismatch"):
+        editable._write_overlay_launchers(tmp_path / "private", tmp_path / "shared", {}, tmp_path)
+    assert not (tmp_path / "private").exists()
+
+
+@pytest.mark.parametrize("outcome", ["match", "mismatch", "corrupt"])
+def test_private_overlay_candidate_entrypoint_is_fail_closed(tmp_path, monkeypatch, capsys, outcome):
+    calls = []
+
+    def bootstrap(project, *, private_overlay):
+        calls.append(project)
+        assert private_overlay
+        if outcome == "mismatch":
+            raise editable.GraphNotAdmitted("graph mismatch")
+        if outcome == "corrupt":
+            raise editable.CandidateBootstrapFailure("private_overlay") from ValueError("private diagnostic")
+        return "a" * 64, {"UV_NO_SYNC": "1"}
+
+    monkeypatch.setattr(editable, "bootstrap_candidate_environment", bootstrap)
+    assert editable.candidate_bootstrap_main(["--private-overlay", str(tmp_path)]) == {
+        "match": 0, "mismatch": 3, "corrupt": 90,
+    }[outcome]
+    assert calls == [tmp_path]
+    captured = capsys.readouterr()
+    if outcome == "match":
+        assert captured.out == "PRIVATE_OVERLAY_CANDIDATE_BOOTSTRAP key=" + "a" * 64 + "\n"
+    else:
+        assert captured.out == ""
+    if outcome == "corrupt":
+        assert captured.err == "WHEELHOUSE_CANDIDATE_BOOTSTRAP_FAILED stage=private_overlay reason=unknown\n"
+
+
+@pytest.mark.parametrize("case", ["match", "mismatch", "writable", "corrupt", "root"])
+def test_overlay_base_pin_verified_before_graph_admission(tmp_path, monkeypatch, capsys, case):
+    from types import SimpleNamespace
+
+    expected = "registry.invalid/sshd@sha256:" + "a" * 64
+    monkeypatch.setattr(editable.os, "geteuid", lambda: 0 if case == "root" else 1000)
+    monkeypatch.setattr(editable, "_read_baked_base_reference",
+                        lambda _path: expected if case != "mismatch" else "other")
+    monkeypatch.setattr(editable.os, "statvfs",
+                        lambda _path: SimpleNamespace(f_flag=0 if case == "writable" else os.ST_RDONLY))
+    calls = []
+
+    def trusted(path, **kwargs):
+        calls.append(path)
+        if case == "corrupt":
+            raise ValueError("private diagnostic")
+
+    monkeypatch.setattr(image, "_trusted", trusted)
+    monkeypatch.setattr(image, "INSTALLED_ROOT", tmp_path)
+    assert editable.candidate_bootstrap_main(["--verify-overlay-base", expected]) == (0 if case == "match" else 90)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    if case == "match":
+        assert calls == [tmp_path, tmp_path / "receipt.json"]
+        assert captured.err == ""
+    else:
+        assert captured.err == "PRIVATE_OVERLAY_BASE_PIN_FAILED\n"
+
+
+def test_private_overlay_workflow_reuses_same_image_without_new_pool():
+    data = yaml.safe_load((ROOT / ".github/workflows/verifier-wheelhouse.yml").read_text())
+    script = data["jobs"]["qualify-wheelhouse"]["steps"][1]["run"]
+    assert 'private-overlay "$base"' in script
+    assert 'candidate-overlay "$base" "$image"' in script
+    assert "PRIVATE_OVERLAY_CONSUMER_PASS" in script
+    dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
+    assert dockerfile.index("publish-installed") < dockerfile.index("COPY --chmod=0444 examples/mcp_server/candidate_verifier.py")
+    assert script.index("PRIVATE_OVERLAY_CONSUMER_PASS") < script.index("WHEELHOUSE_IMAGE_QUALIFICATION_PASS")
+    assert "--network none --read-only --cap-drop ALL" in script
+    assert script.count("for consumer in 1 2; do") == 2
+
+
 def test_editable_install_refuses_root_or_mutable_image(tmp_path, monkeypatch):
     monkeypatch.setattr(editable.os, "geteuid", lambda: 0)
     with pytest.raises(ValueError, match="nonroot"):

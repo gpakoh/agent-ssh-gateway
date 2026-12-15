@@ -93,7 +93,11 @@ def test_workflow_uses_same_serialized_release_pipeline_and_rechecks_before_muta
         (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     )
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"expected_sha"}
+    assert set(inputs) == {"expected_sha", "overlay_image_id", "overlay_base_digest"}
+    for name in ("overlay_image_id", "overlay_base_digest"):
+        assert inputs[name]["type"] == "string"
+        assert inputs[name]["required"] is False
+        assert inputs[name]["default"] == ""
     assert inputs["expected_sha"]["type"] == "string"
     assert inputs["expected_sha"]["required"] is True
     assert workflow["concurrency"]["group"] == "${{ github.workflow }}-${{ github.ref }}"

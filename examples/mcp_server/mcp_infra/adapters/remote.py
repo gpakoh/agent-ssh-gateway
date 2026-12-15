@@ -23,12 +23,15 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from contextvars import copy_context
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from tool_results import tool_error, tool_success, validate_pagination
 
+from app.gitea_labels import label_names_conflict, observed_issue_labels, priority_name_hint
+from app.gitea_workflow_dispatch import DispatchRefused, digest, operation_lock, save_receipt
 from app.workspace.policy import WorkspacePolicyError
 from examples.mcp_client_remote.fleet import gitea_client
 from examples.mcp_client_remote.fleet.gitea_client import (
@@ -45,11 +48,13 @@ from examples.mcp_client_remote.fleet.github_client import (
 )
 from examples.mcp_client_remote.fleet.shared import (
     IssueCommentSchemaError,
+    LabelCatalogSchemaError,
     classify_gitea_issue,
     issue_comment_timeline_page,
     list_confirmed_gitea_issues,
     list_pagination_meta,
     minimize_issue_payload,
+    repo_label_page,
     validate_repo_owner_or_name,
     validate_repo_path,
 )
@@ -307,7 +312,9 @@ def _delivery_verification_error(
             details.pop("output_tail", None)
 
     hint = None
-    if phase == "clean_tree_check":
+    if details.get("cleanup_observation") == "unproven":
+        hint = "Reconcile the isolated verifier cleanup before considering another delivery attempt."
+    elif phase == "clean_tree_check":
         hint = "Rebuild the candidate from the expected base so the delivery workspace is clean before the trusted push."
     elif phase == "allowed_files_check":
         hint = "Restrict the delivery commit to paths named by allowed_files and retry."
@@ -2317,6 +2324,31 @@ async def gitea_get_issue(owner: str, repo: str, issue_number: int) -> dict[str,
     return tool_success("gitea_get_issue", result=data, source="gitea")
 
 
+async def gitea_list_repo_labels(
+    owner: str, repo: str, page: int = 1, limit: int = 30
+) -> dict[str, Any]:
+    """Read one bounded Gitea repository label definition page (not a mutation lease)."""
+    tool = "gitea_list_repo_labels"
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    for field, value, maximum in (("page", page, 500), ("limit", limit, gitea_client.MAX_LIMIT)):
+        if invalid := _gitea_read_pagination_error(tool, field, value, max_value=maximum):
+            return invalid
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(tool=tool, code="DEPENDENCY_MISSING", message="GITEA_TOKEN not configured", source="gitea")
+    try:
+        async with _server_gitea_client()(token) as client:
+            raw = await client.list_repo_labels(owner, repo, page=page, limit=limit)
+            data = repo_label_page(raw, page=page, limit=limit)
+            data.update(owner=owner, repo=repo)
+    except LabelCatalogSchemaError as exc:
+        return tool_error(tool, "REMOTE_SCHEMA_INVALID", str(exc), source="gitea")
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
+    return tool_success(tool, result=data, source="gitea")
+
+
 async def gitea_list_issue_comments(
     owner: str,
     repo: str,
@@ -2397,6 +2429,334 @@ def _issue_is_pull_request(issue: dict[str, Any]) -> bool:
         or issue.get("item_type") == "pull_request"
         or issue.get("is_pull") is True
     )
+
+
+def _issue_label_snapshot(issue: Any, number: int) -> list[dict[str, Any]] | None:
+    if (
+        classify_gitea_issue(issue) != "issue" or _issue_is_pull_request(issue)
+        or type(issue.get("number")) is not int or issue["number"] != number
+        or issue.get("state") != "open"
+    ):
+        return None
+    observed = observed_issue_labels(issue)
+    if observed["labels_complete"] is not True:
+        return None
+    return sorted(observed["labels"], key=lambda label: label["id"])
+
+
+async def _read_bounded_label_catalog(
+    client: Any, owner: str, repo: str,
+) -> list[dict[str, Any]]:
+    seen: set[int] = set()
+    rows: list[dict[str, Any]] = []
+    for page in range(1, 11):
+        data = repo_label_page(
+            await client.list_repo_labels(owner, repo, page=page, limit=50),
+            page=page, limit=50,
+        )
+        for item in data["items"]:
+            if item["id"] in seen:
+                raise LabelCatalogSchemaError("Repeated label ID")
+            seen.add(item["id"])
+            rows.append(item)
+        if not data["more_pages_possible"]:
+            return sorted(rows, key=lambda item: item["id"])
+    raise LabelCatalogSchemaError("Complete label catalog not established")
+
+
+async def gitea_create_repo_label(
+    owner: str, repo: str, name: str, color: str, description: str, reason: str,
+) -> dict[str, Any]:
+    """Create one missing repository label without editing existing definitions.
+
+    A private name-scoped, durable attempt marker prevents another POST even
+    after a lost response/restart, regardless of caller or changed arguments.
+    Exact existing definitions are read-only success, not creation attribution.
+    External writers are not locked; no atomic server-side uniqueness guarantee.
+    """
+    tool = "gitea_create_repo_label"
+
+    def fail(code: str, message: str) -> dict[str, Any]:
+        return tool_error(tool, code, message, retryable=False, source="gitea")
+
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    if (
+        not isinstance(name, str) or not 1 <= len(name) <= 128
+        or not name.strip() or name != name.strip() or not name.isprintable()
+        or not isinstance(color, str) or not re.fullmatch(r"[0-9a-f]{6}", color)
+        or not isinstance(description, str) or len(description) > 2048
+        or any(not c.isprintable() and c not in "\n\r\t" for c in description)
+        or not isinstance(reason, str) or not 20 <= len(reason.strip()) <= 500
+        or _contains_ascii_control(reason)
+        or (priority_name_hint(name) is not None and name != priority_name_hint(name))
+        or (name == "P0" and color != "ff0000")
+    ):
+        return fail("INVALID_INPUT", "Exact name, lowercase six-hex color, description and reason required")
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return fail("DEPENDENCY_MISSING", "GITEA_TOKEN not configured")
+    desired = {"name": name, "color": color, "description": description}
+
+    def matching(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [row for row in rows if label_names_conflict(row["name"], name)]
+
+    def exact(row: dict[str, Any]) -> bool:
+        return (
+            row["name"] == name and row["color"].removeprefix("#").lower() == color
+            and row["description"] == description
+        )
+
+    def success(row: dict[str, Any], *, already: bool) -> dict[str, Any]:
+        return tool_success(tool, result={
+            "label": row, "already_present": already, "verified": True,
+            "creation_attributed": not already, "atomic_cas": False,
+        }, source="gitea")
+
+    root = Path(os.environ.get("MCP_AUDIT_LOG_PATH", "logs/mcp_audit.jsonl")).parent / "gitea-label-create"
+    key = digest([owner.casefold(), repo.casefold(), name.casefold()])
+    try:
+        async with _server_gitea_client()(token) as client:
+            metadata = await client.get_repo(owner, repo)
+            if (
+                not isinstance(metadata, dict) or metadata.get("full_name") != f"{owner}/{repo}"
+                or metadata.get("archived") is not False
+            ):
+                return fail("POLICY_DENIED", "Repository identity or writable state unproven")
+            permissions = metadata.get("permissions")
+            if not isinstance(permissions, dict) or permissions.get("admin") is not True:
+                return fail("AUTH_ERROR", "Repository administrator permission required")
+            identity = await _require_gitea_identity(client)
+            if identity is None:
+                return fail("AUTH_ERROR", "Attributed authenticated caller required")
+            with operation_lock(root, key) as receipt:
+                first = await _read_bounded_label_catalog(client, owner, repo)
+                found = matching(first)
+                if found:
+                    if len(found) == 1 and exact(found[0]):
+                        return success(found[0], already=True)
+                    return fail("LABEL_CONFLICT", "Existing name has ambiguous or different definition; no edit")
+                # Even a malformed or historical receipt fences absent names.
+                # Never remove or rewrite it to authorize another attempt.
+                try:
+                    receipt.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return fail("MUTATION_OUTCOME_UNKNOWN", "Prior creation attempt; reconcile without another POST")
+                fresh = await _read_bounded_label_catalog(client, owner, repo)
+                if fresh != first:
+                    return fail("STALE_CATALOG", "Catalog changed during preflight")
+                username, fingerprint = identity
+                intent = McpAuditEvent(
+                    event_type="mcp.gitea_destructive_intent", tool=tool,
+                    action="create_repo_label", decision="allow", reason=reason.strip(),
+                    metadata={
+                        "owner": owner, "repo": repo, "name": name, "color": color,
+                        "definition_sha256": digest(desired), "gitea_username": username,
+                        "caller_fingerprint": fingerprint, "correlation_id": uuid.uuid4().hex,
+                    },
+                )
+                try:
+                    _get_gitea_audit_logger().append_required(intent)
+                    save_receipt(receipt, {
+                        "version": 1, "phase": "dispatched",
+                        "definition_sha256": digest(desired), "audit_intent_id": intent.event_id,
+                    })
+                except (AuditWriteError, OSError, DispatchRefused):
+                    return fail("RECEIPT_UNAVAILABLE", "Durable creation intent unavailable")
+                try:
+                    raw = await client.create_repo_label(owner, repo, name, color, description)
+                    returned = repo_label_page([raw], page=1, limit=1)["items"][0]
+                    after = await _read_bounded_label_catalog(client, owner, repo)
+                    found = matching(after)
+                    if (
+                        not exact(returned) or len(found) != 1 or found[0] != returned
+                        or returned["id"] in {row["id"] for row in first}
+                        or [row for row in after if row["id"] != returned["id"]] != first
+                    ):
+                        return fail("MUTATION_OUTCOME_UNKNOWN", "Creation not independently confirmed")
+                except Exception:
+                    return fail("MUTATION_OUTCOME_UNKNOWN", "Creation outcome unknown; read catalog without replay")
+                try:
+                    _get_gitea_audit_logger().append(McpAuditEvent(
+                        event_type="mcp.gitea_destructive_success", tool=tool,
+                        action="create_repo_label", decision="allow", reason=reason.strip(),
+                        metadata={**intent.metadata, "label_id": returned["id"]},
+                    ))
+                except Exception:
+                    pass
+                return success(returned, already=False)
+    except LabelCatalogSchemaError:
+        return fail("REMOTE_SCHEMA_INVALID", "Complete valid catalog required")
+    except DispatchRefused:
+        return fail("RECEIPT_UNAVAILABLE", "Creation journal unavailable or busy")
+    except OSError:
+        return fail("RECEIPT_UNAVAILABLE", "Creation journal or preflight unavailable")
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
+
+
+async def _read_exact_catalog_label(
+    client: Any, owner: str, repo: str, label_id: int, name: str, color: str,
+) -> dict[str, Any] | None:
+    # Bounded full scan; a repeated ID or an ambiguous name refuses the write.
+    seen: set[int] = set()
+    matches: list[dict[str, Any]] = []
+    for page in range(1, 11):
+        data = repo_label_page(
+            await client.list_repo_labels(owner, repo, page=page, limit=50),
+            page=page, limit=50,
+        )
+        for item in data["items"]:
+            if item["id"] in seen:
+                return None
+            seen.add(item["id"])
+            if item["id"] == label_id or label_names_conflict(item["name"], name):
+                matches.append(item)
+        if not data["more_pages_possible"]:
+            if len(matches) != 1:
+                return None
+            entry = matches[0]
+            if entry["id"] == label_id and entry["name"] == name and entry["color"] == color:
+                return {"id": label_id, "name": name, "color": color}
+            return None
+    return None
+
+
+async def gitea_add_issue_label(
+    owner: str, repo: str, issue_number: int, label_id: int,
+    expected_label_name: str, expected_label_color: str,
+    expected_label_ids: list[int], expected_updated_at: str, reason: str,
+) -> dict[str, Any]:
+    """Add one existing exact label to an open Issue, never replace or remove.
+
+    Requires repo+admin scope, repository admin, exact timestamp and complete
+    prior IDs, a bounded unambiguous catalog observation and durable audit.
+    Refuses a second P0-P3 priority label. A concurrent external edit cannot
+    be fenced atomically by Gitea; verify the exact final set, never retry or
+    compensate automatically on unknown outcome. Re-read before any decision.
+    """
+    from datetime import datetime
+
+    tool = "gitea_add_issue_label"
+
+    def fail(code: str, message: str) -> dict[str, Any]:
+        return tool_error(tool, code, message, retryable=False, source="gitea")
+
+    if error := _gitea_read_repo_identity_error(tool, owner, repo):
+        return error
+    if (
+        type(issue_number) is not int or issue_number < 1
+        or type(label_id) is not int or label_id < 1
+        or not isinstance(expected_label_ids, list) or len(expected_label_ids) > 100
+        or any(type(value) is not int or value < 1 for value in expected_label_ids)
+        or len(set(expected_label_ids)) != len(expected_label_ids)
+        or not isinstance(expected_label_name, str) or not 1 <= len(expected_label_name) <= 128
+        or not expected_label_name.strip() or not expected_label_name.isprintable()
+        or not isinstance(expected_label_color, str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}", expected_label_color)
+        or not isinstance(expected_updated_at, str) or not 19 <= len(expected_updated_at) <= 48
+        or not isinstance(reason, str) or not 20 <= len(reason.strip()) <= 500
+        or _contains_ascii_control(reason)
+        or (len(expected_label_ids) == 100 and label_id not in expected_label_ids)
+    ):
+        return fail("INVALID_INPUT", "Exact label identity, bounded IDs, Issue timestamp and reason required")
+    try:
+        date = datetime.fromisoformat(expected_updated_at.replace("Z", "+00:00"))
+        if date.tzinfo is None or date.utcoffset() is None:
+            raise ValueError
+    except ValueError:
+        return fail("INVALID_INPUT", "Expected timezone-aware Issue timestamp")
+    priority = priority_name_hint(expected_label_name)
+    if priority is not None and (
+        expected_label_name != priority
+        or (priority == "P0" and expected_label_color.removeprefix("#").lower() != "ff0000")
+    ):
+        return fail("INVALID_INPUT", "Priority assignment requires canonical name and red P0")
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return fail("DEPENDENCY_MISSING", "GITEA_TOKEN not configured")
+    expected = sorted(expected_label_ids)
+    try:
+        async with _server_gitea_client()(token) as client:
+            repo_metadata = await client.get_repo(owner, repo)
+            if (
+                not isinstance(repo_metadata, dict) or repo_metadata.get("full_name") != f"{owner}/{repo}"
+                or repo_metadata.get("archived") is not False
+            ):
+                return fail("POLICY_DENIED", "Repository identity or writable state unproven")
+            permissions = repo_metadata.get("permissions")
+            if not isinstance(permissions, dict) or permissions.get("admin") is not True:
+                return fail("AUTH_ERROR", "Repository administrator permission required")
+            first = await client.get_issue(owner, repo, issue_number)
+            before = _issue_label_snapshot(first, issue_number)
+            if before is None:
+                return fail("POLICY_DENIED", "Open Issue identity and complete assigned labels required")
+            if first.get("updated_at") != expected_updated_at or [x["id"] for x in before] != expected:
+                return fail("STALE_ISSUE", "Issue timestamp or exact assigned label IDs changed")
+            identity = await _require_gitea_identity(client)
+            if identity is None:
+                return fail("AUTH_ERROR", "Attributed authenticated caller required")
+            target = await _read_exact_catalog_label(
+                client, owner, repo, label_id, expected_label_name, expected_label_color,
+            )
+            if target is None:
+                return fail("LABEL_UNPROVEN", "Exact unambiguous label definition not established")
+            if priority is not None and any(
+                x["id"] != label_id and priority_name_hint(x["name"]) is not None for x in before
+            ):
+                return fail("POLICY_DENIED", "A different priority label is already assigned")
+            already = next((x for x in before if x["id"] == label_id), None)
+            if already is not None and already != target:
+                return fail("STALE_ISSUE", "Assigned label definition differs from catalog")
+            fresh = await client.get_issue(owner, repo, issue_number)
+            if _issue_label_snapshot(fresh, issue_number) != before or fresh.get("updated_at") != expected_updated_at:
+                return fail("STALE_ISSUE", "Issue changed during label preflight")
+            if already is not None:
+                return tool_success(tool, result={
+                    "number": issue_number, "labels": before, "labels_complete": True,
+                    "already_present": True, "verified": True, "atomic_cas": False,
+                    "updated_at": expected_updated_at,
+                }, source="gitea")
+            desired = sorted([*before, target], key=lambda label: label["id"])
+            username, fingerprint = identity
+            metadata = {
+                "owner": owner, "repo": repo, "issue_number": issue_number,
+                "label_id": label_id, "expected_label_ids": expected,
+                "expected_updated_at": expected_updated_at, "label": target,
+                "gitea_username": username, "caller_fingerprint": fingerprint,
+                "correlation_id": uuid.uuid4().hex,
+            }
+            try:
+                _get_gitea_audit_logger().append_required(McpAuditEvent(
+                    event_type="mcp.gitea_destructive_intent", tool=tool,
+                    action="add_issue_label", decision="allow", reason=reason.strip(), metadata=metadata,
+                ))
+            except (AuditWriteError, OSError):
+                return fail("AUDIT_UNAVAILABLE", "Required audit intent unavailable")
+            try:
+                await client.add_issue_label(owner, repo, issue_number, label_id)
+                confirmed = await client.get_issue(owner, repo, issue_number)
+                if _issue_label_snapshot(confirmed, issue_number) != desired:
+                    return fail("MUTATION_OUTCOME_UNKNOWN", "Exact final labels not confirmed; reconcile by reading Issue")
+            except Exception:
+                return fail("MUTATION_OUTCOME_UNKNOWN", "Label addition outcome unknown; reconcile by reading Issue")
+            try:
+                _get_gitea_audit_logger().append(McpAuditEvent(
+                    event_type="mcp.gitea_destructive_success", tool=tool,
+                    action="add_issue_label", decision="allow", reason=reason.strip(), metadata=metadata,
+                ))
+            except Exception:
+                pass
+            return tool_success(tool, result={
+                "number": issue_number, "labels": desired, "labels_complete": True,
+                "already_present": False, "verified": True, "atomic_cas": False,
+                "updated_at": confirmed.get("updated_at"),
+            }, source="gitea")
+    except LabelCatalogSchemaError:
+        return fail("REMOTE_SCHEMA_INVALID", "Invalid label catalog")
+    except Exception as exc:
+        return _remote_api_error(tool, "gitea", exc)
 
 
 async def gitea_close_issue(
@@ -3093,7 +3453,7 @@ async def gitea_merge_pull_request(
             actual_base_sha = str(base.get("sha") or "").lower()
             base_ref = str(base.get("ref") or "")
 
-            if pr.get("state") != "open" or pr.get("merged") is True:
+            if pr.get("state") != "open" or pr.get("merged") is not False:
                 return tool_error(
                     tool="gitea_merge_pull_request",
                     code="PR_NOT_OPEN",
@@ -3200,7 +3560,7 @@ async def gitea_merge_pull_request(
             latest_head_sha = str(latest_head.get("sha") or "").lower()
             latest_base_sha = str(latest_base.get("sha") or "").lower()
             latest_base_ref = str(latest_base.get("ref") or "")
-            if latest_pr.get("state") != "open" or latest_pr.get("merged") is True:
+            if latest_pr.get("state") != "open" or latest_pr.get("merged") is not False:
                 return tool_error(
                     tool="gitea_merge_pull_request",
                     code="PR_NOT_OPEN",
@@ -6227,7 +6587,7 @@ async def gitea_list_action_run_artifacts(
     def check_pr(pr: Any) -> str | None:
         if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != pull_number:
             return "CI_EVIDENCE_INCOMPLETE"
-        if pr.get("state") != "open" or pr.get("merged") is True:
+        if pr.get("state") != "open" or pr.get("merged") is not False:
             return "PR_NOT_OPEN"
         head = pr.get("head")
         if not isinstance(head, dict) or head.get("sha") != expected_pr_head_sha:
@@ -8518,6 +8878,54 @@ async def gitea_push_verified_commit(
     return tool_success(tool, result=result, source="gitea") if receipt_only else result
 
 
+_VerifiedPushWorkerResult = TypeVar("_VerifiedPushWorkerResult")
+
+
+async def _run_verified_push_worker(
+    function: Callable[..., _VerifiedPushWorkerResult],
+    /,
+    *,
+    reconcile_after_dispatch: bool = False,
+    **kwargs: Any,
+) -> tuple[_VerifiedPushWorkerResult, asyncio.CancelledError | None]:
+    """Drain the actual executor worker before the receipt owner can unwind.
+
+    Shield every wait, not just the first one. A task wrapping to_thread can
+    itself be cancelled by shutdown while its synchronous worker continues.
+    Keep the executor future private and preserve the caller's context.
+    This is cooperative in-process fencing, not hard-crash or child-process
+    termination proof.
+    """
+    context = copy_context()
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, lambda: context.run(function, **kwargs)
+    )
+    cancellation: asyncio.CancelledError | None = None
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError as exc:
+            if worker.cancelled():
+                raise
+            cancellation = exc
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                current.uncancel()
+        except Exception:
+            # The worker is complete; retrieve its actual outcome below.
+            break
+    try:
+        value = worker.result()
+    except Exception:
+        if cancellation is not None and not reconcile_after_dispatch:
+            raise cancellation from None
+        raise
+    if cancellation is not None and not reconcile_after_dispatch:
+        # Never advance a cancelled verification into the mutation phase.
+        raise cancellation
+    return value, cancellation
+
+
 async def _gitea_push_verified_commit_impl(
     project: str,
     owner: str,
@@ -8595,20 +9003,20 @@ async def _gitea_push_verified_commit_impl(
                 },
             )
         project_root = info["root"]
-        proof_before = await asyncio.to_thread(
+        proof_before, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,
             expected_head_sha=expected_head_sha,
             allowed_files=allowed,
         )
-        await asyncio.to_thread(
+        await _run_verified_push_worker(
             verify_workspace_via_docker,
             workspace_root=Path(project_root),
             expected_sha=proof_before["head_sha"],
             required_checks=checks,
         )
-        proof_after = await asyncio.to_thread(
+        proof_after, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,
@@ -8786,7 +9194,7 @@ async def _gitea_push_verified_commit_impl(
                 # observed on Gitea never overrides a changed local proof.
                 existing_workspace_code: str | None = None
                 try:
-                    proof_existing = await asyncio.to_thread(
+                    proof_existing, _ = await _run_verified_push_worker(
                         verify_registered_delivery_workspace,
                         project_root=project_root,
                         expected_base_sha=expected_base_sha,
@@ -8914,9 +9322,10 @@ async def _gitea_push_verified_commit_impl(
             mutation_error: BaseException | None = None
             pre_mutation_error: ManagedGitError | None = None
             mutation_dispatched = True
-            push_task = asyncio.create_task(
-                asyncio.to_thread(
+            try:
+                _, mutation_error = await _run_verified_push_worker(
                     push_exact_sha,
+                    reconcile_after_dispatch=True,
                     project_root=project_root,
                     owner=owner,
                     repo=repo,
@@ -8926,22 +9335,6 @@ async def _gitea_push_verified_commit_impl(
                     token=token,
                     git_base=git_base,
                 )
-            )
-            try:
-                await asyncio.shield(push_task)
-            except asyncio.CancelledError as exc:
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    current_task.uncancel()
-                mutation_error = exc
-                try:
-                    await push_task
-                except ManagedGitMutationError as push_exc:
-                    mutation_error = push_exc
-                except ManagedGitError as push_exc:
-                    pre_mutation_error = push_exc
-                except Exception as push_exc:
-                    mutation_error = push_exc
             except ManagedGitMutationError as exc:
                 mutation_error = exc
             except ManagedGitError as exc:
@@ -9070,7 +9463,7 @@ async def _gitea_push_verified_commit_impl(
     # A failed local check must never suggest retrying the already-applied push.
     post_push_workspace_code: str | None = None
     try:
-        proof_published = await asyncio.to_thread(
+        proof_published, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,
@@ -9321,7 +9714,10 @@ def register_all() -> None:
     register_tool("gitea_get_file")(gitea_get_file)
     register_tool("gitea_list_issues")(gitea_list_issues)
     register_tool("gitea_get_issue")(gitea_get_issue)
+    register_tool("gitea_list_repo_labels")(gitea_list_repo_labels)
     register_tool("gitea_list_issue_comments")(gitea_list_issue_comments)
+    register_tool("gitea_create_repo_label")(gitea_create_repo_label)
+    register_tool("gitea_add_issue_label")(gitea_add_issue_label)
     register_tool("gitea_close_issue")(gitea_close_issue)
     register_tool("gitea_reopen_issue")(gitea_reopen_issue)
     register_tool("gitea_list_pull_requests")(gitea_list_pull_requests)

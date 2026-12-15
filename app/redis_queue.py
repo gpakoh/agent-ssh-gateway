@@ -10,7 +10,12 @@ import uuid
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 
-from .exceptions import SubmissionConflictError, SubmissionUnavailableError
+from .exceptions import (
+    JobSnapshotUnavailableError,
+    JobSnapshotUnprovenError,
+    SubmissionConflictError,
+    SubmissionUnavailableError,
+)
 from .metrics import metrics
 from .redis_compat import close_redis_client
 
@@ -1089,8 +1094,12 @@ class RedisJobQueue:
         exit_code: int | None = None,
         error: str | None = None,
         redact_path_prefix: str | None = None,
+        created_at: float | None = None,
+        started_at: float | None = None,
+        completed_at: float | None = None,
+        progress: dict | None = None,
     ) -> None:
-        """Persist a finished JobManager job so it survives a gateway restart.
+        """Persist a finished non-durable JobManager job across a gateway restart.
 
         JobManager runs jobs immediately in-process (asyncio task per job) —
         it does not pull from this queue's pending/processing zsets, so
@@ -1110,7 +1119,12 @@ class RedisJobQueue:
             "command": command,
             "status": status,
             "owner_id": owner_id,
-            "completed_at": time.time(),
+            # Missing execution evidence remains missing, never synthesized
+            # from the time the history mirror happens to be written.
+            "created_at": created_at,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "progress": dict(progress) if progress is not None else {},
             "stdout": stdout,
             "stderr": stderr,
             "exit_code": exit_code,
@@ -1340,7 +1354,9 @@ class RedisJobQueue:
         return True
 
     async def get_job(self, job_id: str) -> dict | None:
-        """Get job by ID."""
+        """Get job by ID; distinguish unavailability from a missing key."""
+        if self._redis is None:
+            raise JobSnapshotUnavailableError("Retained job store unavailable")
         return await self._get_job(job_id)
 
     async def _get_job(self, job_id: str) -> dict | None:
@@ -1348,9 +1364,15 @@ class RedisJobQueue:
         if not self._redis:
             return None
         data = await self._redis.get(f"{self._job_prefix}{job_id}")
-        if data:
-            return json.loads(data)
-        return None
+        if data is None:
+            return None
+        try:
+            snapshot = json.loads(data)
+        except (ValueError, TypeError) as exc:
+            raise JobSnapshotUnprovenError("Invalid retained job record") from exc
+        if not isinstance(snapshot, dict):
+            raise JobSnapshotUnprovenError("Invalid retained job record")
+        return snapshot
 
     async def get_queue_stats(self) -> dict:
         """Get queue statistics."""

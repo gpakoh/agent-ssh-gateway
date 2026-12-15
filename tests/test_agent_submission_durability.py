@@ -177,6 +177,16 @@ def _running_status() -> MagicMock:
     None,
     {"status": []},
     {"status": "ambiguous", "exit_code": 0},
+    *[
+        {"job_id": "bound-job", "status": "completed", "exit_code": 0, "progress": progress}
+        for progress in (
+            None, [], {"remote_exit_evidence_unproven": True},
+            {"remote_exit_evidence_unproven": None},
+            {"remote_exit_evidence_unproven": "false"},
+            {"locally_interrupted": True},
+            {"cancellation_outcome": "ambiguous"},
+        )
+    ],
 ])
 def test_unverifiable_job_receipt_stays_unknown(runner, path, bad):
     _, read, claim, write = _attempt_store()

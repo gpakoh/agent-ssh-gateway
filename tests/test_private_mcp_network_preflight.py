@@ -225,8 +225,9 @@ deploy_services gateway mcp sshd
      "compose.private-mcp-shared.example.yml", "mcp-oauth"),
     ("mcp-oauth mcp-server", "compose.private-mcp.example.yml", "", "none"),
 ])
+@pytest.mark.parametrize("pins", [("-", "-"), ("sha256:" + "a" * 64, "registry.invalid/sshd@sha256:" + "b" * 64)])
 def test_migration_rollback_preserves_attachment_or_reduces_privilege(
-    plan, expected_overlay, rollback_overlay, rollback_owner,
+    plan, expected_overlay, rollback_overlay, rollback_owner, pins,
 ):
     source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
     start = source.index('PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"')
@@ -247,14 +248,19 @@ log() { :; }
 PREVIOUS_GATEWAY_IMAGE=old
 PREVIOUS_MCP_IMAGE=old
 PREVIOUS_SSHD_IMAGE=old
+PREVIOUS_OVERLAY_IMAGE="$2"
+PREVIOUS_OVERLAY_BASE="$3"
+DEPLOY_OVERLAY_IMAGE=stale-image
+DEPLOY_OVERLAY_BASE=stale-base
 SITE_MEDIA_FIRST_ATTACHMENT=false
 """ + source[start:end] + """
 printf 'DEPLOY=%s\\n' "$COMPOSE"
 """ + source[rollback_start:rollback_end] + """
 printf 'ROLLBACK=%s\\nOWNER=%s\\n' "$COMPOSE" "$PRIVATE_MCP_TARGET_OWNER"
+printf 'VERIFIER=%s|%s\\n' "$DEPLOY_OVERLAY_IMAGE" "$DEPLOY_OVERLAY_BASE"
 """
     result = subprocess.run(
-        ["bash", "-c", script, "--", plan], capture_output=True,
+        ["bash", "-c", script, "--", plan, *pins], capture_output=True,
         text=True, check=True, timeout=10,
     )
     expected_rollback = "fake-compose"
@@ -263,6 +269,7 @@ printf 'ROLLBACK=%s\\nOWNER=%s\\n' "$COMPOSE" "$PRIVATE_MCP_TARGET_OWNER"
     assert result.stdout.splitlines() == [
         f"DEPLOY=fake-compose -f docker/{expected_overlay}",
         f"ROLLBACK={expected_rollback}", f"OWNER={rollback_owner}",
+        "VERIFIER=" + "|".join("" if pin == "-" else pin for pin in pins),
     ]
 
 

@@ -146,6 +146,7 @@ class FakeGitea:
                 "body": core._header(kind="issue", key="browser-issue-634",
                                      source="business-analytics-service", state="open") + "\nEvidence",
                 "state": "open", "updated_at": "2026-10-23T08:00:00Z",
+                "labels": [{"id": 7, "name": "P0", "color": "ff0000"}],
             },
             {
                 "number": 635, "title": "An ordinary pull request",
@@ -208,12 +209,19 @@ async def test_browser_board_and_thread_are_gitea_backed(monkeypatch) -> None:
     assert data["source_scan_truncated"] is False
     assert all(c["count_exact"] is True for c in data["columns"])
     assert [c["count"] for c in data["columns"]] == [0, 1, 0, 0]
-    assert data["columns"][1]["cards"][0]["number"] == 634
+    card = data["columns"][1]["cards"][0]
+    assert card["number"] == 634
+    assert card["priority"] == "P0"
+    assert card["priority_label_id"] == 7
+    assert card["priority_color"] == "ff0000"
+    assert card["priority_state"] == "assigned"
     thread_response = await route.browser_coordination_thread(
         project="agent-ssh-gateway", issue_number=634, _identity=identity("web-ui", "admin")
     )
     thread_data = __import__("json").loads(thread_response.body)
     assert thread_data["thread"]["coord_state"] == "accepted"
+    assert thread_data["thread"]["priority"] == "P0"
+    assert thread_data["thread"]["priority_label_id"] == 7
     assert thread_data["thread"]["history"][0]["body"] == "Working"
 
 
@@ -501,5 +509,11 @@ def test_browser_pagination_controls_are_read_only_and_closed_state_is_visible()
     assert 'card.gitea_issue_state === "closed"' in script
     assert "offset:String(targetOffset)" in script
     assert "previous.disabled" in script and "next.disabled" in script
+    assert "priorityView(card)" in script and "priorityView(thread)" in script
+    assert 'id="thread-priority"' in html
+    assert 'id="priority-filter"' in html
+    assert 'id="priority-order"' in html
+    assert "confirmedPriority(card)" in script
+    assert "pageData=null" in script
     assert "innerHTML" not in script
     assert "credentials:\"same-origin\"" in script

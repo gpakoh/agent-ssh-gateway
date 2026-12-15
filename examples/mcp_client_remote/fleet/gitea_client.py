@@ -88,6 +88,7 @@ ALLOWED_ENDPOINTS = frozenset(
         "/repos/{owner}/{repo}/issues",
         "/repos/{owner}/{repo}/issues/{number}",
         "/repos/{owner}/{repo}/issues/{number}/timeline",
+        "/repos/{owner}/{repo}/labels",
         "/repos/{owner}/{repo}/pulls",
         "/repos/{owner}/{repo}/pulls/{number}",
         "/repos/{owner}/{repo}/actions/runs",
@@ -1367,6 +1368,49 @@ class GiteaClient:
             owner=owner,
             repo=repo,
             number=issue_number,
+        )
+
+    async def create_repo_label(
+        self, owner: str, repo: str, name: str, color: str, description: str,
+    ) -> dict[str, Any]:
+        """One fixed creation POST; no generic write or retry."""
+        validate_repo_owner_or_name(owner, label="owner")
+        validate_repo_owner_or_name(repo, label="repo")
+        response = await self._client.post(
+            f"/repos/{owner}/{repo}/labels",
+            json={"name": name, "color": color, "description": description},
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise GiteaMutationOutcomeUnknown("Invalid label creation response")
+        return data
+
+    async def add_issue_label(
+        self, owner: str, repo: str, number: int, label_id: int,
+    ) -> None:
+        """One additive POST; caller owns exact state and durable intent guards."""
+        validate_repo_owner_or_name(owner, label="owner")
+        validate_repo_owner_or_name(repo, label="repo")
+        number = _validate_positive_int(number, "number")
+        label_id = _validate_positive_int(label_id, "label_id")
+        response = await self._client.post(
+            f"/repos/{owner}/{repo}/issues/{number}/labels", json={"labels": [label_id]},
+        )
+        response.raise_for_status()
+
+    async def list_repo_labels(
+        self, owner: str, repo: str, *, page: int = 1, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Read one bounded repository label definition page."""
+        page = _validate_positive_int(page, "page")
+        limit = _validate_positive_int(limit, "limit")
+        if page > 500 or limit > MAX_LIMIT:
+            raise ValueError("label pagination exceeds maximum")
+        return await self._get(
+            "/repos/{owner}/{repo}/labels",
+            params={"page": page, "limit": limit},
+            owner=owner, repo=repo,
         )
 
     async def list_issue_timeline(

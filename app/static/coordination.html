@@ -26,6 +26,19 @@
     </form>
     <div id="error" class="notice error" role="alert" hidden></div>
     <div id="partial" class="notice" hidden>Показана частичная выборка Gitea. Используйте страницы для просмотра остальных обращений; неполные истории не подтверждают статус обращения.</div>
+    <div class="priority-toolbar">
+      <label for="priority-filter">Приоритет на странице</label>
+      <select id="priority-filter" disabled>
+        <option value="all">Все</option><option value="P0">P0</option><option value="P1">P1</option>
+        <option value="P2">P2</option><option value="P3">P3</option>
+        <option value="unassigned">Без приоритета</option><option value="legacy">P0 только в заголовке</option>
+        <option value="uncertain">Неподтверждённые / конфликтные</option>
+      </select>
+      <label for="priority-order">Порядок на странице</label>
+      <select id="priority-order" disabled><option value="source">Как в Gitea</option><option value="priority">P0 → P3</option></select>
+      <span id="priority-count" role="status" aria-live="polite"></span>
+      <span class="priority-detail">Фильтр и порядок действуют только на загруженную страницу.</span>
+    </div>
     <div id="columns" class="board" aria-label="Колонки Kanban"></div>
     <nav class="pagination" aria-label="Страницы обращений">
       <button type="button" class="secondary" id="previous" disabled>← Назад</button>
@@ -33,7 +46,7 @@
       <button type="button" class="secondary" id="next" disabled>Далее →</button>
     </nav>
     <section id="discussion" class="discussion" hidden>
-      <div class="discussion-heading"><div><span class="eyebrow">ИСТОРИЯ ОБРАЩЕНИЯ</span><h2 id="thread-title"></h2></div><button type="button" class="secondary" id="close-thread">Закрыть</button></div>
+      <div class="discussion-heading"><div><span class="eyebrow">ИСТОРИЯ ОБРАЩЕНИЯ</span><h2 id="thread-title"></h2><div id="thread-priority"></div></div><button type="button" class="secondary" id="close-thread">Закрыть</button></div>
       <div id="thread-history" class="history"></div>
       <a id="gitea-link" rel="noopener noreferrer" target="_blank">Открыть обсуждение в Gitea ↗</a>
     </section>

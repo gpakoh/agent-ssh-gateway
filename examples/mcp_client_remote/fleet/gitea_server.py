@@ -17,6 +17,7 @@ from starlette.routing import Route
 from .gitea_client import DEFAULT_ACTION_JOB_LOG_MAX_BYTES, GiteaClient
 from .shared import (
     IssueCommentSchemaError,
+    LabelCatalogSchemaError,
     classify_gitea_issue,
     extract_auth_token,
     get_fleet_env,
@@ -27,6 +28,7 @@ from .shared import (
     minimize_repo_payload,
     normalize_list_response,
     remote_api_error,
+    repo_label_page,
     tool_error,
     tool_success,
     validate_repo_owner_or_name,
@@ -138,6 +140,29 @@ async def gitea_get_issue(
     except Exception as exc:
         return remote_api_error("gitea_get_issue", "gitea", exc)
     return tool_success("gitea_get_issue", data, source="gitea")
+
+
+@mcp.tool()
+async def gitea_list_repo_labels(
+    owner: str, repo: str, page: int = 1, limit: int = 30,
+) -> dict[str, Any]:
+    """Read one bounded Gitea repository label definition page (not a mutation lease)."""
+    tool = "gitea_list_repo_labels"
+    try:
+        validate_repo_owner_or_name(owner, label="owner")
+        validate_repo_owner_or_name(repo, label="repo")
+        for field, value, maximum in (("page", page, 500), ("limit", limit, 50)):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"Invalid {field}")
+        async with _get_client() as client:
+            raw = await client.list_repo_labels(owner, repo, page=page, limit=limit)
+            data = repo_label_page(raw, page=page, limit=limit)
+            data.update(owner=owner, repo=repo)
+    except LabelCatalogSchemaError as exc:
+        return tool_error(tool, "REMOTE_SCHEMA_INVALID", str(exc), source="gitea")
+    except Exception as exc:
+        return remote_api_error(tool, "gitea", exc)
+    return tool_success(tool, data, source="gitea")
 
 
 @mcp.tool()

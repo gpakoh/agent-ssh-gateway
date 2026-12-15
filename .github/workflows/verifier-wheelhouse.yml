@@ -3,6 +3,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/verifier-wheelhouse.yml'
+      - 'scripts/qualify_verifier_base.py'
+      - 'scripts/deploy_state.py'
+      - 'tests/test_qualify_verifier_base.py'
+      - 'tests/test_verifier_wheelhouse_image.py'
       - 'docker/verifier-wheelhouse/**'
       - 'examples/mcp_server/verifier_wheelhouse.py'
       - 'examples/mcp_server/verifier_wheelhouse_image.py'
@@ -17,7 +21,6 @@ on:
         description: Exact previously admitted SSHD OCI digest (sha256 hex, no prefix)
         required: true
         type: string
-        default: '23ae16e6d48ecad5cd942da7be7f1420ba98e6baa91589cdc9830936bf4e97f8'
 jobs:
   qualify-wheelhouse:
     if: github.server_url != 'https://github.com' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))
@@ -25,11 +28,13 @@ jobs:
     timeout-minutes: 45
     container:
       image: sha256:dfd0f8d9c05f49a0b99f6812ae76809eaa79fb1c36963ca79078d2ce827caab8
+      volumes:
+        - ssh-gateway-deploy-state:/deploy/web-ssh-gateway-state:ro
     defaults:
       run:
         shell: bash
     env:
-      BASE_DIGEST: ${{ inputs.base_digest || '23ae16e6d48ecad5cd942da7be7f1420ba98e6baa91589cdc9830936bf4e97f8' }}
+      BASE_DIGEST: ${{ inputs.base_digest || '' }}
       DOCKER_HTTP_PROXY: ${{ vars.CI_DOCKER_HTTP_PROXY }}
       DOCKER_HTTPS_PROXY: ${{ vars.CI_DOCKER_HTTPS_PROXY }}
       DOCKER_NO_PROXY: ${{ vars.CI_DOCKER_NO_PROXY }}
@@ -38,10 +43,11 @@ jobs:
       - name: Build and qualify one exact immutable local image
         run: |
           set -euo pipefail
-          [[ "$BASE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base="192.168.1.103:3005/gpakoh/ssh-gateway-sshd@sha256:$BASE_DIGEST"
-          # The approved base is already present on the deployed runner host.
+          # PRs select the admitted live base, not a stale historical default.
+          # Manual qualification requires the explicit immutable digest.
+          base="$(python3 -m scripts.qualify_verifier_base "$GITHUB_EVENT_NAME" "$BASE_DIGEST")"
+          [[ "$base" =~ ^192\.168\.1\.103:3005/gpakoh/ssh-gateway-sshd@sha256:[0-9a-f]{64}$ ]]
           # No credential is mounted into this PR job and no tag is published.
           docker image inspect "$base" >/dev/null
           iidfile="$(mktemp)"
@@ -73,4 +79,34 @@ jobs:
               --memory 2g --cpus 2 --pids-limit 256 \
               --tmpfs /tmp:rw,nosuid,nodev,exec,size=2g,mode=1777 \
               --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image "$base"
+          # Two independent consumers of the same installed graph and image.
+          # The installed environment is never copied into writable scratch.
+          for consumer in 1 2; do
+            git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+              tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
+              docker run --rm -i --network none --read-only --cap-drop ALL \
+                --security-opt no-new-privileges:true --user mcpuser \
+                --memory 2g --cpus 2 --pids-limit 256 \
+                --tmpfs /tmp:rw,nosuid,nodev,exec,size=512m,mode=1777 \
+                --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image \
+                installed-runtime "$base"
+            echo "INSTALLED_RUNTIME_CONSUMER_PASS index=$consumer image=$image source=$GITHUB_SHA"
+          done
+          # One direct private-overlay measurement and one actual generated
+          # candidate verifier execution in independent containers.
+          for consumer in 1 2; do
+            mode=(private-overlay "$base")
+            if [ "$consumer" = 2 ]; then
+              mode=(candidate-overlay "$base" "$image")
+            fi
+            git archive --format=tar "$GITHUB_SHA" pyproject.toml uv.lock README.md app \
+              tests/__init__.py tests/conftest.py tests/test_build_info.py tests/test_circuit_breaker.py | \
+              docker run --rm -i --network none --read-only --cap-drop ALL \
+                --security-opt no-new-privileges:true --user mcpuser \
+                --memory 2g --cpus 2 --pids-limit 256 \
+                --tmpfs /tmp:rw,nosuid,nodev,exec,size=512m,mode=1777 \
+                --entrypoint /usr/bin/python3 "$image" -B -m examples.mcp_server.verifier_editable_image \
+                "${mode[@]}"
+            echo "PRIVATE_OVERLAY_CONSUMER_PASS index=$consumer image=$image source=$GITHUB_SHA"
+          done
           echo "WHEELHOUSE_IMAGE_QUALIFICATION_PASS image=$image source=$GITHUB_SHA"

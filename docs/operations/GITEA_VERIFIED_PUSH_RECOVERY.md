@@ -259,6 +259,45 @@ python3 scripts/verified_push_pre_dispatch_recovery.py \
   --observed-build "$OBSERVED_GATEWAY_BUILD"
 ```
 
+### First publication to an absent feature ref
+
+For an incident where the destination never had a known remote head, the
+existing reflog-based modes cannot establish continuity. The separate
+`--first-ref` mode observes only **current** absence in authoritative bare
+Git storage. Use the same exact contract, target/writer repositories,
+operation key and writer builds as above; replace the two mode flags with
+`--first-ref --base-ref refs/heads/<default>` and pass the contract's original
+base SHA as `--previous` (not an invented remote feature SHA).
+
+The mode requires explicit files-format refs and SHA-1 object storage
+(Git with `rev-parse --show-ref-format` support). It refuses a moved default
+ref/base, a present loose or packed destination, reflog, expected object,
+known relevant lock, unsafe metadata path, Git warning or changed observation.
+Two matching observations are still non-atomic. It accepts neither journal
+pins nor `--attest-continuity`. The output
+`remote_first_ref_absence_observed` has
+`historical_continuity_attested=false`, `journal_evidence_verified=false`,
+`observation_atomic=false`, `authorizes_mutation=false` and
+`replay_allowed=false`. Deleted history or a restored store can look absent;
+do not infer a never-dispatched operation, replace its original receipt,
+select a new key, or treat a matching result as a recovery approval.
+Retain it with the original caller-bound snapshots for independent
+adjudication under the same recovery gate. By default, if the original base
+moved, the mode refuses rather than substituting the current base.
+
+For explicit current-state observation after the default branch advances,
+add `--observed-base-sha <exact-current-default-SHA>` to `--first-ref`.
+Keep the original `--previous` and normalized contract unchanged. The new
+mode requires the pinned current default to descend from the original base,
+checks all literal allowed paths against the complete net tree diff (including
+parent/child overlaps, renames as delete/add, mode and submodule changes),
+and repeats the absence observation. Unknown, nonliteral or empty scope,
+diverged history, relevant changes, external object references or drift refuse.
+It reports `observed_base_sha`, `base_advanced`, `scope_unchanged` and a digest
+of changed paths; this is not mergeability, a CI result, or historical
+continuity. It does not rebase or change the candidate or its receipt.
+All existing approval requirements and no-replay flags remain unchanged.
+
 For joint authorized-host collection replace `--remote-only` with
 `--collect-pins --journal-root "$PRIVATE_JOURNAL_ROOT"`. Never mount
 private storage into untrusted PR CI, expose a raw receipt, change

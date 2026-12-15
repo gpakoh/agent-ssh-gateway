@@ -94,6 +94,9 @@ def test_publish_moves_wheel_inodes_and_offline_install(tmp_path, monkeypatch):
     result = subprocess.run([str(scratch / "bin/python3"), "-I", "-c", "import demo; print(demo.VALUE)"],
                             env=env, capture_output=True, timeout=10, check=False)
     assert result.returncode == 0 and result.stdout == b"IMAGE_OK\n"
+    image._check_installed_graph(scratch, content, home)
+    with pytest.raises(ValueError, match="distribution mismatch"):
+        image._check_installed_graph(scratch, content.replace(b"demo==1.0", b"demo==2.0"), home)
     assert not (tmp_path / "cache").exists()
     assert installed_wheel.stat().st_ino == inode
     # Allow pytest's own non-root temporary directory cleanup.
@@ -188,12 +191,50 @@ def test_packaging_can_run_directly_from_a_pure_python_wheel(tmp_path):
     assert str(wheel) in result.stdout.decode()
 
 
+def test_installed_runtime_key_binds_graph_and_mode():
+    graph = "a" * 64
+    key = image.installed_runtime_key(graph)
+    assert len(key) == 64 and key != graph
+    assert key != image.installed_runtime_key("b" * 64)
+    with pytest.raises(ValueError):
+        image.installed_runtime_key("not-a-digest")
+
+
+def test_installed_runtime_consumer_requires_real_readonly_nonroot(tmp_path, monkeypatch):
+    monkeypatch.setattr(image.os, "geteuid", lambda: 0)
+    with pytest.raises(ValueError, match="nonroot"):
+        image.observe_installed_runtime(BASE, root=tmp_path, runtime=tmp_path)
+    monkeypatch.setattr(image.os, "geteuid", lambda: 1000)
+    with pytest.raises(ValueError, match="read-only"):
+        image.observe_installed_runtime(BASE, root=tmp_path, runtime=tmp_path)
+
+
+@pytest.mark.parametrize("damage", ["none", "graph", "key", "mode", "schema"])
+def test_installed_runtime_receipt_exact_binding(damage):
+    graph = "a" * 64
+    record = image.installed_runtime_receipt(graph)
+    if damage != "none":
+        record[damage if damage != "graph" else "graph_key"] = "b" * 64
+        with pytest.raises(ValueError, match="installed runtime receipt"):
+            image.validate_installed_runtime_receipt(record, graph)
+    else:
+        assert image.validate_installed_runtime_receipt(record, graph) == record["key"]
+
+
 def test_separate_qualification_workflow_never_deploys_or_publishes():
     path = ROOT / ".github/workflows/verifier-wheelhouse.yml"
     data = yaml.safe_load(path.read_text())
     triggers = data.get("on", data.get(True))
     assert set(triggers) == {"pull_request", "workflow_dispatch"}
+    digest_input = triggers["workflow_dispatch"]["inputs"]["base_digest"]
+    assert digest_input["required"] is True and "default" not in digest_input
+    assert "scripts/qualify_verifier_base.py" in triggers["pull_request"]["paths"]
     job = data["jobs"]["qualify-wheelhouse"]
+    assert job["container"]["volumes"] == [
+        "ssh-gateway-deploy-state:/deploy/web-ssh-gateway-state:ro",
+    ]
+    assert job["env"]["BASE_DIGEST"] == "${{ inputs.base_digest || '' }}"
+    assert "scripts.qualify_verifier_base" in job["steps"][1]["run"]
     script = job["steps"][1]["run"]
     assert "docker image inspect \"$base\"" in script
     assert "docker image inspect --format '{{.Id}}' \"$image\"" in script
@@ -202,9 +243,15 @@ def test_separate_qualification_workflow_never_deploys_or_publishes():
     assert "docker push" not in script and "docker compose" not in script
     assert "docker login" not in script
     assert "WHEELHOUSE_IMAGE_QUALIFICATION_PASS" in script
+    assert "for consumer in 1 2; do" in script
+    assert 'installed-runtime "$base"' in script
+    assert "size=512m" in script
+    assert script.index("INSTALLED_RUNTIME_CONSUMER_PASS") < script.index("WHEELHOUSE_IMAGE_QUALIFICATION_PASS")
     dockerfile = (ROOT / "docker/verifier-wheelhouse/Dockerfile").read_text()
     assert "FROM ${SSHD_BASE}" in dockerfile
     assert "timeout -k 10 1800" in dockerfile
+    assert dockerfile.count("publish-installed") == 1
+    assert dockerfile.index("publish /opt/mcp-wheelhouse-qualifier") < dockerfile.index("publish-installed")
     assert "COPY . " not in dockerfile
     ignored = (ROOT / "docker/verifier-wheelhouse/Dockerfile.dockerignore").read_text()
     assert ignored.splitlines()[0] == "**"
