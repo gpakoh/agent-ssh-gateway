@@ -321,6 +321,68 @@ class TestPostgresClient:
         assert result["installed"] is False
 
 
+class TestIsolatedQueryConfiguration:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dsn", ["", "not-a-dsn", "postgresql://localhost/db"])
+    async def test_invalid_isolated_dsn_never_connects(self, monkeypatch, dsn):
+        from fleet import postgres_client as pg
+
+        connect = AsyncMock()
+        monkeypatch.setattr(pg.asyncpg, "create_pool", connect)
+        client = pg.PostgresClient(dsn, require_isolated_role=True)
+        with pytest.raises(pg.QueryIsolationError, match="Invalid isolated query DSN"):
+            await client.execute("SELECT 1")
+        connect.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", [
+        "restricted_login", "mail_acl_denied",
+        "no_readable_user_views", "no_callable_user_definers",
+    ])
+    async def test_identity_check_fails_closed(self, field):
+        from fleet import postgres_client as pg
+
+        row = dict.fromkeys((
+            "restricted_login", "mail_acl_denied",
+            "no_readable_user_views", "no_callable_user_definers",
+        ), True)
+        row[field] = False
+        conn = _make_conn_mock(row=row)
+        with pytest.raises(pg.QueryIsolationError):
+            await pg._check_query_identity(conn)
+
+    @pytest.mark.asyncio
+    async def test_isolated_pool_reuses_single_guarded_pool(self, monkeypatch):
+        import asyncio
+
+        from fleet import postgres_client as pg
+
+        pool = _make_pool_mock()
+        create = AsyncMock(return_value=pool)
+        monkeypatch.setattr(pg.asyncpg, "create_pool", create)
+        client = pg.PostgresClient("postgresql://reader@localhost/db", require_isolated_role=True)
+        assert all(
+            item is pool for item in await asyncio.gather(
+                *(client._ensure_pool() for _ in range(8))
+            )
+        )
+        create.assert_awaited_once()
+        assert create.call_args.kwargs["setup"] is pg._check_query_identity
+
+    @pytest.mark.asyncio
+    async def test_legacy_adapter_explicit_override_never_falls_back(self, monkeypatch):
+        import fleet.postgres_server as srv
+
+        monkeypatch.setattr(srv, "_client", None)
+        monkeypatch.setenv("MCP_POSTGRES_QUERY_DSN", "")
+        legacy = MagicMock(side_effect=AssertionError("Must not use legacy DSN"))
+        monkeypatch.setattr(srv, "_dsn", legacy)
+        client = await srv._get_client()
+        assert client._require_isolated_role is True
+        assert client._dsn == ""
+        legacy.assert_not_called()
+
+
 class TestGetClientIsASingleton:
     """Regression: every postgres_* tool call used to build a brand new
     PostgresClient via `PostgresClient(_dsn())`, and PostgresClient's

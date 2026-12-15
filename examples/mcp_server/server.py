@@ -330,13 +330,19 @@ if PG_DSN is None:
     # functional half underneath it).
     PG_DSN = _build_pg_dsn(dict(os.environ))
 
+# Dedicated generic-query credential. An explicit but invalid value must
+# never fall back to the legacy (potentially privileged) connection.
+PG_QUERY_DSN = os.environ.get("MCP_POSTGRES_QUERY_DSN")
 _pg_client: PostgresClient | None = None
 
 
 def _get_pg_client() -> PostgresClient | None:
     global _pg_client
-    if _pg_client is None and PG_DSN is not None:
-        _pg_client = PostgresClient(PG_DSN)
+    if _pg_client is None:
+        if PG_QUERY_DSN is not None:
+            _pg_client = PostgresClient(PG_QUERY_DSN, require_isolated_role=True)
+        elif PG_DSN is not None:
+            _pg_client = PostgresClient(PG_DSN)
     return _pg_client
 
 
@@ -417,8 +423,8 @@ def _unavailable_tool_reasons() -> dict[str, str]:
         for name, scopes in TOOL_SCOPES.items():
             if "mcp:docs" in scopes:
                 reasons[name] = msg
-    if PG_DSN is None:
-        msg = "Postgres not configured (PG_DSN unresolved)"
+    if PG_QUERY_DSN == "" or (PG_QUERY_DSN is None and PG_DSN is None):
+        msg = "Postgres query connection not configured"
         for name, scopes in TOOL_SCOPES.items():
             if "mcp:postgres" in scopes:
                 reasons[name] = msg

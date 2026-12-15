@@ -401,6 +401,10 @@ services:
       - PGPASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       - PGSSLMODE=${MCP_OAUTH_PGSSLMODE:-disable}
       - PGAPPNAME=${MCP_OAUTH_PGAPPNAME:-mcp-oauth}
+      # Optional separate low-privilege generic SQL login. Unset retains
+      # the legacy query path; private Agent Mail must remain inactive then.
+      # Never substitute the Fleet/database-owner password here.
+      - MCP_POSTGRES_QUERY_DSN
       # Supervisor registry integration journals must live outside /app: the
       # integration guard deliberately rejects a journal nested under the
       # registry config directory (/app) to prevent self-overwrite/rollback

@@ -559,3 +559,28 @@ def test_pg_dsn_falls_back_to_env_vars_when_legacy_host_file_absent():
 
     assert srv.PG_DSN is not None
     assert srv.PG_DSN.startswith("postgresql://postgres:s3cr3t@")
+
+
+def test_explicit_query_dsn_never_falls_back_to_legacy(monkeypatch):
+    import examples.mcp_server.server as srv
+
+    monkeypatch.setattr(srv, "_pg_client", None)
+    monkeypatch.setattr(srv, "PG_DSN", "postgresql://legacy@localhost/db")
+    monkeypatch.setattr(srv, "PG_QUERY_DSN", "")
+    client = srv._get_pg_client()
+    assert client is not None
+    assert client._require_isolated_role is True
+    assert client._dsn == ""
+
+
+def test_query_dsn_is_independent_of_legacy_pg_configuration(monkeypatch):
+    import examples.mcp_server.server as srv
+
+    monkeypatch.setattr(srv, "_pg_client", None)
+    monkeypatch.setattr(srv, "PG_DSN", None)
+    monkeypatch.setattr(srv, "PG_QUERY_DSN", "postgresql://reader@localhost/db")
+    client = srv._get_pg_client()
+    assert client is not None
+    assert client._require_isolated_role is True
+    assert client._dsn == srv.PG_QUERY_DSN
+    assert "postgres_select" not in srv._unavailable_tool_reasons()
