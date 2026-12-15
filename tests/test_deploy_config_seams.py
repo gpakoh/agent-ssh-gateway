@@ -2967,7 +2967,7 @@ class TestOpenCodeProductionAdmission:
 
     def test_oauth_enables_durable_fleet_admission(self):
         env = _load_compose()["services"]["mcp-oauth"]["environment"]
-        values = {item.split("=", 1)[0]: item.split("=", 1)[1] for item in env}
+        values = _env_dict(env)
         assert values["MCP_AGENT_FLEET_ENABLED"] == "${MCP_AGENT_FLEET_ENABLED:-true}"
         assert values["MCP_OPENCODE_FLEET_ADMISSION_ENABLED"] == (
             "${MCP_OPENCODE_FLEET_ADMISSION_ENABLED:-false}"
@@ -2977,6 +2977,20 @@ class TestOpenCodeProductionAdmission:
         )
         assert values["MCP_AGENT_FLEET_CAPACITY"] == "${MCP_AGENT_FLEET_CAPACITY:-64}"
         assert values["MCP_AGENT_FLEET_POOL"] == "${MCP_AGENT_FLEET_POOL:-ssh-gateway/agent-sshd}"
+
+    def test_oauth_generic_query_dsn_is_optional_and_separate(self):
+        services = _load_compose()["services"]
+        env = services["mcp-oauth"]["environment"]
+        # Bare pass-through preserves unset vs explicitly empty; never
+        # interpolate a database-owner fallback into the query credential.
+        assert [item for item in env if item.partition("=")[0] == "MCP_POSTGRES_QUERY_DSN"] == [
+            "MCP_POSTGRES_QUERY_DSN"
+        ]
+        assert _env_dict(env)["PGUSER"] == "postgres"
+        assert not any(
+            item.partition("=")[0] == "MCP_POSTGRES_QUERY_DSN"
+            for item in services["mcp-server"]["environment"]
+        )
 
     def test_generation_recovery_requires_healthy_gateway_and_dedicated_executor_startup(self):
         oauth = _load_compose()["services"]["mcp-oauth"]

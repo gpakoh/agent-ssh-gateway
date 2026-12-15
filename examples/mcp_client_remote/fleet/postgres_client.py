@@ -12,8 +12,10 @@ SQL guardrails:
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import asyncpg
 
@@ -132,24 +134,111 @@ def _match_dollar_tag(sql: str, i: int) -> str | None:
     return None
 
 
+class QueryIsolationError(RuntimeError):
+    """The configured query connection cannot establish the isolation guard."""
+
+
+# Fixed catalog query, never derived from user SQL. PostgreSQL privileges,
+# not the lexical SQL filter, enforce the direct access boundary.
+_QUERY_IDENTITY_SQL = """
+SELECT
+    r.rolcanlogin AND NOT (
+        r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+        OR r.rolbypassrls
+    ) AND current_user = session_user
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_database d
+        WHERE d.datname = current_database() AND d.datdba = r.oid
+    ) AS restricted_login,
+    NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        WHERE c.relname IN ('agent_mailboxes', 'agent_mailbox_grants', 'agent_mail_messages')
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND (
+            pg_catalog.has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+          )
+    ) AS mail_acl_denied,
+    NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('v', 'm', 'f')
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND (
+            pg_catalog.has_table_privilege(c.oid, 'SELECT')
+            OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT')
+          )
+    ) AS no_readable_user_views,
+    NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+          AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
+    ) AS no_callable_user_definers
+FROM pg_catalog.pg_roles r WHERE r.rolname = session_user
+"""
+
+
+async def _check_query_identity(conn: Any) -> None:
+    try:
+        row = await conn.fetchrow(_QUERY_IDENTITY_SQL)
+        if row is not None and all(row[name] is True for name in (
+            "restricted_login", "mail_acl_denied",
+            "no_readable_user_views", "no_callable_user_definers",
+        )):
+            return
+    except Exception:
+        # Never echo server diagnostics or connection parameters here.
+        pass
+    raise QueryIsolationError("PostgreSQL query identity failed isolation preflight")
+
+
 class PostgresClient:
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, require_isolated_role: bool = False) -> None:
         self._dsn = dsn
+        self._require_isolated_role = require_isolated_role
         self._pool: asyncpg.Pool | None = None
+        self._pool_lock = asyncio.Lock()
 
     async def _ensure_pool(self) -> asyncpg.Pool:
-        if self._pool is None:
-            self._pool = await asyncpg.create_pool(
-                dsn=self._dsn,
-                min_size=1,
-                max_size=5,
-                command_timeout=QUERY_TIMEOUT,
-                server_settings={
-                    "default_transaction_read_only": "on",
-                    "statement_timeout": f"{QUERY_TIMEOUT * 1000}",
-                },
-            )
-        return self._pool
+        async with self._pool_lock:
+            if self._pool is None:
+                options: dict[str, Any] = {}
+                if self._require_isolated_role:
+                    try:
+                        parsed = urlsplit(self._dsn)
+                        if (
+                            parsed.scheme not in ("postgres", "postgresql")
+                            or not parsed.hostname or not parsed.username
+                            or not parsed.path.strip("/")
+                        ):
+                            raise ValueError("Incomplete query DSN")
+                    except ValueError:
+                        raise QueryIsolationError("Invalid isolated query DSN") from None
+                    # Revalidate on every checkout, including reused pool
+                    # connections. A rejected setup never runs caller SQL.
+                    options["setup"] = _check_query_identity
+                try:
+                    self._pool = await asyncpg.create_pool(
+                        dsn=self._dsn,
+                        min_size=1,
+                        max_size=5,
+                        command_timeout=QUERY_TIMEOUT,
+                        server_settings={
+                            "default_transaction_read_only": "on",
+                            "statement_timeout": f"{QUERY_TIMEOUT * 1000}",
+                        },
+                        **options,
+                    )
+                except Exception:
+                    if self._require_isolated_role:
+                        raise QueryIsolationError("Isolated PostgreSQL query connection unavailable") from None
+                    raise
+            return self._pool
 
     async def close(self) -> None:
         if self._pool:
@@ -185,7 +274,11 @@ class PostgresClient:
         pool = await self._ensure_pool()
         async with pool.acquire() as conn:
             wrapped = f"SELECT * FROM ({clean_sql}) AS _mcp_subquery LIMIT {MAX_RESULT_ROWS}"
-            rows = await conn.fetch(wrapped, *params)
+            if self._require_isolated_role:
+                async with conn.transaction(readonly=True):
+                    rows = await conn.fetch(wrapped, *params)
+            else:
+                rows = await conn.fetch(wrapped, *params)
 
         result = [dict(row) for row in rows]
         for row in result:
@@ -211,7 +304,11 @@ class PostgresClient:
             )
             if row is None:
                 return {"ok": False, "error": "no row returned"}
-            return dict(row)
+            result = dict(row)
+            result["query_isolation"] = (
+                "restricted_login_acl_checked" if self._require_isolated_role else "legacy_unverified"
+            )
+            return result
 
     async def list_schemas(self) -> list[str]:
         rows = await self.execute_internal(

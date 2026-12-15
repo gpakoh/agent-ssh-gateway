@@ -65,7 +65,11 @@ async def _get_client() -> PostgresClient:
     if _client is None:
         async with _client_lock:
             if _client is None:
-                _client = PostgresClient(_dsn())
+                query_dsn = os.environ.get("MCP_POSTGRES_QUERY_DSN")
+                if query_dsn is not None:
+                    _client = PostgresClient(query_dsn, require_isolated_role=True)
+                else:
+                    _client = PostgresClient(_dsn())
     return _client
 
 
