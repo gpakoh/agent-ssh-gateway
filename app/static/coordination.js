@@ -10,7 +10,8 @@
   const savedOffset = Number(params.get("offset") || "0");
   let offset = Number.isInteger(savedOffset) && savedOffset >= 0 && savedOffset <= 499 ? savedOffset : 0;
   let previousOffset = null, nextOffset = null;
-  let origin = null, project = $("project").value;
+  let origin = null, project = $("project").value, pageData=null;
+  const priorityFilter=$("priority-filter"), priorityOrder=$("priority-order");
 
   function safeIssueUrl(raw) {
     if (!origin || typeof raw !== "string") return null;
@@ -27,21 +28,27 @@
     el.textContent = String(content ?? "");
     return el;
   }
-  function priorityView(item) {
-    // Only the server's validated projection may be a priority. Never parse
-    // a title, guess from a color, or use an upstream string as a CSS class.
-    const wrap = text("span","","priority-view");
-    const levels = ["P0","P1","P2","P3"];
+  const levels = ["P0","P1","P2","P3"];
+  function confirmedPriority(item) {
+    // Use the same validation for rendering, filtering and ordering.
+    // Never derive an assigned priority from a title.
+
     if (item.priority_state === "assigned" && item.labels_complete === true
         && levels.includes(item.priority) && Number.isSafeInteger(item.priority_label_id)
         && item.priority_label_id > 0 && typeof item.priority_color === "string"
         && /^#?[0-9a-f]{6}$/i.test(item.priority_color)) {
       const color = item.priority_color.replace(/^#/,"").toLowerCase();
-      if (item.priority !== "P0" || color === "ff0000") {
-        wrap.append(text("span",item.priority,item.priority === "P0" ? "priority-p0" : "priority-assigned"));
-        wrap.append(text("span","Метка #"+item.priority_label_id+" · #"+color,"priority-detail"));
-        return wrap;
-      }
+      if (item.priority !== "P0" || color === "ff0000") return item.priority;
+    }
+    return null;
+  }
+  function priorityView(item) {
+    const wrap = text("span","","priority-view");
+    const priority = confirmedPriority(item);
+    if (priority !== null) {
+      wrap.append(text("span",priority,priority === "P0" ? "priority-p0" : "priority-assigned"));
+      wrap.append(text("span","Метка #"+item.priority_label_id+" · #"+item.priority_color.replace(/^#/,"").toLowerCase(),"priority-detail"));
+      return wrap;
     }
     const warnings = {
       conflict:"Конфликт меток приоритета",
@@ -70,6 +77,8 @@
   function fail(message) {error.hidden=false;error.textContent=message;}
   function loading(value) {
     $("refresh").disabled=value;
+    priorityFilter.disabled=value || pageData === null;
+    priorityOrder.disabled=value || pageData === null;
     $("project-form").querySelector('button[type="submit"]').disabled=value;
     previous.disabled=value || previousOffset === null;
     next.disabled=value || nextOffset === null;
@@ -95,6 +104,19 @@
       status.textContent="";
     } catch (e) {status.textContent="";fail("Не удалось открыть обсуждение: "+e.message);}
   }
+  function priorityMatches(card, filter) {
+    if (filter === "all") return true;
+    const priority=confirmedPriority(card);
+    if (levels.includes(filter)) return priority === filter;
+    const unassigned=card.priority_state === "unassigned" && card.labels_complete === true;
+    if (filter === "unassigned") return unassigned;
+    if (filter === "legacy") return unassigned && card.legacy_title_only_p0 === true;
+    return filter === "uncertain" && priority === null && !unassigned;
+  }
+  function priorityRank(card) {
+    const rank=levels.indexOf(confirmedPriority(card));
+    return rank < 0 ? levels.length : rank;
+  }
   function draw(data) {
     columns.replaceChildren();origin=data.source_origin;
     offset=data.offset;
@@ -103,13 +125,19 @@
     pageInfo.textContent=data.page_scan_count
       ? "Позиции выборки Gitea: "+(offset+1)+"–"+(offset+data.page_scan_count)
       : "На этой странице обращений нет";
+    let shown=0, total=0;
+    const filter=priorityFilter.value, order=priorityOrder.value;
     for (const col of data.columns || []) {
+      const allCards=col.cards || [];
+      const visible=allCards.filter(card=>priorityMatches(card,filter));
+      if (order === "priority") visible.sort((a,b)=>priorityRank(a)-priorityRank(b));
+      shown+=visible.length;total+=allCards.length;
       const section=text("section","","column");
       const header=text("div","","column-header");
-      header.append(text("span",names[col.state] || col.label || col.state),text("span",col.count || 0,"count"));
+      header.append(text("span",names[col.state] || col.label || col.state),text("span",filter === "all" ? (col.count || 0) : visible.length+"/"+allCards.length,"count"));
       section.append(header);
       const list=text("div","","cards");
-      for (const card of col.cards || []) {
+      for (const card of visible) {
         const btn=text("button","","card");btn.type="button";
         btn.append(text("span",card.title || "Issue #"+card.number,"card-title"));
         btn.append(priorityView(card));
@@ -120,13 +148,15 @@
         }
         btn.addEventListener("click",()=>openThread(card.number,card.url));list.append(btn);
       }
-      if (!list.children.length) list.append(text("div","Нет обращений","empty"));
+      if (!list.children.length) list.append(text("div",filter === "all" ? "Нет обращений" : "Нет совпадений на странице","empty"));
       section.append(list);columns.append(section);
     }
+    $("priority-count").textContent="На странице: "+shown+" из "+total;
     partial.hidden=!data.truncated;
     status.textContent=String(data.count || 0)+" обращений"+(data.truncated?" · частичная выборка":"");
   }
   async function load(targetOffset=offset) {
+    pageData=null;columns.replaceChildren();$("priority-count").textContent="";
     error.hidden=true;$("discussion").hidden=true;loading(true);status.textContent="Чтение Gitea…";
     project=$("project").value.trim();
     try {
@@ -136,9 +166,10 @@
       const urlParams={project};
       if (targetOffset) urlParams.offset=String(targetOffset);
       history.replaceState(null,"","/coordination?"+new URLSearchParams(urlParams));
+      pageData=data;
       draw(data);
     } catch(e) {
-      columns.replaceChildren();partial.hidden=true;status.textContent="Ошибка";
+      pageData=null;columns.replaceChildren();partial.hidden=true;status.textContent="Ошибка";
       pageInfo.textContent="";previousOffset=null;nextOffset=null;fail(e.message);
     } finally {loading(false);}
   }
@@ -146,6 +177,9 @@
   $("refresh").addEventListener("click",()=>load(offset));
   previous.addEventListener("click",()=>{if(previousOffset !== null)load(previousOffset);});
   next.addEventListener("click",()=>{if(nextOffset !== null)load(nextOffset);});
+  for (const control of [priorityFilter,priorityOrder]) control.addEventListener("change",()=>{
+    if (pageData !== null) { $("discussion").hidden=true;draw(pageData); }
+  });
   $("close-thread").addEventListener("click",()=>$("discussion").hidden=true);
   load(offset);
 })();

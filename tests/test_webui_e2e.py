@@ -448,9 +448,16 @@ class TestWebUiE2E:
             for index, row in enumerate(rows)
         ]
         board = {"source_origin": "https://git.example", "offset": 0,
-                 "previous_offset": None, "next_offset": None,
-                 "page_scan_count": len(cards), "count": len(cards), "truncated": False,
-                 "columns": [{"state": "open", "count": len(cards), "cards": cards}]}
+                 "previous_offset": None, "next_offset": 7,
+                 "page_scan_count": len(cards), "count": len(cards), "truncated": True,
+                 "columns": [{"state": "open", "count": len(cards),
+                              "cards": [cards[1], cards[0], *cards[2:]]}]}
+        second = {**board, "offset": 7, "previous_offset": 0, "next_offset": None,
+                  "page_scan_count": 1, "count": 1, "truncated": False,
+                  "columns": [{"state": "open", "count": 1, "cards": [
+                      {**cards[0], "number": 8, "priority": "P3", "priority_label_id": 10,
+                       "priority_color": "abcdef"},
+                  ]}]}
         thread = {"thread": {**cards[0], "history": []}}
         setup = """
             const originalFetch = window.fetch.bind(window);
@@ -458,13 +465,14 @@ class TestWebUiE2E:
               const parsed = new URL(url, location.href);
               if (parsed.origin === location.origin) {
                 if (parsed.pathname === "/api/coordination/board")
-                  return Promise.resolve(new Response(JSON.stringify(BOARD)));
+                  return Promise.resolve(new Response(JSON.stringify(
+                    parsed.searchParams.get("offset") === "7" ? SECOND : BOARD)));
                 if (parsed.pathname === "/api/coordination/thread")
                   return Promise.resolve(new Response(JSON.stringify(THREAD)));
               }
               return originalFetch(url, options);
             };
-        """.replace("BOARD", json.dumps(board)).replace("THREAD", json.dumps(thread))
+        """.replace("SECOND", json.dumps(second)).replace("BOARD", json.dumps(board)).replace("THREAD", json.dumps(thread))
         registration = driver.execute_cdp_cmd(
             "Page.addScriptToEvaluateOnNewDocument", {"source": setup},
         )
@@ -476,13 +484,13 @@ class TestWebUiE2E:
                     By.CSS_SELECTOR, "#columns .card",
                 )) == len(cards) else False)
             )
-            p0 = rendered[0].find_element(By.CSS_SELECTOR, ".priority-p0")
+            p0 = rendered[1].find_element(By.CSS_SELECTOR, ".priority-p0")
             assert p0.get_attribute("textContent") == "P0"
             assert p0.value_of_css_property("background-color") in {
                 "rgb(255, 0, 0)", "rgba(255, 0, 0, 1)",
             }
-            assert "Метка #7 · #ff0000" in rendered[0].get_attribute("textContent")
-            assert rendered[1].find_element(
+            assert "Метка #7 · #ff0000" in rendered[1].get_attribute("textContent")
+            assert rendered[0].find_element(
                 By.CSS_SELECTOR, ".priority-assigned",
             ).get_attribute("textContent") == "P1"
             for index, expected in enumerate((
@@ -494,11 +502,57 @@ class TestWebUiE2E:
                 assert not rendered[index].find_elements(
                     By.CSS_SELECTOR, ".priority-p0, .priority-assigned",
                 )
-            rendered[0].click()
+            rendered[1].click()
             priority = wait.until(EC.visibility_of_element_located(
                 (By.CSS_SELECTOR, "#thread-priority .priority-p0"),
             ))
             assert priority.get_attribute("textContent") == "P0"
+
+            from selenium.webdriver.support.ui import Select
+
+            selector = Select(driver.find_element(By.ID, "priority-filter"))
+            selector.select_by_value("P0")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 1
+            assert driver.find_element(By.ID, "priority-count").get_attribute("textContent") == "На странице: 1 из 7"
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
+            selector.select_by_value("legacy")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 1
+            assert "P0 только в заголовке" in driver.find_element(
+                By.CSS_SELECTOR, "#columns .card",
+            ).get_attribute("textContent")
+            selector.select_by_value("uncertain")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 4
+            selector.select_by_value("P3")
+            assert not driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            assert "Нет совпадений на странице" in driver.find_element(
+                By.CSS_SELECTOR, "#columns .empty",
+            ).get_attribute("textContent")
+            assert driver.find_element(By.ID, "next").is_enabled()
+            driver.find_element(By.ID, "next").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-count").get_attribute(
+                "textContent",
+            ) == "На странице: 1 из 1")
+            assert selector.first_selected_option.get_attribute("value") == "P3"
+            assert driver.find_element(
+                By.CSS_SELECTOR, "#columns .priority-assigned",
+            ).get_attribute("textContent") == "P3"
+            driver.find_element(By.ID, "previous").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-count").get_attribute(
+                "textContent",
+            ) == "На странице: 0 из 7")
+            wait.until(lambda d: d.find_element(By.ID, "priority-filter").is_enabled())
+            selector.select_by_value("all")
+            assert len(driver.find_elements(By.CSS_SELECTOR, "#columns .card")) == 7
+            order = Select(driver.find_element(By.ID, "priority-order"))
+            order.select_by_value("priority")
+            ordered = driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            assert ordered[0].find_element(By.CSS_SELECTOR, ".priority-p0")
+            assert ordered[1].find_element(By.CSS_SELECTOR, ".priority-assigned")
+            assert "P0 только в заголовке" in ordered[2].get_attribute("textContent")
+            order.select_by_value("source")
+            assert driver.find_elements(
+                By.CSS_SELECTOR, "#columns .card",
+            )[0].find_element(By.CSS_SELECTOR, ".priority-assigned")
         finally:
             driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {
                 "identifier": registration["identifier"],

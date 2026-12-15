@@ -16,6 +16,9 @@ button.secondary{background:#192435;border-color:#33425a;color:#d3deef}button:di
 .count{display:grid;place-items:center;background:#263346;color:#cdd9ea;border-radius:7px;min-width:24px;height:23px;font-size:12px}
 .cards{display:flex;flex-direction:column;gap:10px;padding:12px}.card{border:1px solid #31425a;background:#1b2637;border-radius:10px;padding:14px;text-align:left;color:#e7effc;width:100%;font-weight:400}
 .card:hover,.card:focus-visible{border-color:#8faee1;background:#25334a}.card-title{display:block;font-size:13px;line-height:1.5;font-weight:650;overflow-wrap:anywhere}.meta{display:block;margin-top:11px;color:#91a7c8;font-size:11px;overflow-wrap:anywhere}.empty{color:#7f90aa;font-size:12px;padding:18px 4px;text-align:center}
+.priority-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 16px;font-size:12px;color:#adbad0}
+.priority-toolbar select{font:inherit;background:#161e2c;color:#f0f4fb;border:1px solid #34435b;border-radius:8px;padding:8px 10px;max-width:100%}
+.priority-toolbar select:disabled{opacity:.6}
 .priority-view{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px;font-size:11px;overflow-wrap:anywhere}
 .priority-p0{display:inline-block;background:#ff0000;color:#000;font-weight:800;border-radius:4px;padding:3px 7px}
 .priority-assigned{display:inline-block;background:#31425a;color:#e8edf6;font-weight:700;border-radius:4px;padding:3px 7px}
