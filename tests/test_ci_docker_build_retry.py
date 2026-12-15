@@ -338,7 +338,7 @@ def test_webui_e2e_remote_mode_exposes_all_browser_tests_without_local_toolchain
     Unit CI already runs under pytest; launching a second pytest inside each
     parallel shard can spend the full 60s budget waiting for interpreter/plugin
     startup on a contended runner, not on test collection. The dedicated E2E
-    job still runs actual pytest collection AND all four browser tests against
+    job still runs actual pytest collection AND all five browser tests against
     the pinned Selenium sidecar (see the adjacent CI contract assertion).
     """
     monkeypatch.setenv("SELENIUM_REMOTE_URL", "http://selenium.invalid:4444/wd/hub")
@@ -359,6 +359,7 @@ def test_webui_e2e_remote_mode_exposes_all_browser_tests_without_local_toolchain
         "test_session_panel_and_file_browser_present",
         "test_xterm_vendor_loaded",
         "test_append_line_system_type_escapes_html",
+        "test_coordination_renders_only_confirmed_priority",
     }
 
 
