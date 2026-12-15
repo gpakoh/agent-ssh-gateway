@@ -19,6 +19,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Import models for autogenerate support
+from app import agent_mail_models  # noqa: E402, F401
 from app.session_store import Base  # noqa: E402
 
 target_metadata = Base.metadata
