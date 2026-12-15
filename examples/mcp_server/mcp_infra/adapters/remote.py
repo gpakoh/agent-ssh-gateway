@@ -23,8 +23,9 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from contextvars import copy_context
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from tool_results import tool_error, tool_success, validate_pagination
@@ -8877,6 +8878,54 @@ async def gitea_push_verified_commit(
     return tool_success(tool, result=result, source="gitea") if receipt_only else result
 
 
+_VerifiedPushWorkerResult = TypeVar("_VerifiedPushWorkerResult")
+
+
+async def _run_verified_push_worker(
+    function: Callable[..., _VerifiedPushWorkerResult],
+    /,
+    *,
+    reconcile_after_dispatch: bool = False,
+    **kwargs: Any,
+) -> tuple[_VerifiedPushWorkerResult, asyncio.CancelledError | None]:
+    """Drain the actual executor worker before the receipt owner can unwind.
+
+    Shield every wait, not just the first one. A task wrapping to_thread can
+    itself be cancelled by shutdown while its synchronous worker continues.
+    Keep the executor future private and preserve the caller's context.
+    This is cooperative in-process fencing, not hard-crash or child-process
+    termination proof.
+    """
+    context = copy_context()
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, lambda: context.run(function, **kwargs)
+    )
+    cancellation: asyncio.CancelledError | None = None
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError as exc:
+            if worker.cancelled():
+                raise
+            cancellation = exc
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                current.uncancel()
+        except Exception:
+            # The worker is complete; retrieve its actual outcome below.
+            break
+    try:
+        value = worker.result()
+    except Exception:
+        if cancellation is not None and not reconcile_after_dispatch:
+            raise cancellation from None
+        raise
+    if cancellation is not None and not reconcile_after_dispatch:
+        # Never advance a cancelled verification into the mutation phase.
+        raise cancellation
+    return value, cancellation
+
+
 async def _gitea_push_verified_commit_impl(
     project: str,
     owner: str,
@@ -8954,20 +9003,20 @@ async def _gitea_push_verified_commit_impl(
                 },
             )
         project_root = info["root"]
-        proof_before = await asyncio.to_thread(
+        proof_before, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,
             expected_head_sha=expected_head_sha,
             allowed_files=allowed,
         )
-        await asyncio.to_thread(
+        await _run_verified_push_worker(
             verify_workspace_via_docker,
             workspace_root=Path(project_root),
             expected_sha=proof_before["head_sha"],
             required_checks=checks,
         )
-        proof_after = await asyncio.to_thread(
+        proof_after, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,
@@ -9145,7 +9194,7 @@ async def _gitea_push_verified_commit_impl(
                 # observed on Gitea never overrides a changed local proof.
                 existing_workspace_code: str | None = None
                 try:
-                    proof_existing = await asyncio.to_thread(
+                    proof_existing, _ = await _run_verified_push_worker(
                         verify_registered_delivery_workspace,
                         project_root=project_root,
                         expected_base_sha=expected_base_sha,
@@ -9273,9 +9322,10 @@ async def _gitea_push_verified_commit_impl(
             mutation_error: BaseException | None = None
             pre_mutation_error: ManagedGitError | None = None
             mutation_dispatched = True
-            push_task = asyncio.create_task(
-                asyncio.to_thread(
+            try:
+                _, mutation_error = await _run_verified_push_worker(
                     push_exact_sha,
+                    reconcile_after_dispatch=True,
                     project_root=project_root,
                     owner=owner,
                     repo=repo,
@@ -9285,22 +9335,6 @@ async def _gitea_push_verified_commit_impl(
                     token=token,
                     git_base=git_base,
                 )
-            )
-            try:
-                await asyncio.shield(push_task)
-            except asyncio.CancelledError as exc:
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    current_task.uncancel()
-                mutation_error = exc
-                try:
-                    await push_task
-                except ManagedGitMutationError as push_exc:
-                    mutation_error = push_exc
-                except ManagedGitError as push_exc:
-                    pre_mutation_error = push_exc
-                except Exception as push_exc:
-                    mutation_error = push_exc
             except ManagedGitMutationError as exc:
                 mutation_error = exc
             except ManagedGitError as exc:
@@ -9429,7 +9463,7 @@ async def _gitea_push_verified_commit_impl(
     # A failed local check must never suggest retrying the already-applied push.
     post_push_workspace_code: str | None = None
     try:
-        proof_published = await asyncio.to_thread(
+        proof_published, _ = await _run_verified_push_worker(
             verify_registered_delivery_workspace,
             project_root=project_root,
             expected_base_sha=expected_base_sha,

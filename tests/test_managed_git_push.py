@@ -2376,3 +2376,87 @@ async def test_keyed_push_unknown_terminal_receipt_is_not_success_or_retry_lease
         "OPERATION_KEY_ALREADY_USED"
     )
     assert pushes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["verification", "transport"])
+async def test_keyed_push_worker_lifetime_survives_repeated_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    import asyncio
+    import threading
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    pushes = 0
+
+    class JournalClient(_FakeGiteaClient):
+        async def get_branch(self, owner: str, repo: str, branch: str) -> dict[str, Any]:
+            return {
+                "name": branch,
+                "protected": False,
+                "commit": {"id": SHA if pushes else "1" * 40},
+            }
+
+    def block() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(timeout=10), "test must release worker"
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    def verify(**_kwargs: Any) -> None:
+        if phase == "verification":
+            block()
+
+    def push(**_kwargs: Any) -> None:
+        nonlocal pushes
+        if phase == "transport":
+            block()
+        pushes += 1
+
+    _install_verified_push_reconciliation_mocks(monkeypatch, tmp_path, JournalClient, push)
+    monkeypatch.setenv("MCP_AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(remote, "_caller_fingerprint", lambda: "caller-a")
+    monkeypatch.setattr(remote, "verify_workspace_via_docker", verify)
+    args = _keyed_push_args()
+    task = asyncio.create_task(remote.gitea_push_verified_commit(**args))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            view = (await remote.gitea_push_verified_commit(**args, receipt_only=True))["result"]
+            assert not task.done()
+            assert view["state"] == ("started" if phase == "verification" else "dispatching")
+            assert view["operation_lock_observation"]["state"] == "held"
+            busy = await remote.gitea_push_verified_commit(**args)
+            assert busy["error"]["code"] == "OPERATION_BUSY"
+        assert not finished.is_set()
+        assert pushes == 0
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        if phase == "verification":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            result = await task
+            assert result["ok"] is True
+            assert result["result"]["outcome"] == "completed_after_ambiguous_response"
+
+    view = (await remote.gitea_push_verified_commit(**args, receipt_only=True))["result"]
+    assert view["state"] == "terminal"
+    assert view["replay_allowed"] is False
+    if phase == "verification":
+        assert view["error_code"] == "CANCELLED_BEFORE_DISPATCH"
+        assert view["mutation_started"] is False
+        assert pushes == 0
+    else:
+        assert view["remote_observed_sha"] == SHA
+        assert pushes == 1
+    duplicate = await remote.gitea_push_verified_commit(**args)
+    assert duplicate["error"]["code"] == "OPERATION_KEY_ALREADY_USED"
