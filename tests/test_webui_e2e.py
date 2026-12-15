@@ -461,14 +461,18 @@ class TestWebUiE2E:
         thread = {"thread": {**cards[0], "history": []}}
         setup = """
             const originalFetch = window.fetch.bind(window);
+            window.heldThreads = null;
             window.fetch = (url, options) => {
               const parsed = new URL(url, location.href);
               if (parsed.origin === location.origin) {
                 if (parsed.pathname === "/api/coordination/board")
                   return Promise.resolve(new Response(JSON.stringify(
                     parsed.searchParams.get("offset") === "7" ? SECOND : BOARD)));
-                if (parsed.pathname === "/api/coordination/thread")
+                if (parsed.pathname === "/api/coordination/thread") {
+                  if (window.heldThreads !== null)
+                    return new Promise(resolve => window.heldThreads.push(resolve));
                   return Promise.resolve(new Response(JSON.stringify(THREAD)));
+                }
               }
               return originalFetch(url, options);
             };
@@ -553,6 +557,44 @@ class TestWebUiE2E:
             assert driver.find_elements(
                 By.CSS_SELECTOR, "#columns .card",
             )[0].find_element(By.CSS_SELECTOR, ".priority-assigned")
+
+            # Explicitly control response order; no timing assumptions about
+            # the upstream server. Only the current view may consume a reply.
+            driver.execute_script("window.heldThreads = [];")
+
+            def finish_thread(index, title, *, failed=False):
+                driver.execute_async_script(
+                    """
+                    const [index, title, failed, done] = arguments;
+                    window.heldThreads[index]({
+                      ok: !failed, status: 502,
+                      json: async () => failed ? {detail:title} :
+                        {thread:{title, history:[]}}
+                    });
+                    requestAnimationFrame(() => requestAnimationFrame(done));
+                    """,
+                    index, title, failed,
+                )
+
+            driver.find_elements(By.CSS_SELECTOR, "#columns .card")[1].click()
+            selector.select_by_value("P1")
+            finish_thread(0, "stale filtered issue")
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
+
+            selector.select_by_value("all")
+            fresh_cards = driver.find_elements(By.CSS_SELECTOR, "#columns .card")
+            fresh_cards[0].click()
+            fresh_cards[1].click()
+            finish_thread(2, "latest selection")
+            finish_thread(1, "stale selection")
+            assert driver.find_element(By.ID, "thread-title").text == "latest selection"
+
+            driver.find_elements(By.CSS_SELECTOR, "#columns .card")[0].click()
+            driver.find_element(By.ID, "refresh").click()
+            wait.until(lambda d: d.find_element(By.ID, "priority-filter").is_enabled())
+            finish_thread(3, "stale failure", failed=True)
+            assert not driver.find_element(By.ID, "error").is_displayed()
+            assert not driver.find_element(By.ID, "discussion").is_displayed()
         finally:
             driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {
                 "identifier": registration["identifier"],

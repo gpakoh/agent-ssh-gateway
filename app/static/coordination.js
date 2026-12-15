@@ -12,6 +12,7 @@
   let previousOffset = null, nextOffset = null;
   let origin = null, project = $("project").value, pageData=null;
   const priorityFilter=$("priority-filter"), priorityOrder=$("priority-order");
+  let threadGeneration=0;
 
   function safeIssueUrl(raw) {
     if (!origin || typeof raw !== "string") return null;
@@ -83,10 +84,18 @@
     previous.disabled=value || previousOffset === null;
     next.disabled=value || nextOffset === null;
   }
+  function invalidateThread() {
+    // A response belongs to the view and selection that requested it.
+    threadGeneration++;
+    $("discussion").hidden=true;
+  }
   async function openThread(number, href) {
-    $("discussion").hidden=true; status.textContent="Загрузка обсуждения…";
+    invalidateThread();
+    const generation=threadGeneration;
+    error.hidden=true;status.textContent="Загрузка обсуждения…";
     try {
       const data = await json("/api/coordination/thread?"+new URLSearchParams({project,issue_number:String(number)}));
+      if (generation !== threadGeneration) return;
       const thread = data.thread;
       $("thread-title").textContent=thread.title || ("Issue #"+number);
       $("thread-priority").replaceChildren(priorityView(thread));
@@ -102,7 +111,10 @@
       link.hidden=!valid;if(valid)link.href=valid;else link.removeAttribute("href");
       $("discussion").hidden=false;$("discussion").scrollIntoView({behavior:"smooth",block:"start"});
       status.textContent="";
-    } catch (e) {status.textContent="";fail("Не удалось открыть обсуждение: "+e.message);}
+    } catch (e) {
+      if (generation !== threadGeneration) return;
+      status.textContent="";fail("Не удалось открыть обсуждение: "+e.message);
+    }
   }
   function priorityMatches(card, filter) {
     if (filter === "all") return true;
@@ -157,7 +169,7 @@
   }
   async function load(targetOffset=offset) {
     pageData=null;columns.replaceChildren();$("priority-count").textContent="";
-    error.hidden=true;$("discussion").hidden=true;loading(true);status.textContent="Чтение Gitea…";
+    invalidateThread();error.hidden=true;loading(true);status.textContent="Чтение Gitea…";
     project=$("project").value.trim();
     try {
       const data=await json("/api/coordination/board?"+new URLSearchParams({
@@ -178,8 +190,8 @@
   previous.addEventListener("click",()=>{if(previousOffset !== null)load(previousOffset);});
   next.addEventListener("click",()=>{if(nextOffset !== null)load(nextOffset);});
   for (const control of [priorityFilter,priorityOrder]) control.addEventListener("change",()=>{
-    if (pageData !== null) { $("discussion").hidden=true;draw(pageData); }
+    if (pageData !== null) { invalidateThread();draw(pageData); }
   });
-  $("close-thread").addEventListener("click",()=>$("discussion").hidden=true);
+  $("close-thread").addEventListener("click",invalidateThread);
   load(offset);
 })();
