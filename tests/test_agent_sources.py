@@ -85,6 +85,83 @@ def test_publishes_exact_commit_for_arbitrary_project_ignoring_dirty_tree(tmp_pa
     assert (clone / "payload.txt").read_text(encoding="utf-8") == "committed\n"
 
 
+def test_exact_bundle_reuse_avoids_another_snapshot_and_full_git_proof(
+    tmp_path, monkeypatch
+):
+    repo, sha = _repo(tmp_path)
+    monkeypatch.setenv("MCP_AGENT_SOURCE_ROOT", str(tmp_path / "sources"))
+    monkeypatch.setattr(agent_sources, "get_registry", lambda: _Registry(repo))
+    first = ensure_managed_source_bundle("nod", sha)
+    assert first is not None
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("warm exact bundle was copied and verified again")
+
+    monkeypatch.setattr(agent_sources, "capture_private_snapshot", unexpected_snapshot)
+    repeated = ensure_managed_source_bundle("nod", sha)
+    assert repeated == first
+    assert capture_bundle_digest(first.path) == first.sha256
+
+
+def test_bundle_proof_cache_revalidates_changed_bytes_and_rejects_corruption(
+    tmp_path, monkeypatch
+):
+    repo, sha = _repo(tmp_path)
+    bundle = tmp_path / "source.bundle"
+    _git(repo, "bundle", "create", "--version=2", str(bundle), "HEAD")
+    first = agent_sources.bind_publication_bytes(bundle, sha)
+    variant = tmp_path / "variant.bundle"
+    _git(repo, "bundle", "create", "--version=3", str(variant), "HEAD")
+    bundle.write_bytes(variant.read_bytes())
+    original_snapshot = agent_sources.capture_private_snapshot
+    snapshots = []
+
+    def observe_snapshot(path, *args, **kwargs):
+        snapshots.append(path)
+        return original_snapshot(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent_sources, "capture_private_snapshot", observe_snapshot)
+    replacement = agent_sources.bind_publication_bytes(bundle, sha)
+    assert replacement.sha256 != first.sha256
+    assert replacement.sha256 == capture_bundle_digest(bundle)
+    assert snapshots == [bundle]
+    assert agent_sources.bind_publication_bytes(bundle, sha) == replacement
+    assert snapshots == [bundle]
+
+    bundle.write_bytes(b"not a Git bundle")
+    with pytest.raises(ManagedSourceBundleError):
+        agent_sources.bind_publication_bytes(bundle, sha)
+    assert snapshots == [bundle, bundle]
+
+
+def test_bundle_proof_cache_is_bounded_and_scoped_to_publication(tmp_path, monkeypatch):
+    from collections import OrderedDict
+
+    repo, sha = _repo(tmp_path)
+    first = tmp_path / "first.bundle"
+    second = tmp_path / "second.bundle"
+    _git(repo, "bundle", "create", str(first), "HEAD")
+    second.write_bytes(first.read_bytes())
+    monkeypatch.setattr(agent_sources, "_BUNDLE_PROOF_CACHE_MAX", 1)
+    monkeypatch.setattr(agent_sources, "_PROVEN_BUNDLE_DIGESTS", OrderedDict())
+    original_snapshot = agent_sources.capture_private_snapshot
+    snapshots = []
+
+    def observe_snapshot(path, *args, **kwargs):
+        snapshots.append(path)
+        return original_snapshot(path, *args, **kwargs)
+
+    monkeypatch.setattr(agent_sources, "capture_private_snapshot", observe_snapshot)
+    first_proof = agent_sources.bind_publication_bytes(first, sha)
+    second_proof = agent_sources.bind_publication_bytes(second, sha)
+    assert first_proof.sha256 == second_proof.sha256
+    assert snapshots == [first, second]
+    assert len(agent_sources._PROVEN_BUNDLE_DIGESTS) == 1
+    assert agent_sources.bind_publication_bytes(first, sha) == first_proof
+    assert snapshots == [first, second, first]
+    assert len(agent_sources._PROVEN_BUNDLE_DIGESTS) == 1
+
+
 def test_dirty_review_snapshot_captures_tracked_state_without_mutating_source(
     tmp_path, monkeypatch
 ):
