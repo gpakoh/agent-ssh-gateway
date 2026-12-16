@@ -210,6 +210,16 @@ class TestLiveServerToolSurface:
             schema = tools[name].parameters or {}
             assert sorted(required) == sorted(schema.get("required", []))
 
+    def test_exact_base_create_schema_keeps_legacy_call_compatible(self, live_server: Any) -> None:
+        tools = {t.name: t for t in live_server.mcp._tool_manager.list_tools()}
+        schema = tools["git_create_branch"].parameters
+        assert set(schema["required"]) == {"project", "branch"}
+        assert set(schema["properties"]) == {
+            "project", "branch", "base_branch", "expected_base_head",
+            "expected_current_branch", "expected_current_head",
+            "expected_status_sha256", "expected_index_sha256",
+        }
+
     def test_manifest_reports_guarded_tools_and_matches_tools_list(
         self, live_server: Any
     ) -> None:

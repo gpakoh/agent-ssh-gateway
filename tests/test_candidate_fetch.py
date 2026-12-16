@@ -144,6 +144,68 @@ def assert_preserved(m):
     assert run(m.root, "for-each-ref", "refs/mcp-fetch") == ""
 
 
+@pytest.mark.parametrize("stale_base", [False, True])
+def test_exact_base_branch_reuses_real_managed_candidate(managed, monkeypatch, stale_base):
+    import mcp_client_tools as tools
+
+    m = managed
+    assert fetch(m)["ok"]
+    if stale_base:
+        commit(m.upstream, "newer.txt", "advanced default\n")
+    registry_before = m.metadata_path.read_bytes()
+    origin_before = (m.root / ".git/config").read_bytes()
+    original_head = m.head
+    monkeypatch.setattr(tools, "_resolve_project", lambda project: m.root)
+
+    class Client:
+        def execute_project_script(self, project, script, timeout_s=30):
+            assert project == m.project
+            result = subprocess.run(
+                ["sh"], input=script, cwd=m.root, capture_output=True,
+                text=True, check=False, timeout=timeout_s,
+            )
+            return {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+    client = Client()
+    state = tools._project_git_state(m.root)
+    result = tools.git_create_branch(
+        client, m.project, "fix/separate-delivery",
+        base_branch="main", expected_base_head=m.target,
+        expected_current_branch=m.feature, expected_current_head=original_head,
+        expected_status_sha256=state["status_sha256"],
+        expected_index_sha256=state["index_sha256"],
+    )
+    if stale_base:
+        assert result["error"]["code"] == "HEAD_MISMATCH", result
+        assert result["error"]["details"]["mutation_occurred"] is False
+        assert run(m.root, "branch", "--list", "fix/separate-delivery") == ""
+        assert_preserved(m)
+    else:
+        assert result.get("outcome") == "passed", result
+        assert run(m.root, "rev-parse", "HEAD") == m.target
+        assert run(m.root, "branch", "--show-current") == "fix/separate-delivery"
+        assert run(m.root, "rev-parse", f"refs/heads/{m.feature}") == original_head
+        assert not (m.root / "feature.txt").exists()
+        separate_head = commit(m.root, "independent.txt", "separate scope\n")
+        from examples.mcp_server.verified_workspace import verify_registered_delivery_workspace
+        proof = verify_registered_delivery_workspace(
+            project_root=m.root, expected_base_sha=m.target,
+            expected_head_sha=separate_head, allowed_files=["independent.txt"],
+        )
+        assert proof["changed_files"] == ["independent.txt"]
+        state = tools._project_git_state(m.root)
+        restored = tools.git_switch_existing_branch(
+            client, m.project, m.feature, "fix/separate-delivery",
+            separate_head, original_head, state["status_sha256"], state["index_sha256"],
+        )
+        assert restored.get("outcome") == "passed", restored
+        assert run(m.root, "rev-parse", "refs/heads/fix/separate-delivery") == separate_head
+        assert_preserved(m)
+    assert m.metadata_path.read_bytes() == registry_before
+    assert (m.root / ".git/config").read_bytes() == origin_before
+    assert m.published == [m.target]
+
+
 def test_import_exact_main_preserves_existing_feature_and_origin(managed):
     m = managed
     config = (m.root / ".git/config").read_bytes()

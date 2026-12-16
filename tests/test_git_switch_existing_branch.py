@@ -203,3 +203,120 @@ def test_invalid_hash_rejected_locally(tmp_path: Path, monkeypatch):
         _switch(client, root, expected_index_sha256="nope")
     assert not client.scripts
     assert _git(root, "rev-parse", "HEAD") == master
+
+
+@pytest.fixture
+def exact_base_candidate(tmp_path: Path, monkeypatch):
+    from contextlib import nullcontext
+
+    from examples.mcp_server import candidate_clone, candidate_fetch
+
+    root, master, feature = _repo(tmp_path)
+    _git(root, "switch", "feature/review")
+    _git(root, "update-ref", "refs/remotes/origin/master", master)
+    monkeypatch.setattr(tools, "_resolve_project", lambda _project: root)
+    monkeypatch.setenv("GITEA_TOKEN", "test-token")
+    identity = {
+        "source_project": "source",
+        "source_root": tmp_path / "source",
+        "feature_branch": "feature/review",
+    }
+    monkeypatch.setattr(candidate_fetch, "_identity", lambda *args: identity)
+    monkeypatch.setattr(candidate_clone, "_lineage_lock", lambda *args: nullcontext())
+
+    def remote_lease(source, branch, base, expected, token):
+        assert (source, branch, base, expected, token) == (
+            identity["source_root"], "feature/review", "master", master, "test-token"
+        )
+        return ("owner", "repo", None, master)
+
+    monkeypatch.setattr(candidate_fetch, "_remote_lease", remote_lease)
+    return root, master, feature
+
+
+def _create_at_base(client: Client, root: Path, master: str, **overrides):
+    state = tools._project_git_state(root)
+    values = {
+        "project": "demo",
+        "branch": "feature/independent",
+        "base_branch": "master",
+        "expected_base_head": master,
+        "expected_current_branch": state["branch"],
+        "expected_current_head": state["head"],
+        "expected_status_sha256": state["status_sha256"],
+        "expected_index_sha256": state["index_sha256"],
+    }
+    values.update(overrides)
+    return tools.git_create_branch(client, **values)
+
+
+def test_create_from_exact_base_preserves_unpublished_feature_and_switch_back(exact_base_candidate):
+    root, master, feature = exact_base_candidate
+    client = Client(root)
+    result = _create_at_base(client, root, master)
+    assert result["outcome"] == "passed", result
+    assert result["new_head"] == master
+    assert _git(root, "branch", "--show-current") == "feature/independent"
+    assert _git(root, "rev-parse", "refs/heads/feature/review") == feature
+    assert _git(root, "rev-parse", "refs/remotes/origin/master") == master
+    assert (root / "app.py").read_text() == "value = 1\n"
+    result = _switch(client, root, branch="feature/review")
+    assert result["outcome"] == "passed", result
+    assert _git(root, "rev-parse", "HEAD") == feature
+    assert _git(root, "rev-parse", "refs/heads/feature/independent") == master
+    assert (root / "app.py").read_text() == "value = 2\n"
+
+
+@pytest.mark.parametrize("kind", ["existing", "dirty", "stale", "tracking", "symbolic", "untrusted"])
+def test_create_at_base_fails_closed(exact_base_candidate, monkeypatch, kind):
+    from examples.mcp_server import candidate_fetch
+
+    root, master, feature = exact_base_candidate
+    client = Client(root)
+    overrides = {}
+    if kind == "existing":
+        _git(root, "branch", "feature/independent", feature)
+    elif kind == "dirty":
+        (root / "app.py").write_text("keep my work\n")
+    elif kind == "stale":
+        overrides["expected_index_sha256"] = "a" * 64
+    elif kind == "tracking":
+        _git(root, "update-ref", "refs/remotes/origin/master", feature)
+    elif kind == "symbolic":
+        _git(root, "symbolic-ref", "refs/remotes/origin/master", "refs/heads/master")
+    else:
+        def reject(*args):
+            raise candidate_fetch.FetchRefError("GIT_REMOTE_NOT_ALLOWED")
+
+        monkeypatch.setattr(candidate_fetch, "_remote_lease", reject)
+    result = _create_at_base(client, root, master, **overrides)
+    assert result["ok"] is False, result
+    assert result["error"]["details"]["mutation_occurred"] is False
+    assert _git(root, "rev-parse", "HEAD") == feature
+    assert _git(root, "branch", "--show-current") == "feature/review"
+    if kind == "existing":
+        assert _git(root, "rev-parse", "refs/heads/feature/independent") == feature
+    else:
+        assert "feature/independent" not in _git(root, "branch", "--list")
+    if kind == "dirty":
+        assert (root / "app.py").read_text() == "keep my work\n"
+
+
+def test_create_at_base_ref_race_preserves_source(exact_base_candidate):
+    root, master, feature = exact_base_candidate
+    client = Client(root)
+    client.before_switch = lambda: _git(root, "update-ref", "refs/remotes/origin/master", feature)
+    result = _create_at_base(client, root, master)
+    assert result["error"]["code"] == "WORKSPACE_CONTENDED", result
+    assert result["error"]["details"]["mutation_occurred"] is False
+    assert _git(root, "rev-parse", "HEAD") == feature
+    assert "feature/independent" not in _git(root, "branch", "--list")
+
+
+def test_create_at_base_rejects_partial_lease(exact_base_candidate):
+    root, _master, feature = exact_base_candidate
+    client = Client(root)
+    with pytest.raises(ValueError, match="INVALID_INPUT"):
+        tools.git_create_branch(client, "demo", "feature/independent", base_branch="master")
+    assert not client.scripts
+    assert _git(root, "rev-parse", "HEAD") == feature

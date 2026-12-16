@@ -1904,6 +1904,54 @@ def test_candidate_cleanup_removes_delivered_candidate_without_archive_ref(
     assert not clone_root.exists()
 
 
+@pytest.mark.parametrize("extra_delivered", [False, True])
+def test_candidate_cleanup_preserves_independent_local_branch(
+    registry_fixture, monkeypatch: pytest.MonkeyPatch, extra_delivered: bool,
+) -> None:
+    from examples.mcp_server import candidate_clone as module
+
+    workspace, _source, config_dir, journal_root, base = registry_fixture
+    branch = "candidate/cleanup-original"
+    extra = "candidate/cleanup-independent"
+    archive = "archive/candidate-cleanup-original"
+    receipt = prepare_candidate_clone(
+        "source-project", branch, base,
+        config_dir=config_dir, journal_root=journal_root,
+    )
+    root = workspace / ".mcp-candidate-clones" / receipt.project_id
+    _git(root, "switch", "-c", extra)
+    extra_head = _commit(root, "independent local change")
+    _git(root, "switch", branch)
+    if extra_delivered:
+        _git(root, "merge", "--ff-only", extra)
+    head = _git(root, "rev-parse", "HEAD")
+    _mock_cleanup_remote_probe(
+        monkeypatch, module, preserved_ref=archive, head=head,
+        delivery_branch=branch, delivery="absent",
+    )
+    registry_before = (config_dir / "projects.yaml").read_bytes()
+    if extra_delivered:
+        result = candidate_cleanup(
+            receipt.project_id, head, branch, "source-project", archive,
+            config_dir=config_dir, journal_root=journal_root,
+            reference_guard=_idle_guard,
+        )
+        assert result.directory_removed
+        assert not root.exists()
+    else:
+        with pytest.raises(CandidateCloneError) as exc:
+            candidate_cleanup(
+                receipt.project_id, head, branch, "source-project", archive,
+                config_dir=config_dir, journal_root=journal_root,
+                reference_guard=_idle_guard,
+            )
+        assert exc.value.code == "WORKSPACE_CONTENDED"
+        assert _git(root, "rev-parse", f"refs/heads/{extra}") == extra_head
+        assert _git(root, "rev-parse", "HEAD") == head
+        assert (config_dir / "projects.yaml").read_bytes() == registry_before
+        assert not module._cleanup_tombstone_path(journal_root, receipt.project_id)[0].exists()
+
+
 def test_candidate_cleanup_ignores_independent_sibling_candidate(
     registry_fixture,
     monkeypatch: pytest.MonkeyPatch,
