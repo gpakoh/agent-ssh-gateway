@@ -14,6 +14,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.fastmcp import FastMCP
 from pydantic import ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.engine.url import make_url
@@ -23,6 +24,7 @@ from app.agent_mail import MailActor, MailConflict, MailDenied, MailStore, SendM
 from app.agent_mail_models import Mailbox, MailboxGrant, MailMessage
 from examples.mcp_client_remote.fleet.postgres_client import PostgresClient, QueryIsolationError
 from examples.mcp_server.mail_identity import mail_actor_for_request
+from examples.mcp_server.mail_tools import MAIL_TOOLS, register_mail_tools
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
 from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
 
@@ -147,6 +149,9 @@ async def test_scope_and_reply_denials(mail_db):
         await store.send(C, request("foreign", recipient=A.project, reply_to=first.id))
     with pytest.raises(MailDenied):
         await store.send(B, request("wrong", recipient=C.project, reply_to=first.id))
+    reply_request = request("accepted-reply", recipient=A.project, reply_to=first.id)
+    reply = await store.send(B, reply_request)
+    assert await store.send(B, reply_request) == reply
     async with mail_db.begin() as session:
         grant = await session.get(MailboxGrant, (B.project, B.principal))
         grant.can_read = False
@@ -154,6 +159,8 @@ async def test_scope_and_reply_denials(mail_db):
         await store.inbox(B)
     with pytest.raises(MailDenied):
         await store.send(B, request("read-oracle", recipient=A.project, reply_to=first.id))
+    with pytest.raises(MailDenied):
+        await store.send(B, reply_request)
 
 
 @pytest.mark.asyncio
@@ -304,11 +311,56 @@ async def test_authenticated_project_mail_round_trip(mail_db, tmp_path):
     assert reply.thread_id == first.thread_id
     assert await reopened.inbox(await resolve(A.project, A.project, "mcp:mail:read")) == [reply]
 
+    # Exercise actual MCP tool registration and dispatch, not only store calls.
+    # No listener is started and no production toolset is modified.
+    mcp = FastMCP("mail-contract-test")
+    await register_mail_tools(mcp, reopened, token_store)
+    assert {tool.name for tool in await mcp.list_tools()} == MAIL_TOOLS
+
+    async def invoke(project, credential_project, tool, **fields):
+        access = await provider.load_access_token(credentials[credential_project])
+        assert access is not None
+        reset = auth_context_var.set(AuthenticatedUser(auth_info=access))
+        try:
+            result = await mcp.call_tool(tool, {"request": {"project": project, **fields}})
+            assert result.structuredContent is not None
+            return result
+        finally:
+            auth_context_var.reset(reset)
+
+    message = request("mcp-request", body="MCP private text").model_dump()
+    denied = await invoke(B.project, A.project, "mail_send", message=message)
+    assert denied.isError
+    sent = await invoke(A.project, A.project, "mail_send", message=message)
+    assert not sent.isError
+    mid = sent.structuredContent["result"]["id"]
+    replay = await invoke(A.project, A.project, "mail_send", message=message)
+    assert replay.structuredContent["result"]["id"] == mid
+    assert "body" not in sent.structuredContent["result"]
+    page = await invoke(B.project, B.project, "mail_inbox", after_sequence=first.sequence)
+    assert page.structuredContent["result"]["messages"][0]["id"] == mid
+    assert "body" not in page.structuredContent["result"]["messages"][0]
+    summary = await invoke(B.project, B.project, "mail_summary")
+    assert summary.structuredContent["result"]["unread"] == 1
+    opened = await invoke(B.project, B.project, "mail_open", message_id=mid)
+    assert opened.structuredContent["result"]["body"] == "MCP private text"
+    assert opened.structuredContent["result"]["read_at"] is None
+    ack = await invoke(B.project, B.project, "mail_ack", message_id=mid)
+    assert ack.structuredContent["result"]["ack_at"] is not None
+    reply_message = request(
+        "mcp-reply", recipient=A.project, reply_to=mid, body="MCP reply",
+    ).model_dump()
+    sent_reply = await invoke(B.project, B.project, "mail_reply", message=reply_message)
+    assert not sent_reply.isError
+    assert sent_reply.structuredContent["result"]["thread_id"] == mid
+
     # Revoke the durable credential while the provider still has it cached.
     entry = token_store.find_by_hash(hash_token(credentials[B.project]))
     assert entry is not None and token_store.revoke(entry.id) is not None
     with pytest.raises(MailDenied):
         await resolve(B.project, B.project, "mcp:mail:read")
+    denied = await invoke(B.project, B.project, "mail_summary")
+    assert denied.isError and denied.structuredContent["error"]["code"] == "POLICY_DENIED"
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,8 @@ def mail_principal_from_token_hash(token_hash: str) -> str:
 
 
 async def mail_actor_for_request(
-    project: str, *, scope: MailScope, token_store: TokenStore
+    project: str, *, scope: MailScope, token_store: TokenStore,
+    also_require_read: bool = False,
 ) -> MailActor:
     """Resolve an exact, explicitly provisioned static mail credential.
 
@@ -47,13 +48,14 @@ async def mail_actor_for_request(
     """
     if scope not in ("mcp:mail:read", "mcp:mail:send"):
         raise MailDenied("Mail access denied")
+    required = {scope, "mcp:mail:read"} if also_require_read else {scope}
     try:
         access = get_access_token()
         if (
             access is None
             or not access.token
             or access.client_id != "mcp_static"
-            or scope not in access.scopes
+            or not required.issubset(access.scopes)
         ):
             raise MailDenied("Mail access denied")
         token_hash = hash_token(access.token)
@@ -72,7 +74,7 @@ async def mail_actor_for_request(
             or not isinstance(entry.scopes, list)
             or not all(isinstance(item, str) for item in entry.scopes)
             or not set(entry.scopes).issubset({"mcp:mail:read", "mcp:mail:send"})
-            or scope not in entry.scopes
+            or not required.issubset(entry.scopes)
             or not set(access.scopes).issubset({"mcp:mail:read", "mcp:mail:send"})
             or (expiry is not None and expiry <= now)
             or (access.expires_at is not None and access.expires_at <= now)

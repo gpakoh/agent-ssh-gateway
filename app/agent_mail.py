@@ -116,6 +116,9 @@ class MailStore:
             )
             boxes = {row.project: row for row in result.scalars()}
             await self._authorize(session, actor, send=True)
+            if request.reply_to is not None:
+                # A replay must not bypass a newly revoked read grant.
+                await self._authorize(session, actor)
             if set(boxes) != {actor.project, request.recipient}:
                 raise MailDenied("Mailbox access denied")
 
@@ -141,8 +144,6 @@ class MailStore:
             message_id = uuid4().hex
             thread_id = message_id
             if request.reply_to is not None:
-                # Authorize reading before even looking up the parent.
-                await self._authorize(session, actor)
                 parent = await session.get(MailMessage, request.reply_to)
                 if (
                     parent is None

@@ -40,6 +40,32 @@ Denied, timed out and unavailable summaries must not be presented as zero.
 Future Gitea response enrichment must be best-effort, bounded, scoped to the
 actual registered project, and preserve the original tool contract.
 
+## Explicit mail toolset qualification
+
+`examples/mcp_server/mail_tools.py` registers six actual FastMCP tools on
+an explicitly supplied empty toolset: mail_inbox, mail_open, mail_send,
+mail_reply, mail_ack, mail_summary. It is not invoked by production startup
+and does not create a service, listener, token or DB pool. Typed bounded
+requests contain the requested project, not the principal. Identity and
+the explicit DB grant are checked on each operation. Replies check both
+SDK and durable scopes in one identity observation; the DB read grant
+must hold even for an idempotent reply replay. Inbox pages contain metadata
+only (max 50), next_sequence and page_full; bodies require explicit open.
+Read/ack remains separate. Domain errors are sanitized MCP isError results;
+unexpected write failure is an unknown outcome, not proof of no mutation.
+Use the same request key for send/reply reconciliation, inspect message
+receipts for ack. No automatic retries or task acceptance.
+
+Native Fleet PostgreSQL coverage includes real FastMCP registration and
+call_tool on an isolated in-process instance using the actual provider,
+SDK auth context and two explicit fixture grants: send, duplicate, inbox,
+open, summary, ack, reply, impersonation denial and revoked token denial.
+This is protocol-handler integration, not an HTTP/public MCP acceptance.
+Production exposure still requires a dedicated route with strict credential
+resolution, independent static fleet allowlist separation, operator-managed
+SQL isolation and provisioning; do not attach these handlers to the public
+general-purpose registry by default.
+
 ## Remaining exposure gates
 
 Do not issue mail-agent credentials or add mail scopes to ordinary OAuth
@@ -72,5 +98,5 @@ Local tests use synthetic durable token records and actual provider/SDK
 auth context, including cached-token revocation and mixed-scope rejection.
 Native Fleet PostgreSQL tests exercise the summary/open behavior and the
 complete authenticated two-project request/reply/ack flow with explicit
-fixture grants; no skipped tests accepted in that job. This is a backend
-integration test, not a live MCP tools/call or production pilot.
+fixture grants; no skipped tests accepted in that job. This is an isolated MCP dispatcher/backend
+integration test, not a live HTTP MCP tools/call or production pilot.
