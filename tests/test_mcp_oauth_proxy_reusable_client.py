@@ -192,6 +192,50 @@ def test_shared_client_closed_once_at_shutdown(srv):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "audit", "enforce"])
+@pytest.mark.parametrize("scopes", [
+    ["mcp:mail:read"],
+    ["mcp:mail:send", "mcp:admin", "mcp:postgres", "mcp:repo", "mcp:docker"],
+    ["mcp:mail:future"],
+])
+async def test_reserved_mail_credentials_never_reach_proxy_upstream(srv, monkeypatch, mode, scopes):
+    from mcp.server.auth.provider import AccessToken
+
+    monkeypatch.setattr(srv, "MCP_SCOPE_ENFORCEMENT", mode)
+
+    async def lookup(token):
+        assert token == "faketoken"
+        return AccessToken(token=token, client_id="mcp_static", scopes=scopes)
+
+    monkeypatch.setattr(srv._mcp_mod._auth_provider, "load_access_token", lookup)
+    client = _FakeClient()
+    # A regression must produce an observable upstream call, not fail
+    # because the fake has no response available.
+    client.responses = [_FakeResp(200, {}, b"unexpected upstream") for _ in range(10)]
+    monkeypatch.setattr(srv, "_UPSTREAM_CLIENT", client)
+    app = srv.create_proxy_app()
+    for method, path, body in (
+        ("POST", "/mcp", b'{"method":"tools/call","params":{"name":"execute_argv"}}'),
+        ("POST", "/", b'[{"method":"tools/call","params":{"name":"postgres_select"}}]'),
+        ("POST", "/mcp/postgres", b'{}'),
+        ("POST", "/mcp/gitea", b'{}'),
+        ("POST", "/mcp/docker", b'{}'),
+        ("POST", "/mcp/github", b'{}'),
+        ("POST", "/mcp/context7", b'{}'),
+        ("GET", "/mcp", b""),
+        ("DELETE", "/mcp", b""),
+        ("POST", "/mcp", b"malformed"),
+    ):
+        result = await _drive(app, method, path, body)
+        assert result.status == 403
+        assert b"mail_scope" in result.body_buf
+        assert b"faketoken" not in result.body_buf
+    assert client.send_timeouts == []
+    assert client.request_timeouts == []
+    assert len(client.responses) == 10
+
+
+@pytest.mark.asyncio
 async def test_many_requests_share_one_client_and_only_resp_closed(srv, monkeypatch):
     """Across many proxy requests the same shared client is used and never
     closed by an individual request; only the upstream Response is released."""

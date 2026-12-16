@@ -370,11 +370,18 @@ async def _get_token_scopes(auth_token: str | None) -> list[str]:
 
 async def _check_tool_scope(request: Request, path: str, body: bytes) -> JSONResponse | None:
     """Check scope enforcement for a request. Returns blocking response or None."""
-    if MCP_SCOPE_ENFORCEMENT == "off":
-        return None
-
     auth_token = getattr(request.state, "auth_token", None)
     token_scopes = await _get_token_scopes(auth_token)
+
+    # Reserved mail credentials are not yet exposed to any forwarded route.
+    # This boundary must run before the optional global scope policy, and
+    # must not depend on parsing a tools/call body (batch, malformed, SSE
+    # and future fleet paths must not bypass it).
+    if any(scope.startswith("mcp:mail:") for scope in token_scopes):
+        return JSONResponse({"error": "mail_scope_denied"}, status_code=403)
+
+    if MCP_SCOPE_ENFORCEMENT == "off":
+        return None
 
     # Fleet route check
     allowed, scope = check_fleet_route(path, token_scopes)
