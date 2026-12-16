@@ -558,6 +558,94 @@ async def test_mail_runtime_actual_roles_and_pool_lifecycle(mail_db, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_operator_role_preparation_exact_acl_and_atomic_refusal(mail_db):
+    from scripts.prepare_agent_mail_roles import (
+        READER,
+        WRITER,
+        RolePreparationError,
+        prepare_roles,
+    )
+
+    raw = make_url(os.environ["FLEET_TEST_PG_DSN"]).set(drivername="postgresql")
+    assert raw.database == "fleet_test"
+    async with mail_db() as session:
+        schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
+    assert schema.startswith("mail_test_")
+    admin = await asyncpg.connect(raw.render_as_string(hide_password=False))
+    created = False
+
+    async def role_count():
+        return await admin.fetchval(
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname=ANY($1::name[])",
+            [READER, WRITER],
+        )
+
+    try:
+        # Never adopt or clean up pre-existing names in even the disposable DB.
+        assert await role_count() == 0
+        await admin.execute(f'CREATE TABLE "{schema}".alembic_version (version_num text)')
+        await admin.execute(f'CREATE TABLE "{schema}".fleet_worker_pool (pool text, capacity integer)')
+        await admin.execute(f'CREATE TABLE "{schema}".private_probe (payload text)')
+        await admin.execute(f"""INSERT INTO "{schema}".alembic_version VALUES ('007_agent_mail')""")
+        await admin.execute(f"""INSERT INTO "{schema}".fleet_worker_pool VALUES ('fixture', 2)""")
+        with pytest.raises(RolePreparationError, match="Mail data already exists"):
+            await prepare_roles(admin, schema=schema)
+        assert await role_count() == 0
+
+        # Remove only this test's synthetic fixture rows.
+        async with admin.transaction():
+            await admin.execute(f'DELETE FROM "{schema}".agent_mailbox_grants')
+            await admin.execute(f'DELETE FROM "{schema}".agent_mailboxes')
+        await admin.execute(f'GRANT SELECT(payload) ON "{schema}".private_probe TO PUBLIC')
+        with pytest.raises(RolePreparationError, match="Unexpected effective column privilege"):
+            await prepare_roles(admin, schema=schema)
+        # Both role creations and their grants must roll back together.
+        assert await role_count() == 0
+        await admin.execute(f'REVOKE SELECT(payload) ON "{schema}".private_probe FROM PUBLIC')
+        await prepare_roles(admin, schema=schema)
+        created = True
+        assert await role_count() == 2
+        roles = await admin.fetch(
+            """SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit,
+                      rolreplication, rolbypassrls FROM pg_catalog.pg_roles
+               WHERE rolname=ANY($1::name[])""", [READER, WRITER],
+        )
+        assert len(roles) == 2 and all(not any(row.values()) for row in roles)
+        async with admin.transaction():
+            await admin.execute(f"SET LOCAL ROLE {READER}")
+            assert await admin.fetchval(f'SELECT version_num FROM "{schema}".alembic_version') == "007_agent_mail"
+            assert await admin.fetchval(f'SELECT capacity FROM "{schema}".fleet_worker_pool') == 2
+            for table in ("agent_mail_messages", "agent_mailbox_grants", "private_probe"):
+                with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                    async with admin.transaction():
+                        await admin.fetch(f'SELECT * FROM "{schema}".{table}')
+        async with admin.transaction():
+            await admin.execute(f"SET LOCAL ROLE {WRITER}")
+            assert await admin.fetchval(f'SELECT count(*) FROM "{schema}".agent_mail_messages') == 0
+            for statement in (
+                f'SELECT * FROM "{schema}".fleet_worker_pool',
+                f'UPDATE "{schema}".agent_mail_messages SET body=\'forbidden\'',
+                f'DELETE FROM "{schema}".agent_mail_messages',
+                f'INSERT INTO "{schema}".agent_mailbox_grants(project,principal) VALUES (\'x\',\'y\')',
+            ):
+                with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                    async with admin.transaction():
+                        await admin.execute(statement)
+        with pytest.raises(RolePreparationError, match="Role already exists"):
+            await prepare_roles(admin, schema=schema)
+        assert await role_count() == 2
+    finally:
+        try:
+            if created:
+                async with admin.transaction():
+                    for role in (READER, WRITER):
+                        await admin.execute(f"DROP OWNED BY {role}")
+                        await admin.execute(f"DROP ROLE {role}")
+        finally:
+            await admin.close()
+
+
+@pytest.mark.asyncio
 async def test_generic_sql_login_cannot_read_private_mail(mail_db):
     # All credentials/data here are generated for the disposable Fleet CI DB.
     # No production URL, role or table is modified.

@@ -51,6 +51,44 @@ Until those gates are met, keep real Mail inactive. Do not roll back to
 legacy generic SQL once private mail exists; preserve the restricted
 credential/disable generic access during recovery.
 
+## Operator role preparation (before any login or private data)
+
+The reviewed operator-only script `scripts/prepare_agent_mail_roles.py --prepare`
+uses a dedicated locally supplied MCP_MAIL_PROVISION_ADMIN_DSN, never an
+MCP argument or a runtime owner fallback. It prepares two fresh **NOLOGIN**
+roles, gateway_query_reader_v1 and gateway_mail_writer_v1, in the existing
+gateway database. It never sets passwords, activates LOGIN, changes
+docker/.env, or edits pre-existing roles. Do not invoke via generic SQL
+or unreviewed host execution. A lost result or existing name requires
+read-only reconciliation, not automatic retry or role deletion.
+
+The reader allowlist is intentionally narrow: public.alembic_version
+and public.fleet_worker_pool, whose live columns were reviewed. Tables
+containing event payloads, outcomes, sessions, webhooks, audit data and
+mail are excluded. This may restrict formerly permitted diagnostics;
+qualify actual consumers before switching the generic SQL credential.
+Writer grants are SELECT on the three mail tables, INSERT on messages
+and only the specific UPDATE columns required by the current store
+(including can_read for grant-row locking). No grant creation/deletion
+via the writer role.
+
+The single transaction refuses nonempty mail tables, existing names,
+missing tables, and unexpected effective table/column rights including
+PUBLIC grants, schema CREATE, sequence rights and callable user definers.
+It does not revoke PUBLIC rights or alter unrelated roles. Actual
+database administrators can change ACLs outside this transaction; these
+checks are not a perpetual all-plane security guarantee. Native CI
+uses the disposable fleet_test schema, proves rollback on inherited
+column privilege and refusal on existing mail/role names, checks
+NOLOGIN and actual SQL denial via SET LOCAL ROLE. No production
+role preparation is performed by tests.
+
+Password setup and LOGIN, configuration publication, alternate Fleet
+access checks, rollback compatibility and verified read-only diagnostic
+acceptance remain separate operator gates. Do not enable private mail
+until all those steps are accepted. Role preparation alone changes no
+running service and does not permit a login.
+
 ## Bounded mail runtime composition
 
 The opt-in `examples/mcp_server/mail_runtime.py::mail_runtime` context
