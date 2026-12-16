@@ -339,6 +339,66 @@ async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "runtime", "sdk"])
+async def test_mail_runtime_factory_lifecycle_is_owned_by_proxy(srv, monkeypatch, failure):
+    from starlette.applications import Starlette
+
+    from examples.mcp_server.mail_runtime import MailRuntimeUnavailable
+
+    events = []
+
+    @asynccontextmanager
+    async def upstream(_app):
+        events.append("upstream-enter")
+        try:
+            yield {}
+        finally:
+            events.append("upstream-exit")
+
+    @asynccontextmanager
+    async def sdk(_app):
+        events.append("sdk-enter")
+        try:
+            if failure == "sdk":
+                raise MailRuntimeUnavailable("synthetic SDK failure")
+            yield
+        finally:
+            events.append("sdk-exit")
+
+    @asynccontextmanager
+    async def runtime():
+        events.append("runtime-enter")
+        try:
+            if failure == "runtime":
+                raise MailRuntimeUnavailable("synthetic startup failure")
+            yield Starlette(lifespan=sdk)
+        finally:
+            events.append("runtime-exit")
+
+    monkeypatch.setattr(srv, "_lifespan", upstream)
+    app = srv.create_proxy_app(mail_runtime_factory=runtime)
+    assert events == []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://public.test",
+    ) as client:
+        assert (await client.post("/agent-mail/mcp")).status_code == 503
+        if failure is not None:
+            with pytest.raises(MailRuntimeUnavailable):
+                async with app.router.lifespan_context(app):
+                    pytest.fail("Unsafe runtime started")
+        else:
+            async with app.router.lifespan_context(app):
+                assert events == ["upstream-enter", "runtime-enter", "sdk-enter"]
+                assert (await client.post("/agent-mail/mcp")).status_code == 404
+        assert (await client.post("/agent-mail/mcp")).status_code == 503
+    expected = ["upstream-enter", "runtime-enter"]
+    if failure != "runtime":
+        expected.extend(["sdk-enter", "sdk-exit"])
+    expected.extend(["runtime-exit", "upstream-exit"])
+    assert events == expected
+
+
+@pytest.mark.asyncio
 async def test_many_requests_share_one_client_and_only_resp_closed(srv, monkeypatch):
     """Across many proxy requests the same shared client is used and never
     closed by an individual request; only the upstream Response is released."""

@@ -1,5 +1,6 @@
 """Real SDK Streamable HTTP admission with synthetic durable credentials."""
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ import httpx
 import pytest
 
 from app.agent_mail import MailStore, MailSummary
+from examples.mcp_server import mail_runtime
 from examples.mcp_server.mail_http import build_mail_http_app
 from examples.mcp_server.mail_tools import MAIL_TOOLS
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
@@ -34,6 +36,105 @@ async def rpc(client, token, method, params=None, *, path="/mcp", headers=None):
     return await client.post(path, headers=request_headers, json={
         "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {},
     })
+
+
+@pytest.fixture
+def configured_provider(tmp_path):
+    store = TokenStore(str(tmp_path / "tokens.json"))
+    store.prepare_durable_storage()
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(store)
+    return provider
+
+
+WRITER_DSN = "postgresql://writer:synthetic@db.example.test/gateway"
+READER_DSN = "postgresql://reader:synthetic@db.example.test/gateway"
+
+
+@pytest.mark.parametrize("env", [{}, {"MCP_AGENT_MAIL_ENABLED": "false"}])
+def test_mail_runtime_disabled_does_not_require_credentials(env):
+    assert mail_runtime.configured_mail_runtime(
+        env, auth_mode="token", public_url="", query_dsn=None, provider=None,
+    ) is None
+
+
+@pytest.mark.parametrize("defect", [
+    "invalid_flag", "token_mode", "missing_reader", "empty_reader", "missing_writer",
+    "same_login", "no_provider", "no_store", "http_origin", "userinfo", "url_path",
+    "url_query", "url_fragment", "wildcard_host",
+])
+def test_mail_runtime_config_refuses_invalid_activation(configured_provider, defect):
+    env = {"MCP_AGENT_MAIL_ENABLED": "true", "MCP_AGENT_MAIL_DSN": WRITER_DSN}
+    options = dict(
+        auth_mode="oauth", public_url="https://mail.example.test",
+        query_dsn=READER_DSN, provider=configured_provider,
+    )
+    if defect == "invalid_flag":
+        env["MCP_AGENT_MAIL_ENABLED"] = "treu"
+    elif defect == "token_mode":
+        options["auth_mode"] = "token"
+    elif defect in ("missing_reader", "empty_reader"):
+        options["query_dsn"] = None if defect == "missing_reader" else ""
+    elif defect == "missing_writer":
+        del env["MCP_AGENT_MAIL_DSN"]
+    elif defect == "same_login":
+        options["query_dsn"] = WRITER_DSN
+    elif defect == "no_provider":
+        options["provider"] = None
+    elif defect == "no_store":
+        options["provider"] = GatewayOAuthProvider()
+    else:
+        options["public_url"] = {
+            "http_origin": "http://mail.example.test",
+            "userinfo": "https://synthetic@mail.example.test",
+            "url_path": "https://mail.example.test/unexpected",
+            "url_query": "https://mail.example.test?x=1",
+            "url_fragment": "https://mail.example.test#x",
+            "wildcard_host": "https://*.example.test",
+        }[defect]
+    with pytest.raises(mail_runtime.MailRuntimeUnavailable) as exc:
+        mail_runtime.configured_mail_runtime(env, **options)
+    assert "synthetic" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_configured_runtime_uses_actual_query_identity_and_explicit_origin(
+    configured_provider, monkeypatch,
+):
+    events = []
+    child = object()
+
+    @asynccontextmanager
+    async def runtime(writer, reader, provider, store, **options):
+        assert writer == WRITER_DSN
+        assert reader == READER_DSN
+        assert provider is configured_provider
+        assert store is configured_provider._token_store
+        assert options == {
+            "issuer_url": "https://mail.example.test:8443",
+            "resource_url": "https://mail.example.test:8443/agent-mail/mcp",
+            "allowed_hosts": ("mail.example.test:8443",),
+            "allowed_origins": (),
+        }
+        events.append("enter")
+        try:
+            yield child
+        finally:
+            events.append("exit")
+
+    monkeypatch.setattr(mail_runtime, "mail_runtime", runtime)
+    factory = mail_runtime.configured_mail_runtime(
+        {"MCP_AGENT_MAIL_ENABLED": "true", "MCP_AGENT_MAIL_DSN": WRITER_DSN,
+         "MCP_POSTGRES_QUERY_DSN": "ignored-alias"},
+        auth_mode="oauth", public_url="https://mail.example.test:8443/",
+        query_dsn=READER_DSN, provider=configured_provider,
+    )
+    assert factory is not None
+    assert events == []
+    async with factory() as actual:
+        assert actual is child
+        assert events == ["enter"]
+    assert events == ["enter", "exit"]
 
 
 @pytest.mark.asyncio

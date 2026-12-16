@@ -6,9 +6,10 @@ mail writer credential from the operator-controlled configuration.
 """
 
 import re
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import asyncpg
 from sqlalchemy import text
@@ -18,7 +19,7 @@ from starlette.applications import Starlette
 
 from app.agent_mail import MailStore
 from examples.mcp_client_remote.fleet.postgres_client import _check_query_identity
-from examples.mcp_server.mail_http import build_mail_http_app
+from examples.mcp_server.mail_http import MAIL_PATH, build_mail_http_app
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider
 from examples.mcp_server.token_store import TokenStore
 
@@ -100,6 +101,50 @@ def _observation(row: Any) -> tuple[Any, ...]:
     if any(value is None for value in values):
         raise MailRuntimeUnavailable("Mail database identity unavailable")
     return values
+
+
+def configured_mail_runtime(
+    env: Mapping[str, str], *, auth_mode: str, public_url: str,
+    query_dsn: str | None, provider: GatewayOAuthProvider | None,
+) -> Callable[[], AbstractAsyncContextManager[Starlette]] | None:
+    """Explicit process configuration; never allocate a pool at import time.
+
+    The query DSN must be the one captured by the generic SQL adapter.
+    Enabling this route is an operator decision after all-plane isolation
+    and rollback qualification; this helper does not attest those gates.
+    """
+    enabled = env.get("MCP_AGENT_MAIL_ENABLED", "false").strip().lower()
+    if enabled == "false":
+        return None
+    if enabled != "true":
+        raise MailRuntimeUnavailable("Invalid mail enable setting")
+    writer_dsn = env.get("MCP_AGENT_MAIL_DSN", "")
+    token_store = provider._token_store if provider is not None else None
+    if auth_mode != "oauth" or provider is None or token_store is None or not query_dsn:
+        raise MailRuntimeUnavailable("Mail requires OAuth and isolated query configuration")
+    _validated_dsns(writer_dsn, query_dsn)
+    try:
+        url = urlsplit(public_url)
+        if (
+            url.scheme != "https" or not url.hostname or url.username is not None
+            or url.password is not None or url.path not in ("", "/")
+            or url.query or url.fragment or "*" in url.netloc
+        ):
+            raise ValueError("Invalid public origin")
+        # Accessing port validates its syntax/range.
+        _ = url.port
+        origin = "https://" + url.netloc
+    except ValueError:
+        raise MailRuntimeUnavailable("Mail requires an explicit HTTPS public origin") from None
+
+    def factory() -> AbstractAsyncContextManager[Starlette]:
+        return mail_runtime(
+            writer_dsn, query_dsn, provider, token_store,
+            issuer_url=origin, resource_url=origin + MAIL_PATH,
+            allowed_hosts=(url.netloc,), allowed_origins=(),
+        )
+
+    return factory
 
 
 @asynccontextmanager

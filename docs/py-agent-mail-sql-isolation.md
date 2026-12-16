@@ -59,7 +59,30 @@ connections, no overflow, bounded connection/checkout/statement/lock
 timeouts, parameter hiding, dispose on exit including failed startup).
 The caller must run the child SDK lifespan within this context. It does
 not share the Gateway process's existing SessionStore across loops or
-create a new database/service. Production startup still does not call it.
+create a new database/service. The executable OAuth proxy now accepts explicit opt-in startup
+configuration. Default startup never creates mail resources.
+
+- MCP_AGENT_MAIL_ENABLED defaults to false. A malformed value is refused.
+- MCP_AGENT_MAIL_DSN is the separately provisioned writer connection.
+- MCP_POSTGRES_QUERY_DSN must be the actual dedicated reader used by the
+  generic SQL adapter. The startup helper takes that captured setting,
+  not a second alias. Empty or missing settings never fall back to the
+  owner credential.
+- Only OAuth mode with a durable provider store and an explicit HTTPS
+  MCP_PUBLIC_URL origin may enable this route. The configured host binds
+  the dedicated /agent-mail/mcp endpoint; no browser origins are allowed.
+- Resolve configuration before starting the private listener. The public
+  ASGI lifespan owns the runtime on its event loop, then the child SDK
+  lifespan; teardown closes them in reverse order. A requested but failed
+  preflight fails startup rather than silently reverting to legacy mail
+  behavior. With the default disabled configuration the route remains 404.
+
+Only mcp-oauth receives the new optional environment settings. This is
+startup wiring, not authorization to turn on private mail: keep the flag
+false until operator provisioning, all-plane isolation, static Fleet
+credential separation, and rollback qualification are complete. No
+credentials, role changes or data should be placed in Git or Issue
+comments.
 
 Both the actual configured generic query DSN and a separately provisioned
 mail writer DSN must be explicit, use distinct logins on the same host,

@@ -405,6 +405,10 @@ services:
       # the legacy query path; private Agent Mail must remain inactive then.
       # Never substitute the Fleet/database-owner password here.
       - MCP_POSTGRES_QUERY_DSN
+      # Optional mail runtime, only after operator all-plane SQL isolation
+      # and rollback qualification. No writer DSN fallback to owner/Fleet.
+      - MCP_AGENT_MAIL_ENABLED=${MCP_AGENT_MAIL_ENABLED:-false}
+      - MCP_AGENT_MAIL_DSN=${MCP_AGENT_MAIL_DSN:-}
       # Supervisor registry integration journals must live outside /app: the
       # integration guard deliberately rejects a journal nested under the
       # registry config directory (/app) to prevent self-overwrite/rollback

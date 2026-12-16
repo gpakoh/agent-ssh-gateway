@@ -84,7 +84,7 @@ class TestMcpShutdownBudget:
         oauth_source = (ROOT / "examples/mcp_client_remote/server.py").read_text()
         private_source = (ROOT / "scripts/mcp_streamable_http_serve.py").read_text()
         cleanup = re.search(r"_PROCESS_SHUTDOWN_TIMEOUT_DEFAULT: float = ([0-9.]+)", oauth_source)
-        drain = re.search(r"uvicorn.run\(proxy_app,.*timeout_graceful_shutdown=(\d+)\)", oauth_source)
+        drain = re.search(r"uvicorn.run\(public_app,.*timeout_graceful_shutdown=(\d+)\)", oauth_source)
         join = re.search(r"t.join\(timeout=(\d+)\)", oauth_source)
         assert cleanup and drain and join
         oauth_budget = int(drain[1]) + 2 * float(cleanup[1]) + int(join[1])
@@ -2991,6 +2991,17 @@ class TestOpenCodeProductionAdmission:
             item.partition("=")[0] == "MCP_POSTGRES_QUERY_DSN"
             for item in services["mcp-server"]["environment"]
         )
+
+    def test_mail_runtime_config_is_disabled_by_default_and_oauth_only(self):
+        services = _load_compose()["services"]
+        env = _env_dict(services["mcp-oauth"]["environment"])
+        assert env["MCP_AGENT_MAIL_ENABLED"] == "${MCP_AGENT_MAIL_ENABLED:-false}"
+        assert env["MCP_AGENT_MAIL_DSN"] == "${MCP_AGENT_MAIL_DSN:-}"
+        for name, service in services.items():
+            if name != "mcp-oauth":
+                other = _env_dict(service.get("environment", []))
+                assert "MCP_AGENT_MAIL_ENABLED" not in other
+                assert "MCP_AGENT_MAIL_DSN" not in other
 
     def test_generation_recovery_requires_healthy_gateway_and_dedicated_executor_startup(self):
         oauth = _load_compose()["services"]["mcp-oauth"]

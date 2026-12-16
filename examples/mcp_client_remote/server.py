@@ -22,7 +22,7 @@ import socket
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -66,6 +66,7 @@ from examples.mcp_server.mail_http import (  # noqa: E402
     MailRouteBoundary,
     is_mail_namespace,
 )
+from examples.mcp_server.mail_runtime import configured_mail_runtime  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("mcp_server_module", MCP_SERVER_DIR / "server.py")
 assert _spec is not None, f"Could not find spec for {MCP_SERVER_DIR / 'server.py'}"
@@ -891,15 +892,18 @@ async def openid_configuration(request: Request) -> JSONResponse:
     })
 
 
-def create_proxy_app(*, mail_app: Starlette | None = None) -> Starlette:
+def create_proxy_app(
+    *, mail_app: Starlette | None = None,
+    mail_runtime_factory: Callable[[], AbstractAsyncContextManager[Starlette]] | None = None,
+) -> Starlette:
     """Create the proxy with a reserved, opt-in mail-only namespace.
 
     Default production construction does not supply a mail app. A qualified
     runtime must explicitly supply it; token-mode rollback cannot mount it.
     """
-    if mail_app is not None and MCP_AUTH_MODE != "oauth":
+    if (mail_app is not None or mail_runtime_factory is not None) and MCP_AUTH_MODE != "oauth":
         raise ValueError("Mail requires OAuth transport")
-    mail_boundary = MailRouteBoundary(mail_app)
+    mail_boundary = MailRouteBoundary(mail_app, runtime_factory=mail_runtime_factory)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -931,6 +935,15 @@ def run():
 
     if MCP_AUTH_MODE == "oauth":
         _mcp_mod.prepare_oauth_token_store()
+
+    # Resolve the optional mail configuration before starting the private
+    # listener. The actual configured SQL reader comes from the same
+    # composition root as the generic postgres tools, not a second alias.
+    mail_factory = configured_mail_runtime(
+        os.environ, auth_mode=MCP_AUTH_MODE, public_url=MCP_PUBLIC_URL,
+        query_dsn=_mcp_mod.PG_QUERY_DSN, provider=_mcp_mod._auth_provider,
+    )
+    public_app = create_proxy_app(mail_runtime_factory=mail_factory) if mail_factory else proxy_app
 
     internal_host = MCP_INTERNAL_HOST
     internal_port = MCP_INTERNAL_PORT
@@ -976,7 +989,7 @@ def run():
     print(f"  mcp_token    : {tok_display}", file=sys.stderr)
 
     try:
-        uvicorn.run(proxy_app, host=public_host, port=public_port, timeout_graceful_shutdown=15)
+        uvicorn.run(public_app, host=public_host, port=public_port, timeout_graceful_shutdown=15)
     finally:
         if shared_server is not None:
             shared_server.should_exit = True

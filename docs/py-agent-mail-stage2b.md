@@ -76,11 +76,14 @@ them to general MCP. Explicit composition binds only /agent-mail/mcp to
 the dedicated SDK app and owns its lifespan on the public proxy event
 loop. It rejects query parameters, duplicate Authorization, and use in
 legacy token mode. Other mail namespace paths are not OAuth issuance
-endpoints. The parent startup still supplies no mail app by default.
-Before production enablement, supply the existing provider and a bounded
-same-loop mail DB resource through a qualified runtime; establish actual
+endpoints. The executable OAuth proxy now resolves explicit optional
+MCP_AGENT_MAIL_ENABLED configuration before starting the private listener
+and owns the qualified runtime and SDK lifespans in dependency order.
+Default startup remains disabled and allocates no mail resources.
+See py-agent-mail-sql-isolation.md for the required dedicated writer and
+actual generic query DSNs. Before enabling, establish actual all-plane
 SQL isolation, independent static fleet allowlist separation, operator
-provisioning and rollback protection. The new route seam alone is not
+provisioning and rollback protection. Startup wiring alone is not
 authority to provision real credentials or private messages.
 Do not attach these handlers to the public general-purpose registry.
 
