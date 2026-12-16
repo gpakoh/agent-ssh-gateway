@@ -135,6 +135,71 @@ def test_cli_rotate(store_path):
     assert new.revoked_at is None
 
 
+def test_mail_cli_explicit_profile_secret_file_and_expiry(store_path, tmp_path, capsys):
+    import stat
+    import time
+
+    from examples.mcp_server.oauth_provider import hash_token
+    from examples.mcp_server.token_store import _parse_expiry_epoch
+    from examples.mcp_server.tool_scopes import ACCESS_PROFILES, MAIL_TOKEN_PREFIX
+
+    destination = tmp_path / "mail-credential"
+    before = time.time()
+    assert main(["create", "mail-pilot", "--profile", "mail-agent",
+                 "--token-file", str(destination), "--output", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    raw = destination.read_text().strip()
+    entry, = TokenStore(store_path).load()
+    assert raw.startswith(MAIL_TOKEN_PREFIX)
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert raw not in json.dumps(data)
+    assert "token" not in data and "token_hash" not in data
+    assert entry.token_hash == hash_token(raw)
+    assert entry.profile == "mail-agent" and entry.client_id == "mcp_static"
+    assert entry.scopes == ["mcp:mail:read", "mcp:mail:send"]
+    expiry = _parse_expiry_epoch(entry.expires_at)
+    assert before + 86398 <= expiry <= time.time() + 86400
+    assert "mail-agent" not in ACCESS_PROFILES
+    assert all(not scope.startswith("mcp:mail:") for scopes in ACCESS_PROFILES.values() for scope in scopes)
+
+    # Mail rotation changes the project grant identity. Do not silently
+    # issue a replacement via the general CLI rotation path.
+    assert main(["rotate", entry.id]) == 1
+    assert len(TokenStore(store_path).load()) == 1
+    assert main(["revoke", entry.id]) == 0
+    assert TokenStore(store_path).load()[0].revoked_at is not None
+
+
+def test_mail_cli_never_uses_default_profile_or_overwrites_secret(store_path, tmp_path, monkeypatch):
+    destination = tmp_path / "existing"
+    destination.write_text("preserve")
+    monkeypatch.setenv("MCP_PUBLIC_TOKEN_PROFILE", "mail-agent")
+    assert main(["create", "implicit"]) == 1
+    assert main(["create", "mail", "--profile", "mail-agent"]) == 1
+    assert main(["create", "mail", "--profile", "mail-agent",
+                 "--token-file", str(destination)]) == 1
+    assert destination.read_text() == "preserve"
+    assert TokenStore(store_path).load() == []
+
+
+@pytest.mark.asyncio
+async def test_cli_mail_token_admitted_by_existing_provider(store_path, tmp_path, capsys):
+    from examples.mcp_server.mail_identity import validate_mail_access
+    from examples.mcp_server.oauth_provider import GatewayOAuthProvider
+
+    destination = tmp_path / "mail-credential"
+    assert main(["create", "mail", "--profile", "mail-agent",
+                 "--token-file", str(destination)]) == 0
+    assert destination.read_text().strip() not in capsys.readouterr().out
+    store = TokenStore(store_path)
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(store)
+    assert provider.load_tokens() == 1
+    access = await provider.load_access_token(destination.read_text().strip())
+    principal = await validate_mail_access(access, store, required={"mcp:mail:read"})
+    assert principal.startswith("mail-v1:")
+
+
 def test_cli_rotate_json(store_path, capsys):
     main(["create", "rot-json"])
     _ = capsys.readouterr()

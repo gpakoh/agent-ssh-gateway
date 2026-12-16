@@ -112,6 +112,28 @@ any, must run this guard before a mail credential is issued. Production
 SQL isolation, operator provisioning and rollback qualification remain
 separate gates.
 
+## Local operator issuance
+
+The existing mcp-token CLI supports an explicitly selected `mail-agent`
+profile with a mandatory new local `--token-file` destination. This
+profile is not in ACCESS_PROFILES and cannot be selected by the default
+shared profile setting or OAuth registration. The pilot credential expires
+after 24 hours, has only mail read/send scopes, and its bearer is written
+to a mode-0600 exclusive file, never stdout. The operator must use a
+trusted private directory, protect delivery and retain the file until the
+durable store result is reconciled. A failed operation may leave a file;
+do not retry blindly or remove an uncertain credential before checking
+the store. No raw bearer in Git, CI, MCP tool outputs or issue comments.
+Use only after live isolation/provisioning gates are accepted.
+
+Existing list/revoke commands support mail records. General rotation is
+refused for mail credentials: revoke and explicitly issue a replacement,
+then authorize a new project grant for its distinct principal. The
+existing provider must reload durable records through the normal startup
+path before a new token can authenticate. Issuance does not grant any
+mailbox access, create a mailbox, start a service or enable the route.
+Durable revocation is still checked on every mail request.
+
 ## Remaining exposure gates
 
 Do not issue mail-agent credentials or add mail scopes to ordinary OAuth

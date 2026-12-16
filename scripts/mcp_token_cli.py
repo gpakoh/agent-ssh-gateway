@@ -20,9 +20,10 @@ import secrets
 import sys
 import time
 
+from examples.mcp_server.mail_identity import MAIL_PROFILE
 from examples.mcp_server.oauth_provider import hash_token
 from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
-from examples.mcp_server.tool_scopes import ACCESS_PROFILES, get_profile_scopes
+from examples.mcp_server.tool_scopes import ACCESS_PROFILES, MAIL_TOKEN_PREFIX, get_profile_scopes
 
 
 def _default_profile() -> str:
@@ -59,7 +60,54 @@ def _output_text(entries: list[dict], verb: str) -> None:
         print()
 
 
+def _handle_create_mail(args: argparse.Namespace) -> int:
+    """Explicit local operator issuance. Never emit the bearer to stdout."""
+    if not args.token_file:
+        print("Mail issuance requires --token-file", file=sys.stderr)
+        return 1
+    raw = MAIL_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    now = time.time()
+    entry = StoredTokenEntry(
+        id=_generate_token_id(), token_hash=hash_token(raw), name=args.name,
+        profile=MAIL_PROFILE, scopes=["mcp:mail:read", "mcp:mail:send"],
+        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 86400)),
+    )
+    try:
+        # Never overwrite an existing destination, including symlinks.
+        # The operator owns the destination directory and delivery.
+        fd = os.open(args.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as secret_file:
+            os.fchmod(secret_file.fileno(), 0o600)
+            secret_file.write(raw + "\n")
+            secret_file.flush()
+            os.fsync(secret_file.fileno())
+        store = TokenStore()
+        store.prepare_durable_storage()
+        store.add(entry)
+    except Exception:
+        # A store write may already have committed. Keep any created file
+        # for reconciliation; never retry automatically or expose its bytes.
+        print("Mail issuance not confirmed; reconcile destination and token store", file=sys.stderr)
+        return 1
+    result = {
+        "id": entry.id, "name": entry.name, "profile": entry.profile,
+        "scopes": entry.scopes, "created_at": entry.created_at,
+        "expires_at": entry.expires_at,
+    }
+    if args.output == "json":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        _output_text([result], "create")
+    return 0
+
+
 def _handle_create(args: argparse.Namespace) -> int:
+    if args.profile == MAIL_PROFILE:
+        return _handle_create_mail(args)
+    if args.token_file or (args.profile is None and _default_profile() == MAIL_PROFILE):
+        print("Mail profile must be selected explicitly with --token-file", file=sys.stderr)
+        return 1
     store = TokenStore()
     store.prepare_durable_storage()
     raw_token = _generate_raw_token()
@@ -155,6 +203,12 @@ def _handle_rotate(args: argparse.Namespace) -> int:
         print(f"Error: token '{args.id}' is already revoked.", file=sys.stderr)
         return 1
 
+    if old_entry.profile == MAIL_PROFILE or any(
+        scope.startswith("mcp:mail:") for scope in old_entry.scopes
+    ):
+        print("Mail replacement requires explicit issuance and a new project grant", file=sys.stderr)
+        return 1
+
     raw_token = _generate_raw_token()
     token_hash = hash_token(raw_token)
     token_id = _generate_token_id()
@@ -201,16 +255,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument(
         "--profile",
         default=None,
-        choices=list(ACCESS_PROFILES),
-        help="Access profile (default: $MCP_PUBLIC_TOKEN_PROFILE or 'full')",
+        choices=[*ACCESS_PROFILES, MAIL_PROFILE],
+        help="Access profile (mail-agent requires explicit selection and --token-file)",
     )
+    p_create.add_argument("--token-file", help="New local private file for mail-agent bearer")
     p_create.add_argument(
         "--output", default="text", choices=["text", "json"], help="Output format"
     )
 
     p_list = sub.add_parser("list", help="List stored tokens")
     p_list.add_argument(
-        "--profile", default=None, choices=list(ACCESS_PROFILES), help="Filter by profile"
+        "--profile", default=None, choices=[*ACCESS_PROFILES, MAIL_PROFILE], help="Filter by profile"
     )
     p_list.add_argument("--output", default="text", choices=["text", "json"], help="Output format")
 
