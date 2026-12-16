@@ -51,6 +51,7 @@ from starlette.responses import (  # noqa: E402
 sys.path.insert(0, str(MCP_SERVER_DIR))
 sys.path.insert(0, str(EXAMPLES_DIR.parent))
 
+from starlette.routing import Route  # noqa: E402
 from tool_modes import is_mcp_client_safe_mode  # noqa: E402
 from tool_scopes import (  # noqa: E402
     check_fleet_route,
@@ -58,6 +59,12 @@ from tool_scopes import (  # noqa: E402
     get_profile_scopes,
     get_required_scopes,
     has_required_scope,
+)
+
+from examples.mcp_server.mail_http import (  # noqa: E402
+    MAIL_PREFIX,
+    MailRouteBoundary,
+    is_mail_namespace,
 )
 
 _spec = importlib.util.spec_from_file_location("mcp_server_module", MCP_SERVER_DIR / "server.py")
@@ -282,6 +289,12 @@ class OAuthProxyMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable):
         path = request.url.path
+
+        # The reserved mail namespace is always handled locally by the
+        # dedicated boundary (404 while disabled). Never substitute a
+        # shared bearer/query credential or forward to the general proxy.
+        if is_mail_namespace(path):
+            return await call_next(request)
 
         # OAuth public paths — always pass through
         if _is_oauth_public_path(path):
@@ -878,9 +891,29 @@ async def openid_configuration(request: Request) -> JSONResponse:
     })
 
 
-def create_proxy_app() -> Starlette:
-    """Create auth-guarded proxy to internal MCP server."""
-    proxy = Starlette(lifespan=_lifespan)
+def create_proxy_app(*, mail_app: Starlette | None = None) -> Starlette:
+    """Create the proxy with a reserved, opt-in mail-only namespace.
+
+    Default production construction does not supply a mail app. A qualified
+    runtime must explicitly supply it; token-mode rollback cannot mount it.
+    """
+    if mail_app is not None and MCP_AUTH_MODE != "oauth":
+        raise ValueError("Mail requires OAuth transport")
+    mail_boundary = MailRouteBoundary(mail_app)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        async with _lifespan(app) as state:
+            async with mail_boundary.lifespan():
+                yield state
+
+    proxy = Starlette(lifespan=lifespan)
+    # ASGI endpoints match every HTTP method; unknown nested mail paths
+    # are handled by this boundary, never by the catch-all forwarding route.
+    proxy.router.routes.extend([
+        Route(MAIL_PREFIX, endpoint=mail_boundary),
+        Route(MAIL_PREFIX + "/{path:path}", endpoint=mail_boundary),
+    ])
     proxy.add_middleware(OAuthProxyMiddleware)
     proxy.add_route("/oauth/consent", consent_handler, methods=["GET", "POST"])
     proxy.add_route("/.well-known/openid-configuration", openid_configuration, methods=["GET"])

@@ -6,18 +6,83 @@ SDK dispatch, including initialize and list. Tool handlers independently
 recheck identity and project grants. No new token issuer, pool or listener.
 """
 
+from contextlib import asynccontextmanager
+
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.types import Receive, Scope, Send
 
 from app.agent_mail import MailDenied, MailStore
 from examples.mcp_server.mail_identity import validate_mail_access
 from examples.mcp_server.mail_tools import register_mail_tools
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider
 from examples.mcp_server.token_store import TokenStore
+
+MAIL_PREFIX = "/agent-mail"
+MAIL_PATH = MAIL_PREFIX + "/mcp"
+
+
+def is_mail_namespace(path: str) -> bool:
+    return path == MAIL_PREFIX or path.startswith(MAIL_PREFIX + "/")
+
+
+class MailRouteBoundary:
+    """Reserve an exact namespace, even when mail is disabled.
+
+    The caller owns a qualified child app and its dependencies. The parent
+    lifespan owns the child SDK manager. Never fall through to the generic
+    forwarding proxy, and never inject a legacy credential.
+    """
+
+    def __init__(self, app: Starlette | None):
+        self._app = app
+        self._ready = False
+
+    @asynccontextmanager
+    async def lifespan(self):
+        if self._app is None:
+            yield
+            return
+        async with self._app.router.lifespan_context(self._app):
+            self._ready = True
+            try:
+                yield
+            finally:
+                self._ready = False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self._app is None or scope.get("path") != MAIL_PATH:
+            await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
+            return
+        if not self._ready:
+            await JSONResponse({"error": "mail_unavailable"}, status_code=503)(scope, receive, send)
+            return
+        # The dedicated stateless transport needs no query parameters.
+        # Reject them rather than allowing a query credential fallback.
+        if scope.get("query_string"):
+            await JSONResponse({"error": "invalid_mail_request"}, status_code=400)(
+                scope, receive, send,
+            )
+            return
+        auth_headers = [
+            value for name, value in scope.get("headers", [])
+            if name.lower() == b"authorization"
+        ]
+        if len(auth_headers) > 1:
+            await JSONResponse({"error": "invalid_mail_request"}, status_code=400)(
+                scope, receive, send,
+            )
+            return
+        # Preserve the client's real Authorization/Host/Origin; only the
+        # internal SDK path changes. Resource metadata is supplied by the
+        # dedicated app configuration, not reconstructed from the request.
+        child_scope = {**scope, "path": "/mcp", "raw_path": b"/mcp", "root_path": ""}
+        await self._app(child_scope, receive, send)
 
 
 class MailTokenVerifier:
