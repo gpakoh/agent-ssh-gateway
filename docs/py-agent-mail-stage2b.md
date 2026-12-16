@@ -60,11 +60,20 @@ Native Fleet PostgreSQL coverage includes real FastMCP registration and
 call_tool on an isolated in-process instance using the actual provider,
 SDK auth context and two explicit fixture grants: send, duplicate, inbox,
 open, summary, ack, reply, impersonation denial and revoked token denial.
-This is protocol-handler integration, not an HTTP/public MCP acceptance.
-Production exposure still requires a dedicated route with strict credential
-resolution, independent static fleet allowlist separation, operator-managed
-SQL isolation and provisioning; do not attach these handlers to the public
-general-purpose registry by default.
+The dedicated mail HTTP composition seam (mail_http.py) now uses the
+existing OAuth provider and fresh durable record validation at SDK HTTP
+admission and independently at each handler. It exposes only the six mail
+tools, uses stateless JSON responses, requires explicit hosts/origins, and
+has no query-token fallback or OAuth issuance endpoints. Its ASGI tests
+cover general/mixed/unknown/revoked credentials, listing, invocation,
+host/origin denial and cached-token revocation. Native PostgreSQL coverage
+also exercises the HTTP send/replay/inbox/open/summary/ack/reply flow
+through the SDK middleware with two fixture credentials and project grants.
+This is isolated HTTP/ASGI qualification, not an active production route
+or network acceptance. Startup deliberately does not mount this app.
+Production exposure still requires strict route binding, independent static
+fleet allowlist separation, operator-managed SQL isolation and provisioning.
+Do not attach these handlers to the public general-purpose registry.
 
 ## Remaining exposure gates
 
