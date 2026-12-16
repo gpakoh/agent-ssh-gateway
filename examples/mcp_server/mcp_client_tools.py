@@ -3969,7 +3969,7 @@ def git_refresh_branch_to_head(
 
 
 
-def git_switch_existing_branch(
+def _switch_local_branch(
     client: GatewayClient,
     project: str,
     branch: str,
@@ -3978,13 +3978,11 @@ def git_switch_existing_branch(
     expected_target_head: str,
     expected_status_sha256: str,
     expected_index_sha256: str,
+    *,
+    create_from_default: str | None = None,
 ) -> dict[str, Any]:
-    """Switch a clean workspace to an existing, exact-SHA local branch.
-
-    Both preflight and the target-side switch recheck source/target identity,
-    index bytes and clean worktree. No creation, fetch, reset or forced checkout.
-    An unexpected result is reported, never repaired by a destructive retry.
-    """
+    """Common exact-state switch; creation requires a separately leased default ref."""
+    tool_name = "git_create_branch" if create_from_default else "git_switch_existing_branch"
     project = _validate_project(project)
     branch = _validate_git_name(branch, "branch")
     expected_current_branch = _validate_git_name(expected_current_branch, "expected_current_branch")
@@ -4009,7 +4007,7 @@ def git_switch_existing_branch(
     state = _project_git_state(root)
     if not state.get("available"):
         return tool_error(
-            tool="git_switch_existing_branch", code="CHECK_FAILED",
+            tool=tool_name, code="CHECK_FAILED",
             message="Current Git state unavailable; no branch switch attempted",
             retryable=True,
             details={"project": project, "mutation_occurred": False},
@@ -4024,7 +4022,7 @@ def git_switch_existing_branch(
     )
     if state.get("dirty") or state.get("detached") or mismatches:
         return tool_error(
-            tool="git_switch_existing_branch", code="WORKSPACE_CONTENDED",
+            tool=tool_name, code="WORKSPACE_CONTENDED",
             message="Workspace is dirty, detached, or no longer matches its Git lease",
             retryable=False,
             hint="Review info(project) and tracked changes; never force-switch a contended workspace",
@@ -4034,13 +4032,37 @@ def git_switch_existing_branch(
                 "mutation_occurred": False,
             }, source="gateway",
         )
+    target_ref = (
+        f"refs/remotes/origin/{create_from_default}" if create_from_default
+        else f"refs/heads/{branch}"
+    )
+    if create_from_default:
+        if branch in {"main", "master"} or branch == expected_current_branch:
+            raise ValueError("INVALID_INPUT: creation requires a new non-protected branch")
+        if _local_git_output(root, ["symbolic-ref", "--quiet", target_ref]) is not None:
+            return tool_error(
+                tool=tool_name, code="WORKSPACE_CONTENDED",
+                message="Default tracking ref is symbolic; no branch created",
+                retryable=False, details={"project": project, "mutation_occurred": False},
+                source="gateway",
+            )
+        if (
+            _local_git_output(root, ["rev-parse", "--verify", f"refs/heads/{branch}"]) is not None
+            or _local_git_output(root, ["symbolic-ref", "--quiet", f"refs/heads/{branch}"]) is not None
+        ):
+            return tool_error(
+                tool=tool_name, code="WORKSPACE_CONTENDED",
+                message="Destination local branch already exists; no overwrite allowed",
+                retryable=False, details={"project": project, "mutation_occurred": False},
+                source="gateway",
+            )
     resolved_target = _local_git_output(
-        root, ["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"]
+        root, ["rev-parse", "--verify", f"{target_ref}^{{commit}}"]
     )
     if resolved_target is None or resolved_target.strip().lower() != target:
         return tool_error(
-            tool="git_switch_existing_branch", code="GIT_LOCAL_REF_MISSING",
-            message="Existing local branch was not found at the exact expected commit",
+            tool=tool_name, code="GIT_LOCAL_REF_MISSING",
+            message="Target local ref was not found at the exact expected commit",
             retryable=False,
             details={"project": project, "branch": branch, "expected_target_head": target,
                      "mutation_occurred": False},
@@ -4055,9 +4077,10 @@ def git_switch_existing_branch(
         }
 
     error, _probe = _git_write_preflight(
-        client, project, tool_name="git_switch_existing_branch",
-        action="switch_existing_local_branch",
-        required_components=("index", "head"), branch=branch,
+        client, project, tool_name=tool_name,
+        action="create_and_switch_branch" if create_from_default else "switch_existing_local_branch",
+        required_components=("index", "refs", "head") if create_from_default else ("index", "head"),
+        branch=branch,
     )
     if error is not None:
         return error
@@ -4066,7 +4089,7 @@ def git_switch_existing_branch(
     )
     if not worktree["available"] or worktree["blocked_count"]:
         return tool_error(
-            tool="git_switch_existing_branch",
+            tool=tool_name,
             code=(_git_write_plane_block_code(project) if worktree["blocked_count"]
                   else "GIT_WRITE_PREFLIGHT_UNAVAILABLE"),
             message="Destination worktree path safety could not be proven; no switch attempted",
@@ -4089,6 +4112,7 @@ def git_switch_existing_branch(
         f"EXPECTED_HEAD={quoted(current)}",
         f"TARGET_BRANCH={quoted(branch)}",
         f"TARGET_HEAD={quoted(target)}",
+        f"TARGET_REF={quoted(target_ref)}",
         f"EXPECTED_INDEX={quoted(expected_index_sha256)}",
         f"EXPECTED_STATUS={quoted(expected_status_sha256)}",
         'GIT_DIR="$(git rev-parse --absolute-git-dir)" || exit 98',
@@ -4096,8 +4120,14 @@ def git_switch_existing_branch(
         'flock -n 9 || exit 96',
         'test "$(git symbolic-ref --quiet --short HEAD)" = "$EXPECTED_BRANCH" || exit 97',
         'test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD" || exit 97',
-        'test "$(git rev-parse --verify "refs/heads/${TARGET_BRANCH}^{commit}")" = "$TARGET_HEAD" || exit 97',
-        'STATUS="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1)" || exit 98',
+        'test "$(git rev-parse --verify "${TARGET_REF}^{commit}")" = "$TARGET_HEAD" || exit 97',
+        *([
+            'git check-ref-format "refs/heads/$TARGET_BRANCH" >/dev/null || exit 97',
+            'if git symbolic-ref --quiet "$TARGET_REF" >/dev/null; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+            'if git symbolic-ref --quiet "refs/heads/$TARGET_BRANCH" >/dev/null; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+            'if git show-ref --verify --quiet "refs/heads/$TARGET_BRANCH"; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+        ] if create_from_default else []),
+        'STATUS="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=all)" || exit 98',
         'test -z "$STATUS" || exit 97',
         'test "$EXPECTED_STATUS" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" || exit 97',
         'INDEX_FILE="$(mktemp "${TMPDIR:-/tmp}/mcp-switch-index.XXXXXX")" || exit 98',
@@ -4105,10 +4135,15 @@ def git_switch_existing_branch(
         'git ls-files --stage -z > "$INDEX_FILE" || exit 98',
         'INDEX_SHA="$(sha256sum "$INDEX_FILE" | awk \'{print $1}\')" || exit 98',
         'test "$INDEX_SHA" = "$EXPECTED_INDEX" || exit 97',
-        'git switch --no-guess -- "$TARGET_BRANCH"',
+        (
+            'git switch --no-track --no-overwrite-ignore -c "$TARGET_BRANCH" "$TARGET_HEAD"'
+            if create_from_default else 'git switch --no-guess --no-overwrite-ignore -- "$TARGET_BRANCH"'
+        ),
+        'test "$(git rev-parse --verify "refs/heads/${EXPECTED_BRANCH}^{commit}")" = "$EXPECTED_HEAD" || exit 99',
         'test "$(git symbolic-ref --quiet --short HEAD)" = "$TARGET_BRANCH" || exit 99',
         'test "$(git rev-parse HEAD)" = "$TARGET_HEAD" || exit 99',
-        'test -z "$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1)" || exit 99',
+        'FINAL_STATUS="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=all)" || exit 99',
+        'test -z "$FINAL_STATUS" || exit 99',
     ])
     raw = client.execute_project_script(project, script, timeout_s=90)
     code = int(raw.get("exit_code", -1))
@@ -4121,8 +4156,8 @@ def git_switch_existing_branch(
         }
         kind, mutation = failure.get(code, ("GIT_OPERATION_FAILED", "unknown"))
         return tool_error(
-            tool="git_switch_existing_branch", code=kind,
-            message="Guarded local branch switch failed; no automatic rollback or retry",
+            tool=tool_name, code=kind,
+            message="Guarded local branch operation failed; no automatic rollback or retry",
             retryable=False,
             hint="Recheck info(project) and its diff before taking another action",
             details={"project": project, "branch": branch,
@@ -4130,12 +4165,16 @@ def git_switch_existing_branch(
         )
 
     final = _project_git_state(root)
+    preserved = _local_git_output(
+        root, ["rev-parse", "--verify", f"refs/heads/{expected_current_branch}^{{commit}}"]
+    )
     if not final.get("available") or final.get("dirty") or (
         final.get("branch") != branch or final.get("head") != target
+        or preserved is None or preserved.strip().lower() != current
     ):
         return tool_error(
-            tool="git_switch_existing_branch", code="WORKSPACE_VERIFICATION_FAILED",
-            message="Switch reported success, but exact final Git state is not verified",
+            tool=tool_name, code="WORKSPACE_VERIFICATION_FAILED",
+            message="Branch operation reported success, but exact final Git state is not verified",
             retryable=False,
             details={"project": project, "branch": branch,
                      "mutation_occurred": "unknown"}, source="gateway",
@@ -4149,30 +4188,111 @@ def git_switch_existing_branch(
     }
 
 
+def git_switch_existing_branch(
+    client: GatewayClient,
+    project: str,
+    branch: str,
+    expected_current_branch: str,
+    expected_current_head: str,
+    expected_target_head: str,
+    expected_status_sha256: str,
+    expected_index_sha256: str,
+) -> dict[str, Any]:
+    """Switch a clean workspace to an existing exact-SHA local branch."""
+    return _switch_local_branch(
+        client, project, branch, expected_current_branch, expected_current_head,
+        expected_target_head, expected_status_sha256, expected_index_sha256,
+    )
+
+
 def git_create_branch(
     client: GatewayClient,
     project: str,
     branch: str,
+    base_branch: str | None = None,
+    expected_base_head: str | None = None,
+    expected_current_branch: str | None = None,
+    expected_current_head: str | None = None,
+    expected_status_sha256: str | None = None,
+    expected_index_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Create and switch to a new non-protected local branch.
+    """Create a non-protected branch at HEAD or a leased managed-candidate default.
 
-    This is deliberately narrower than a generic checkout/switch surface: it
-    cannot move to arbitrary refs and cannot create ``main``/``master``. It
-    exists so protected-master deployments can follow the intended
-    feature-branch -> PR workflow instead of deadlocking after ``git commit``.
+    Exact-base mode requires all lease fields and the already fetched,
+    currently authoritative protected default. It leaves creation lineage and
+    the original feature ref unchanged. Switch back to the recorded feature
+    before another managed fetch; extra local refs must be preserved at cleanup.
     """
     branch = _validate_git_name(branch, "branch")
     if branch in {"main", "master"}:
         raise ValueError(f"POLICY_DENIED: creating protected branch {branch!r} is not allowed")
-    return _run_git_mutation_with_preflight(
-        client,
-        project,
-        f"git switch -c {shlex.quote(branch)}",
-        tool_name="git_create_branch",
-        action="create_and_switch_branch",
-        required_components=("index", "refs", "head"),
-        branch=branch,
+    lease = (
+        base_branch, expected_base_head, expected_current_branch,
+        expected_current_head, expected_status_sha256, expected_index_sha256,
     )
+    if all(value is None for value in lease):
+        return _run_git_mutation_with_preflight(
+            client,
+            project,
+            f"git switch -c {shlex.quote(branch)}",
+            tool_name="git_create_branch",
+            action="create_and_switch_branch",
+            required_components=("index", "refs", "head"),
+            branch=branch,
+        )
+    if (
+        base_branch not in {"main", "master"}
+        or not expected_base_head or not expected_current_branch
+        or not expected_current_head or not expected_status_sha256
+        or not expected_index_sha256
+    ):
+        raise ValueError("INVALID_INPUT: exact-base creation requires the protected default and all Git lease fields")
+    base = _validate_expected_git_head(expected_base_head)
+    if base is None:
+        raise ValueError("INVALID_INPUT: expected_base_head is required")
+    project = _validate_project(project)
+    from examples.mcp_server.candidate_clone import (
+        CandidateCloneError,
+        _lineage_lock,
+        _require_unaltered_history,
+    )
+    from examples.mcp_server.candidate_fetch import FetchRefError, _identity, _remote_lease
+
+    root = _resolve_project(project)
+    token = os.environ.get("GITEA_TOKEN", "").strip()
+    attempted = False
+    try:
+        if not token:
+            raise FetchRefError("GIT_AUTH_FAILED")
+        identity = _identity(project, root, "origin")
+        feature = identity["feature_branch"]
+        if feature != expected_current_branch:
+            raise FetchRefError("WORKSPACE_CONTENDED")
+        with _lineage_lock(root.parent.parent, identity["source_project"], feature):
+            if _identity(project, root, "origin") != identity:
+                raise FetchRefError("WORKSPACE_CONTENDED")
+            _require_unaltered_history(root)
+            _remote_lease(identity["source_root"], feature, base_branch, base, token)
+            attempted = True
+            return _switch_local_branch(
+                client, project, branch, expected_current_branch, expected_current_head,
+                base, expected_status_sha256, expected_index_sha256,
+                create_from_default=base_branch,
+            )
+    except (FetchRefError, CandidateCloneError, OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+        code = exc.code if isinstance(exc, CandidateCloneError) else str(exc)
+        if code not in {
+            "GIT_AUTH_FAILED", "GIT_REMOTE_NOT_ALLOWED", "GIT_REMOTE_UNAVAILABLE",
+            "HEAD_MISMATCH", "SOURCE_REF_NOT_AVAILABLE", "WORKSPACE_CONTENDED",
+        }:
+            code = "GIT_OPERATION_FAILED"
+        return tool_error(
+            tool="git_create_branch", code=code,
+            message="Exact managed-candidate default lease could not be established or maintained",
+            retryable=False, details={
+                "project": project, "mutation_occurred": "unknown" if attempted else False,
+            }, source="gateway",
+        )
 
 
 def _validate_expected_git_head(value: str | None) -> str | None:

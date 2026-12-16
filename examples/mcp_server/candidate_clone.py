@@ -1531,6 +1531,7 @@ def _verify_candidate_clean(
         _verify_unmodified_partial_tree(candidate_root, head_sha, source_project)
     else:
         _require_tracked_files_match_head(candidate_root)
+    _require_secondary_branch_history(candidate_root, branch=branch, head=head_sha)
     if metadata.get("recovery_mode") == "delivered_managed_bundle":
         _require_delivered_bundle_local_history(candidate_root, branch=branch, head=head_sha)
     evidence = _candidate_active_evidence_details(candidate_root)
@@ -1540,6 +1541,43 @@ def _verify_candidate_clean(
             "candidate clone still has active task or delivery evidence",
             details={"project_id": project_id, "evidence": evidence},
         )
+
+
+def _require_secondary_branch_history(root: Path, *, branch: str, head: str) -> None:
+    """A delivered primary HEAD cannot authorize deletion of independent local branches."""
+    refs = _equivalent_git(
+        root, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)", "refs/heads/"],
+        "inspect candidate local branch history",
+    ).splitlines()
+    expected = f"refs/heads/{branch}"
+    secondary: list[tuple[str, str]] = []
+    found = False
+    for line in refs:
+        fields = line.split()
+        if (
+            len(fields) != 2 or not fields[0].startswith("refs/heads/")
+            or not re.fullmatch(r"[a-f0-9]{40}", fields[1])
+        ):
+            raise _fail("WORKSPACE_CONTENDED", "candidate local branch identity is unproven")
+        ref, sha = fields
+        if ref == expected:
+            found = sha == head
+        else:
+            secondary.append((ref, sha))
+    if not found or len(secondary) > 128:
+        raise _fail("WORKSPACE_CONTENDED", "candidate local branch inventory is unproven")
+    if secondary:
+        _require_unaltered_history(root)
+        for ref, sha in secondary:
+            try:
+                _equivalent_git(root, ["merge-base", "--is-ancestor", sha, head],
+                                "prove secondary branch preserved in cleanup head")
+            except CandidateCloneError as exc:
+                raise _fail(
+                    "WORKSPACE_CONTENDED",
+                    "candidate has secondary branch history not proven in the cleanup head",
+                    details={"ref": ref, "head": sha, "cleanup_head": head},
+                ) from exc
 
 
 def validate_equivalent_merge(value: dict[str, str] | None) -> dict[str, str] | None:

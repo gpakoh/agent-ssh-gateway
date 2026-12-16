@@ -1385,12 +1385,31 @@ def gateway_git_switch_existing_branch(
     )
 
 
-def gateway_git_create_branch(project: str, branch: str) -> dict[str, Any]:
-    """Create and switch to a new non-protected local branch."""
+def gateway_git_create_branch(
+    project: str,
+    branch: str,
+    base_branch: str | None = None,
+    expected_base_head: str | None = None,
+    expected_current_branch: str | None = None,
+    expected_current_head: str | None = None,
+    expected_status_sha256: str | None = None,
+    expected_index_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Create a new non-protected branch at HEAD, or at an exact fetched default.
+
+    Exact-base mode requires all six optional lease fields, a registered
+    managed candidate on its recorded feature branch, and an authoritative
+    matching origin/main or origin/master. It preserves the original branch
+    and never creates another checkout.
+    """
     return run_tool(
         tool="git_create_branch",
         title="git create branch",
-        fn=lambda: git_create_branch(_server_client(), project, branch),
+        fn=lambda: git_create_branch(
+            _server_client(), project, branch, base_branch, expected_base_head,
+            expected_current_branch, expected_current_head, expected_status_sha256,
+            expected_index_sha256,
+        ),
         success_text="Created local feature branch.",
     )
 
