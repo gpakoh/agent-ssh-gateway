@@ -29,29 +29,39 @@ class RolePreparationError(RuntimeError):
     """Sanitized operator failure, never including database credentials."""
 
 
+# PostgreSQL may reorder WHERE predicates. Materialize the eligible
+# relation/attribute sets before calling object-kind-specific ACL functions.
 _TABLE_ACL = """
-SELECT n.nspname AS schema_name, c.relname AS relation_name,
-       p.privilege
-FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p(privilege)
-WHERE c.relkind IN ('r','p','v','m','f')
-AND n.nspname NOT IN ('pg_catalog','information_schema')
-AND n.nspname NOT LIKE 'pg_toast%'
-AND pg_catalog.has_table_privilege($1::name,c.oid,p.privilege)
+WITH relations AS MATERIALIZED (
+    SELECT n.nspname AS schema_name, c.relname AS relation_name, c.oid
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    WHERE c.relkind IN ('r','p','v','m','f')
+      AND n.nspname NOT IN ('pg_catalog','information_schema')
+      AND n.nspname NOT LIKE 'pg_toast%'
+)
+SELECT r.schema_name, r.relation_name, p.privilege
+FROM relations r
+CROSS JOIN pg_catalog.unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p(privilege)
+WHERE pg_catalog.has_table_privilege($1::name,r.oid,p.privilege)
 """
 
 _COLUMN_ACL = """
-SELECT n.nspname AS schema_name, c.relname AS relation_name,
-       a.attname AS column_name, p.privilege
-FROM pg_catalog.pg_class c
-JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p(privilege)
-WHERE c.relkind IN ('r','p','v','m','f')
-AND n.nspname NOT IN ('pg_catalog','information_schema')
-AND n.nspname NOT LIKE 'pg_toast%'
-AND pg_catalog.has_column_privilege($1::name,c.oid,a.attnum,p.privilege)
+WITH columns AS MATERIALIZED (
+    SELECT n.nspname AS schema_name, c.relname AS relation_name,
+           c.oid, a.attname AS column_name, a.attnum
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+    WHERE c.relkind IN ('r','p','v','m','f')
+      AND n.nspname NOT IN ('pg_catalog','information_schema')
+      AND n.nspname NOT LIKE 'pg_toast%'
+      AND a.attnum>0 AND NOT a.attisdropped
+)
+SELECT c.schema_name, c.relation_name, c.column_name, p.privilege
+FROM columns c
+CROSS JOIN pg_catalog.unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p(privilege)
+WHERE pg_catalog.has_column_privilege($1::name,c.oid,c.attnum,p.privilege)
 """
 
 _OTHER_ACL = """
@@ -60,8 +70,9 @@ SELECT
             WHERE n.nspname NOT LIKE 'pg_temp_%'
               AND pg_catalog.has_schema_privilege($1::name,n.oid,'CREATE'))
  OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
-            WHERE c.relkind='S'
-              AND pg_catalog.has_sequence_privilege($1::name,c.oid,'USAGE,SELECT,UPDATE'))
+            WHERE CASE WHEN c.relkind='S' THEN
+              pg_catalog.has_sequence_privilege($1::name,c.oid,'USAGE,SELECT,UPDATE')
+              ELSE false END)
  OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
             JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
             WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')
@@ -70,17 +81,35 @@ SELECT
 """
 
 
+def _sqlstate(exc: Exception) -> str:
+    value = getattr(exc, "sqlstate", None)
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9A-Z]{5}", value) else "unknown"
+
+
 async def _verify_acl(conn: asyncpg.Connection, role: str, schema: str) -> None:
     tables = READ_TABLES if role == READER else MAIL_TABLES
     expected = {(schema, table, "SELECT") for table in tables}
     if role == WRITER:
         expected.add((schema, "agent_mail_messages", "INSERT"))
-    rows = await conn.fetch(_TABLE_ACL, role)
-    actual = {(r["schema_name"], r["relation_name"], r["privilege"]) for r in rows}
-    if actual != expected or await conn.fetchval(_OTHER_ACL, role):
-        raise RolePreparationError("Unexpected effective table or auxiliary privileges")
+    stage = "table_acl"
+    try:
+        rows = await conn.fetch(_TABLE_ACL, role)
+        actual = {(r["schema_name"], r["relation_name"], r["privilege"]) for r in rows}
+        if actual != expected:
+            raise RolePreparationError("Unexpected effective table privileges")
+        stage = "auxiliary_acl"
+        if await conn.fetchval(_OTHER_ACL, role):
+            raise RolePreparationError("Unexpected effective auxiliary privileges")
+        stage = "column_acl"
+        columns = await conn.fetch(_COLUMN_ACL, role)
+    except RolePreparationError:
+        raise
+    except Exception as exc:
+        raise RolePreparationError(
+            f"Role ACL observation failed: stage={stage} sqlstate={_sqlstate(exc)}"
+        ) from None
     updates = set()
-    for row in await conn.fetch(_COLUMN_ACL, role):
+    for row in columns:
         identity = (row["schema_name"], row["relation_name"], row["privilege"])
         if identity in expected:
             continue
@@ -103,6 +132,7 @@ async def prepare_roles(conn: asyncpg.Connection, *, schema: str = "public") -> 
     The only alternate database/schema is the disposable Fleet CI fixture.
     No automatic adoption, rotation, PUBLIC revocation or unrelated DDL.
     """
+    stage = "database"
     try:
         db = await conn.fetchval("SELECT current_database()")
         if not (
@@ -110,15 +140,18 @@ async def prepare_roles(conn: asyncpg.Connection, *, schema: str = "public") -> 
             or (db == "fleet_test" and re.fullmatch(r"mail_test_[0-9a-f]{32}", schema))
         ):
             raise RolePreparationError("Unexpected database or schema")
+        stage = "transaction"
         async with conn.transaction():
             await conn.execute("SET LOCAL lock_timeout='5s'")
             await conn.execute("SET LOCAL statement_timeout='15s'")
             await conn.execute("SELECT pg_catalog.pg_advisory_xact_lock(1202, 1)")
+            stage = "role_names"
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=ANY($1::name[]))",
                 [READER, WRITER],
             ):
                 raise RolePreparationError("Role already exists; reconcile without replay")
+            stage = "required_tables"
             rows = await conn.fetch(
                 """SELECT c.relname FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -129,17 +162,20 @@ async def prepare_roles(conn: asyncpg.Connection, *, schema: str = "public") -> 
                 raise RolePreparationError("Required base tables missing")
             # Refuse initial preparation after private mail provisioning.
             # Lock only the mail tables; no lock on unrelated diagnostic rows.
+            stage = "empty_mail"
             relations = ", ".join(f'"{schema}".{name}' for name in sorted(MAIL_TABLES))
             await conn.execute(f"LOCK TABLE {relations} IN SHARE ROW EXCLUSIVE MODE")
             for table in sorted(MAIL_TABLES):
                 if await conn.fetchval(f'SELECT EXISTS(SELECT 1 FROM "{schema}".{table})'):
                     raise RolePreparationError("Mail data already exists")
+            stage = "role_creation"
             for role in (READER, WRITER):
                 await conn.execute(
                     f"CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
                     "NOINHERIT NOREPLICATION NOBYPASSRLS"
                 )
                 await conn.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO {role}')
+            stage = "grants"
             for table in sorted(READ_TABLES):
                 await conn.execute(f'GRANT SELECT ON "{schema}".{table} TO {READER}')
             for table in sorted(MAIL_TABLES):
@@ -148,6 +184,7 @@ async def prepare_roles(conn: asyncpg.Connection, *, schema: str = "public") -> 
             for table, columns in sorted(UPDATE_COLUMNS.items()):
                 cols = ",".join(sorted(columns))
                 await conn.execute(f'GRANT UPDATE({cols}) ON "{schema}".{table} TO {WRITER}')
+            stage = "verification"
             for role in (READER, WRITER):
                 await _verify_acl(conn, role, schema)
                 # NOLOGIN is a mandatory postcondition, not a password setup.
@@ -157,8 +194,10 @@ async def prepare_roles(conn: asyncpg.Connection, *, schema: str = "public") -> 
                     raise RolePreparationError("Prepared role unexpectedly allows login")
     except RolePreparationError:
         raise
-    except Exception:
-        raise RolePreparationError("Role preparation failed; reconcile exact state") from None
+    except Exception as exc:
+        raise RolePreparationError(
+            f"Role preparation failed: stage={stage} sqlstate={_sqlstate(exc)}; reconcile exact state"
+        ) from None
 
 
 async def _main() -> int:

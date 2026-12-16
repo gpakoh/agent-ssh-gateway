@@ -558,6 +558,24 @@ async def test_mail_runtime_actual_roles_and_pool_lifecycle(mail_db, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_role_acl_observation_failure_is_sanitized():
+    from unittest.mock import AsyncMock
+
+    from scripts.prepare_agent_mail_roles import (
+        READER,
+        RolePreparationError,
+        _verify_acl,
+    )
+
+    conn = AsyncMock(spec=asyncpg.Connection)
+    conn.fetch.side_effect = asyncpg.UndefinedFunctionError("sensitive connection diagnostics")
+    with pytest.raises(RolePreparationError, match=r"stage=table_acl sqlstate=42883") as exc:
+        await _verify_acl(conn, READER, "public")
+    assert "sensitive" not in str(exc.value)
+    conn.fetchval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_operator_role_preparation_exact_acl_and_atomic_refusal(mail_db):
     from scripts.prepare_agent_mail_roles import (
         READER,
@@ -585,7 +603,10 @@ async def test_operator_role_preparation_exact_acl_and_atomic_refusal(mail_db):
         assert await role_count() == 0
         await admin.execute(f'CREATE TABLE "{schema}".alembic_version (version_num text)')
         await admin.execute(f'CREATE TABLE "{schema}".fleet_worker_pool (pool text, capacity integer)')
-        await admin.execute(f'CREATE TABLE "{schema}".private_probe (payload text)')
+        await admin.execute(f'CREATE TABLE "{schema}".private_probe (payload text, discarded text)')
+        await admin.execute(f'ALTER TABLE "{schema}".private_probe DROP COLUMN discarded')
+        await admin.execute(f'CREATE INDEX ON "{schema}".private_probe(payload)')
+        await admin.execute(f'CREATE SEQUENCE "{schema}".private_sequence')
         await admin.execute(f"""INSERT INTO "{schema}".alembic_version VALUES ('007_agent_mail')""")
         await admin.execute(f"""INSERT INTO "{schema}".fleet_worker_pool VALUES ('fixture', 2)""")
         with pytest.raises(RolePreparationError, match="Mail data already exists"):
