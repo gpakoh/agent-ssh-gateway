@@ -70,9 +70,18 @@ host/origin denial and cached-token revocation. Native PostgreSQL coverage
 also exercises the HTTP send/replay/inbox/open/summary/ack/reply flow
 through the SDK middleware with two fixture credentials and project grants.
 This is isolated HTTP/ASGI qualification, not an active production route
-or network acceptance. Startup deliberately does not mount this app.
-Production exposure still requires strict route binding, independent static
-fleet allowlist separation, operator-managed SQL isolation and provisioning.
+or network acceptance. The public proxy now reserves /agent-mail and all nested paths: without
+an explicitly supplied mail app it returns 404 locally, never forwards
+them to general MCP. Explicit composition binds only /agent-mail/mcp to
+the dedicated SDK app and owns its lifespan on the public proxy event
+loop. It rejects query parameters, duplicate Authorization, and use in
+legacy token mode. Other mail namespace paths are not OAuth issuance
+endpoints. The parent startup still supplies no mail app by default.
+Before production enablement, supply the existing provider and a bounded
+same-loop mail DB resource through a qualified runtime; establish actual
+SQL isolation, independent static fleet allowlist separation, operator
+provisioning and rollback protection. The new route seam alone is not
+authority to provision real credentials or private messages.
 Do not attach these handlers to the public general-purpose registry.
 
 ## Remaining exposure gates

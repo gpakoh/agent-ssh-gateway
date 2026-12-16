@@ -236,6 +236,109 @@ async def test_reserved_mail_credentials_never_reach_proxy_upstream(srv, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "audit", "enforce"])
+async def test_mail_namespace_disabled_never_forwards(srv, monkeypatch, mode):
+    monkeypatch.setattr(srv, "MCP_SCOPE_ENFORCEMENT", mode)
+    client = _FakeClient()
+    client.responses = [_FakeResp(200, {}, b"unexpected upstream") for _ in range(10)]
+    monkeypatch.setattr(srv, "_UPSTREAM_CLIENT", client)
+    app = srv.create_proxy_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://public.test",
+    ) as http:
+        for path in ("/agent-mail", "/agent-mail/", "/agent-mail/mcp",
+                     "/agent-mail/mcp/", "/agent-mail/authorize",
+                     "/agent-mail/mcp?mcp_token=faketoken"):
+            for token in ({}, {"Authorization": "Bearer faketoken"}):
+                result = await http.post(path, headers=token, json={})
+                assert result.status_code == 404
+    assert client.send_timeouts == []
+    assert client.request_timeouts == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+
+    from app.agent_mail import MailStore, MailSummary
+    from examples.mcp_server.mail_http import build_mail_http_app
+    from examples.mcp_server.mail_tools import MAIL_TOOLS
+    from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
+    from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
+
+    token_store = TokenStore(str(tmp_path / "tokens.json"))
+    token_store.prepare_durable_storage()
+    for token, profile, scopes in (
+        ("synthetic-mail", "mail-agent", ["mcp:mail:read"]),
+        ("synthetic-general", "full", ["mcp:admin"]),
+    ):
+        token_store.add(StoredTokenEntry(
+            id=token, token_hash=hash_token(token), name="fixture", profile=profile,
+            scopes=scopes, created_at=datetime.now(UTC).isoformat(),
+        ))
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(token_store)
+    provider.load_tokens()
+    db = AsyncMock(spec=MailStore)
+    db.unread_summary.return_value = MailSummary(
+        project="project-a", unread=1, senders=("project-b",), senders_truncated=False,
+    )
+    child = await build_mail_http_app(
+        db, provider, token_store, issuer_url="https://public.test",
+        resource_url="https://public.test/agent-mail/mcp", allowed_hosts=("public.test",),
+    )
+    upstream = _FakeClient()
+    monkeypatch.setattr(srv, "_UPSTREAM_CLIENT", upstream)
+
+    @asynccontextmanager
+    async def proxy_lifespan(_app):
+        yield {}
+
+    monkeypatch.setattr(srv, "_lifespan", proxy_lifespan)
+    app = srv.create_proxy_app(mail_app=child)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://public.test",
+    ) as http:
+        async def rpc(method, params=None, *, token="synthetic-mail", path="/agent-mail/mcp"):
+            headers = {"Accept": "application/json, text/event-stream",
+                       "MCP-Protocol-Version": "2025-06-18"}
+            if token is not None:
+                headers["Authorization"] = "Bearer " + token
+            return await http.post(path, headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {},
+            })
+
+        assert (await rpc("tools/list")).status_code == 503
+        async with app.router.lifespan_context(app):
+            for token in (None, "synthetic-general", "unknown"):
+                assert (await rpc("tools/list", token=token)).status_code == 401
+            result = await rpc("tools/list")
+            assert result.status_code == 200
+            assert {tool["name"] for tool in result.json()["result"]["tools"]} == MAIL_TOOLS
+            assert (await rpc("tools/list", path="/agent-mail/mcp/")).status_code == 404
+            assert (await rpc("tools/list", path="/agent-mail/token")).status_code == 404
+            assert (await rpc("tools/list", path="/agent-mail/mcp?x=1")).status_code == 400
+            duplicate = await http.post("/agent-mail/mcp", headers=[
+                ("Authorization", "Bearer synthetic-mail"),
+                ("Authorization", "Bearer synthetic-general"),
+            ], json={})
+            assert duplicate.status_code == 400
+            result = await rpc("tools/call", {
+                "name": "mail_summary", "arguments": {"request": {"project": "project-a"}},
+            })
+            assert result.json()["result"]["structuredContent"]["result"]["unread"] == 1
+            assert token_store.revoke("synthetic-mail") is not None
+            assert (await rpc("tools/list")).status_code == 401
+        assert (await rpc("tools/list")).status_code == 503
+    assert db.unread_summary.await_count == 1
+    assert upstream.send_timeouts == [] and upstream.request_timeouts == []
+    monkeypatch.setattr(srv, "MCP_AUTH_MODE", "token")
+    with pytest.raises(ValueError, match="requires OAuth"):
+        srv.create_proxy_app(mail_app=child)
+
+
+@pytest.mark.asyncio
 async def test_many_requests_share_one_client_and_only_resp_closed(srv, monkeypatch):
     """Across many proxy requests the same shared client is used and never
     closed by an individual request; only the upstream Response is released."""
