@@ -6,7 +6,8 @@ SDK dispatch, including initialize and list. Tool handlers independently
 recheck identity and project grants. No new token issuer, pool or listener.
 """
 
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -39,27 +40,38 @@ class MailRouteBoundary:
     forwarding proxy, and never inject a legacy credential.
     """
 
-    def __init__(self, app: Starlette | None):
+    def __init__(
+        self, app: Starlette | None,
+        *, runtime_factory: Callable[[], AbstractAsyncContextManager[Starlette]] | None = None,
+    ):
+        if app is not None and runtime_factory is not None:
+            raise ValueError("Mail requires one resource owner")
         self._app = app
+        self._runtime_factory = runtime_factory
         self._ready = False
 
     @asynccontextmanager
     async def lifespan(self):
-        if self._app is None:
-            yield
-            return
-        async with self._app.router.lifespan_context(self._app):
-            self._ready = True
+        async with AsyncExitStack() as stack:
             try:
+                if self._runtime_factory is not None:
+                    self._app = await stack.enter_async_context(self._runtime_factory())
+                if self._app is not None:
+                    await stack.enter_async_context(self._app.router.lifespan_context(self._app))
+                    self._ready = True
                 yield
             finally:
                 self._ready = False
+                if self._runtime_factory is not None:
+                    self._app = None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self._app is None or scope.get("path") != MAIL_PATH:
+        if scope.get("path") != MAIL_PATH or (
+            self._app is None and self._runtime_factory is None
+        ):
             await JSONResponse({"error": "not_found"}, status_code=404)(scope, receive, send)
             return
-        if not self._ready:
+        if not self._ready or self._app is None:
             await JSONResponse({"error": "mail_unavailable"}, status_code=503)(scope, receive, send)
             return
         # The dedicated stateless transport needs no query parameters.

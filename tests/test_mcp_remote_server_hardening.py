@@ -19,6 +19,7 @@ import pytest
 
 
 def test_oauth_run_prepares_durable_store_before_starting_servers(monkeypatch):
+    monkeypatch.setenv("MCP_AGENT_MAIL_ENABLED", "false")
     with patch.dict(os.environ, {"MCP_AUTH_MODE": "oauth"}, clear=False):
         import importlib
 
@@ -46,6 +47,25 @@ def test_oauth_run_prepares_durable_store_before_starting_servers(monkeypatch):
         srv.run()
 
     assert events == ["prepare", "thread-created", "thread-started", "uvicorn"]
+
+
+def test_run_rejects_invalid_mail_config_before_starting_listeners(monkeypatch):
+    import importlib
+
+    from examples.mcp_server.mail_runtime import MailRuntimeUnavailable
+
+    monkeypatch.setenv("MCP_AUTH_MODE", "oauth")
+    monkeypatch.setenv("MCP_AGENT_MAIL_ENABLED", "true")
+    monkeypatch.delenv("MCP_POSTGRES_QUERY_DSN", raising=False)
+    import examples.mcp_client_remote.server as srv
+
+    importlib.reload(srv)
+    monkeypatch.setattr(srv._mcp_mod, "PG_QUERY_DSN", None)
+    monkeypatch.setattr(srv._mcp_mod, "prepare_oauth_token_store", lambda: None)
+    monkeypatch.setattr(threading, "Thread", lambda *a, **k: pytest.fail("Listener started"))
+    monkeypatch.setattr(srv.uvicorn, "run", lambda *a, **k: pytest.fail("Public server started"))
+    with pytest.raises(MailRuntimeUnavailable, match="isolated query configuration"):
+        srv.run()
 
 
 class TestScopeEnforcementDefaultsClosed:
