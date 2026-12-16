@@ -111,6 +111,7 @@ DEFAULT_PORT = 8087
 ALLOW_NON_LOOPBACK_ENV_VAR = "MCP_STREAMABLE_HTTP_ALLOW_NON_LOOPBACK"
 BEARER_TOKEN_ENV_VAR = "MCP_STREAMABLE_HTTP_BEARER_TOKEN"
 ALLOWED_ORIGINS_ENV_VAR = "MCP_STREAMABLE_HTTP_ALLOWED_ORIGINS"
+ALLOWED_HOSTS_ENV_VAR = "MCP_STREAMABLE_HTTP_ALLOWED_HOSTS"
 TRUSTED_CLIENT_IPS_ENV_VAR = "MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS"
 TRUSTED_SERVER_IP_ENV_VAR = "MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP"
 _PRIVATE_IPV4_NETWORKS = tuple(
@@ -137,6 +138,11 @@ def require_bearer_token() -> str:
 
 def parse_allowed_origins() -> frozenset[str]:
     return _parse_allowed_origins(ALLOWED_ORIGINS_ENV_VAR)
+
+
+def parse_allowed_hosts() -> frozenset[str]:
+    raw = os.environ.get(ALLOWED_HOSTS_ENV_VAR, "")
+    return frozenset(value.strip() for value in raw.split(",") if value.strip())
 
 
 def _private_ipv4(raw: str, env_var: str) -> str:
@@ -272,6 +278,15 @@ def build_app() -> tuple[Any, str, int]:
         transport_label=TRANSPORT_LABEL,
     )
     extra_allowed_origins = parse_allowed_origins()
+    extra_allowed_hosts = set(parse_allowed_hosts())
+    # Allow configured listen/bind address so private-network clients can connect
+    # using the same host:port they are configured to reach.
+    bind_host = os.environ.get("MCP_BIND_HOST", "").strip()
+    extra_allowed_hosts.add(f"{host}:{port}")
+    if bind_host:
+        extra_allowed_hosts.add(f"{bind_host}:{port}")
+        extra_allowed_hosts.add(bind_host)
+    extra_allowed_hosts = frozenset(h for h in extra_allowed_hosts if h)
 
     clients, private_server = resolve_trusted_clients(host)
     try:
@@ -284,7 +299,7 @@ def build_app() -> tuple[Any, str, int]:
         from starlette.applications import Starlette  # noqa: PLC0415
 
         inner_app, private_app = build_private_streamable_http_apps(
-            extra_allowed_origins, frozenset({f"{private_server}:{port}"}), profile
+            extra_allowed_origins, frozenset({f"{private_server}:{port}"}) | extra_allowed_hosts, profile
         )
 
         @asynccontextmanager
@@ -313,7 +328,7 @@ def build_app() -> tuple[Any, str, int]:
             profile=profile,
         )
     else:
-        inner_app = build_inner_app(extra_allowed_origins)
+        inner_app = build_inner_app(extra_allowed_origins, extra_allowed_hosts)
         app = BearerAuthMiddleware(inner_app, token, exempt_paths=frozenset({HEALTH_CHECK_PATH}))
     app = OriginValidationMiddleware(app, extra_allowed_origins)
     return app, host, port
