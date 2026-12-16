@@ -11,6 +11,7 @@ import httpx
 from starlette.requests import Request
 
 from app.gitea_labels import observed_issue_labels, observed_priority
+from examples.mcp_server.tool_scopes import MAIL_TOKEN_PREFIX
 
 # Gitea/GitHub owner and repo names never legitimately contain "/" — this is
 # also what stops path-segment injection: gitea_client.py/github_client.py
@@ -398,11 +399,11 @@ def extract_auth_token(request: Request, valid_tokens: set[str]) -> str | None:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header.removeprefix("Bearer ")
-        if token in valid_tokens:
+        if token in valid_tokens and not token.startswith(MAIL_TOKEN_PREFIX):
             return token
         return None
     token = request.query_params.get("mcp_token", "")
-    if token and token in valid_tokens:
+    if token and token in valid_tokens and not token.startswith(MAIL_TOKEN_PREFIX):
         return token
     return None
 
@@ -626,6 +627,8 @@ def get_fleet_env() -> FleetEnv:
     port = os.environ.get("MCP_PORT", "")
     if not token:
         raise RuntimeError("MCP_PUBLIC_TOKEN is required")
+    if token.startswith(MAIL_TOKEN_PREFIX):
+        raise RuntimeError("Mail credential is not a Fleet shared token")
     if not port:
         raise RuntimeError("MCP_PORT is required")
     return {"token": token, "host": host, "port": int(port)}

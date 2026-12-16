@@ -264,9 +264,9 @@ async def test_mail_credentials_cannot_invoke_existing_tools(monkeypatch, scope_
         calls.append("async")
         return {"ok": True}
 
-    def context(scopes):
+    def context(scopes, token="synthetic"):
         return AuthenticatedUser(auth_info=AccessToken(
-            token="synthetic", client_id="mcp_static", scopes=scopes,
+            token=token, client_id="mcp_static", scopes=scopes,
         ))
 
     reset = auth_context_var.set(context(scopes))
@@ -277,6 +277,15 @@ async def test_mail_credentials_cannot_invoke_existing_tools(monkeypatch, scope_
             assert result.structuredContent["error"]["code"] == "POLICY_DENIED"
             assert result.structuredContent["error"]["details"]["policy"] == "mail_scope"
             assert result.structuredContent["error"]["details"]["mutation_occurred"] is False
+        assert calls == []
+    finally:
+        auth_context_var.reset(reset)
+
+    # A misclassified reserved token must also be denied.
+    reset = auth_context_var.set(context(["mcp:admin", "mcp:execute", "mcp:postgres"], "mcp-mail-v1_synthetic"))
+    try:
+        for name in ("execute_target_argv", "postgres_select"):
+            assert (await isolated.call_tool(name, {})).isError is True
         assert calls == []
     finally:
         auth_context_var.reset(reset)

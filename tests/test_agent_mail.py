@@ -258,7 +258,7 @@ async def test_authenticated_project_mail_round_trip(mail_db, tmp_path):
     token_store = TokenStore(str(tmp_path / "mail_tokens.json"))
     token_store.prepare_durable_storage()
     credentials = {
-        project: "synthetic-mail-" + uuid4().hex for project in (A.project, B.project)
+        project: "mcp-mail-v1_synthetic-mail-" + uuid4().hex for project in (A.project, B.project)
     }
     for project, credential in credentials.items():
         token_store.add(StoredTokenEntry(
@@ -458,7 +458,7 @@ async def test_mail_runtime_actual_roles_and_pool_lifecycle(mail_db, tmp_path):
     assert schema.startswith("mail_test_")
     tokens = TokenStore(str(tmp_path / "runtime-tokens.json"))
     tokens.prepare_durable_storage()
-    token = "synthetic-runtime-" + uuid4().hex
+    token = "mcp-mail-v1_synthetic-runtime-" + uuid4().hex
     tokens.add(StoredTokenEntry(
         id=uuid4().hex, token_hash=hash_token(token), name="fixture",
         profile="mail-agent", scopes=["mcp:mail:read", "mcp:mail:send"],

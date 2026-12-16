@@ -237,6 +237,38 @@ async def test_reserved_mail_credentials_never_reach_proxy_upstream(srv, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "audit", "enforce"])
+@pytest.mark.parametrize("auth_mode", ["oauth", "token"])
+async def test_reserved_mail_prefix_denied_without_scope_resolution(srv, monkeypatch, mode, auth_mode):
+    token = "mcp-mail-v1_synthetic"
+    monkeypatch.setattr(srv, "MCP_SCOPE_ENFORCEMENT", mode)
+    monkeypatch.setattr(srv, "MCP_AUTH_MODE", auth_mode)
+    monkeypatch.setattr(srv, "MCP_PUBLIC_TOKEN", token)
+
+    async def unavailable(_token):
+        raise RuntimeError("synthetic provider unavailable")
+
+    monkeypatch.setattr(srv._mcp_mod._auth_provider, "load_access_token", unavailable)
+    upstream = _FakeClient()
+    upstream.responses = [_FakeResp(200, {}, b"unexpected upstream") for _ in range(10)]
+    monkeypatch.setattr(srv, "_UPSTREAM_CLIENT", upstream)
+    app = srv.create_proxy_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://public.test",
+    ) as client:
+        for path, headers in (
+            ("/mcp", {"Authorization": f"Bearer {token}"}),
+            ("/mcp/postgres", {"Authorization": f"Bearer {token}"}),
+            (f"/mcp?mcp_token={token}", {}),
+        ):
+            response = await client.post(path, headers=headers, json={})
+            assert response.status_code == 403
+            assert response.json()["error"] == "mail_scope_denied"
+            assert token not in response.text
+    assert upstream.send_timeouts == [] and upstream.request_timeouts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "audit", "enforce"])
 async def test_mail_namespace_disabled_never_forwards(srv, monkeypatch, mode):
     monkeypatch.setattr(srv, "MCP_SCOPE_ENFORCEMENT", mode)
     client = _FakeClient()
@@ -270,7 +302,7 @@ async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, mon
     token_store = TokenStore(str(tmp_path / "tokens.json"))
     token_store.prepare_durable_storage()
     for token, profile, scopes in (
-        ("synthetic-mail", "mail-agent", ["mcp:mail:read"]),
+        ("mcp-mail-v1_synthetic-mail", "mail-agent", ["mcp:mail:read"]),
         ("synthetic-general", "full", ["mcp:admin"]),
     ):
         token_store.add(StoredTokenEntry(
@@ -300,7 +332,7 @@ async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, mon
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://public.test",
     ) as http:
-        async def rpc(method, params=None, *, token="synthetic-mail", path="/agent-mail/mcp"):
+        async def rpc(method, params=None, *, token="mcp-mail-v1_synthetic-mail", path="/agent-mail/mcp"):
             headers = {"Accept": "application/json, text/event-stream",
                        "MCP-Protocol-Version": "2025-06-18"}
             if token is not None:
@@ -320,7 +352,7 @@ async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, mon
             assert (await rpc("tools/list", path="/agent-mail/token")).status_code == 404
             assert (await rpc("tools/list", path="/agent-mail/mcp?x=1")).status_code == 400
             duplicate = await http.post("/agent-mail/mcp", headers=[
-                ("Authorization", "Bearer synthetic-mail"),
+                ("Authorization", "Bearer mcp-mail-v1_synthetic-mail"),
                 ("Authorization", "Bearer synthetic-general"),
             ], json={})
             assert duplicate.status_code == 400
@@ -328,7 +360,7 @@ async def test_explicit_mail_route_owns_sdk_lifespan_and_never_forwards(srv, mon
                 "name": "mail_summary", "arguments": {"request": {"project": "project-a"}},
             })
             assert result.json()["result"]["structuredContent"]["result"]["unread"] == 1
-            assert token_store.revoke("synthetic-mail") is not None
+            assert token_store.revoke("mcp-mail-v1_synthetic-mail") is not None
             assert (await rpc("tools/list")).status_code == 401
         assert (await rpc("tools/list")).status_code == 503
     assert db.unread_summary.await_count == 1

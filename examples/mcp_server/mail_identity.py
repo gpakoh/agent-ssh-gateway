@@ -18,6 +18,7 @@ from mcp.server.auth.provider import AccessToken
 from app.agent_mail import MailActor, MailDenied
 from examples.mcp_server.oauth_provider import hash_token
 from examples.mcp_server.token_store import TokenStore, _parse_expiry_epoch
+from examples.mcp_server.tool_scopes import MAIL_TOKEN_PREFIX
 
 MAIL_PROFILE = "mail-agent"
 MailScope = Literal["mcp:mail:read", "mcp:mail:send"]
@@ -64,7 +65,8 @@ async def validate_mail_access(
     try:
         if (
             access is None
-            or not access.token
+            or not access.token.startswith(MAIL_TOKEN_PREFIX)
+            or len(access.token) <= len(MAIL_TOKEN_PREFIX)
             or access.client_id != "mcp_static"
             or not access.scopes
             or not required.issubset(access.scopes)
