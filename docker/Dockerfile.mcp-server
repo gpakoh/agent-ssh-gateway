@@ -19,6 +19,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
+# Reuse this existing Debian release image for literal static systemd checks.
+# Match the currently qualified Debian 13 target package. Do not start a
+# system manager; the verifier uses a fixed timeout entrypoint, no host mounts
+# except its read-only candidate source/optional SDK, and no capabilities.
+ARG SYSTEMD_APT_VERSION=257.13-1~deb13u1
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        "systemd=${SYSTEMD_APT_VERSION}" && \
+    test "$(dpkg-query -W -f='${Version}' systemd)" = "$SYSTEMD_APT_VERSION" && \
+    systemd-analyze --version | grep -F "($SYSTEMD_APT_VERSION)" && \
+    rm -rf /var/lib/apt/lists/* && apt-get clean
+
+# Bare Ruff checks in the same mixed contract need the existing locked
+# version, but Debian requires the glibc wheels rather than Alpine's musl.
+COPY docker/systemd-verifier-requirements.txt /tmp/systemd-verifier-requirements.txt
+RUN python -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: \
+        -r /tmp/systemd-verifier-requirements.txt && \
+    test "$(command -v ruff)" = /usr/local/bin/ruff && ruff --version && \
+    rm /tmp/systemd-verifier-requirements.txt
+
 # docker CLI (client only), Compose v2, and Node/npm/npx are copied from
 # official OCI images. This keeps the runtime image daemon-free while making
 # CI independent of download.docker.com, GitHub release assets, and nodejs.org.

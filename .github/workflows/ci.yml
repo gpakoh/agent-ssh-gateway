@@ -1538,6 +1538,21 @@ jobs:
           printf '%s\n' "$MCP_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::invalid local mcp-server image id: $MCP_IMAGE_ID"; exit 1; }
           test "$(docker image inspect --format '{{.Id}}' "$MCP_IMAGE_ID")" = "$MCP_IMAGE_ID"
           echo "CI_SMOKE_MCP_IMAGE_ID=$MCP_IMAGE_ID" >> "$GITHUB_ENV"
+      - name: Qualify mixed static-unit checks in the existing MCP release image
+        run: |
+          set -euo pipefail
+          image="${CI_SMOKE_MCP_IMAGE_ID:?exact built image ID required}"
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
+          docker run --rm --pull never --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --user 1000:1000 \
+            --memory 512m --memory-swap 512m --cpus 1 --pids-limit 64 \
+            --workdir /tmp --no-healthcheck \
+            --env PATH=/usr/local/bin:/usr/bin:/bin \
+            --tmpfs /tmp:rw,nosuid,nodev,exec,size=128m \
+            --tmpfs /app/data:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid=1000,gid=1000 \
+            --entrypoint /usr/bin/timeout "$image" -s KILL 150 \
+            /app/.venv/bin/python -I -B /app/scripts/qualify_systemd_verifier.py "$image"
       - name: Build sshd executor image
         run: |
           set -euo pipefail

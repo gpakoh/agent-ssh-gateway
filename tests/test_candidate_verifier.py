@@ -60,6 +60,125 @@ def test_explicit_overlay_pin_selection(monkeypatch, tmp_path, case):
         assert candidate_verifier_module._selected_verifier_image(checks) == expected
 
 
+@pytest.mark.parametrize("case", ["disabled", "qualified", "ordinary", "mutable", "same", "other-repo", "compound", "stale"])
+def test_systemd_release_image_selection(monkeypatch, tmp_path, case):
+    _configure(monkeypatch, tmp_path)
+    base = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    alternate = "registry.invalid/mcp-server@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_VERIFIER_IMAGE", base)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_IMAGE", raising=False)
+    monkeypatch.delenv("MCP_VERIFIER_OVERLAY_BASE", raising=False)
+    monkeypatch.delenv("MCP_SYSTEMD_VERIFIER_IMAGE", raising=False)
+    monkeypatch.setenv("MCP_COMPOSE_RUNNER_IMAGE", alternate)
+    checks = ["ruff check scripts", _STATIC_SYSTEMD_CHECK]
+    if case != "disabled":
+        monkeypatch.setenv(
+            "MCP_SYSTEMD_VERIFIER_IMAGE",
+            "registry.invalid/mcp-server:latest" if case == "mutable"
+            else base if case == "same"
+            else alternate.replace("/mcp-server@", "/other@") if case == "other-repo"
+            else alternate,
+        )
+    if case == "ordinary":
+        checks = ["ruff check scripts"]
+    if case == "compound":
+        checks = [_STATIC_SYSTEMD_CHECK + " && true"]
+    if case == "stale":
+        monkeypatch.setenv("MCP_COMPOSE_RUNNER_IMAGE", alternate.replace("b" * 64, "c" * 64))
+    if case in {"mutable", "same", "other-repo", "stale"}:
+        with pytest.raises(CandidateVerificationError) as caught:
+            candidate_verifier_module._selected_systemd_verifier_image(checks)
+        assert caught.value.code == "VERIFIER_ENV_UNAVAILABLE"
+    else:
+        expected = alternate if case == "qualified" else None
+        assert candidate_verifier_module._selected_systemd_verifier_image(checks) == expected
+
+
+def test_systemd_release_image_uses_same_ordered_receipts_and_no_new_environment(monkeypatch, tmp_path):
+    staging = _configure(monkeypatch, tmp_path)
+    image = "registry.invalid/mcp-server@sha256:" + "b" * 64
+    monkeypatch.setenv("MCP_SYSTEMD_VERIFIER_IMAGE", image)
+    monkeypatch.setenv("MCP_COMPOSE_RUNNER_IMAGE", image)
+    monkeypatch.setenv("MCP_ANDROID_SDK_HOST_PATH", "/opt/android-sdk")
+    checks = ["ruff check scripts", _STATIC_SYSTEMD_CHECK, "python3 -m unittest -q"]
+    runs = []
+
+    def runner(argv, **kwargs):
+        if argv[:2] == ["docker", "run"]:
+            runs.append(argv)
+            script = kwargs["input"]
+            assert _script_checks(script) == checks
+            assert "IMAGE=" + image in script
+            run_id = _run_id_from_script(script)
+            stdout = "".join(
+                _receipt_line(run_id, image, i, command) + "\n"
+                for i, command in enumerate(checks)
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    receipt = verify_candidate_via_docker(
+        staging_root=staging, expected_sha="e" * 40, required_checks=checks, runner=runner,
+    )
+    assert receipt["verifier_image"] == image
+    assert receipt["check_count"] == 3
+    assert [c["command"] for c in receipt["checks"]] == checks
+    assert all(c["verifier_image"] == image for c in receipt["checks"])
+    assert len(runs) == 1
+    argv = runs[0]
+    assert argv[argv.index("--user") + 1] == "1000:1000"
+    assert argv[argv.index("--pull") + 1] == "never"
+    assert argv[argv.index("--workdir") + 1] == "/tmp"
+    assert "--no-healthcheck" in argv
+    assert "PATH=/usr/local/bin:/usr/bin:/bin" in argv
+    assert "--read-only" in argv
+    assert argv[argv.index("--cap-drop") + 1] == "ALL"
+    assert len([a for a in argv if a.startswith("type=volume,")]) == 1
+    assert any(a.startswith("/app/data:") for a in argv)
+    assert "/var/run/docker.sock" not in " ".join(argv)
+    assert image in argv
+
+
+def test_systemd_release_toolchain_pins_and_build_qualification():
+    import tomllib
+
+    from scripts import qualify_systemd_verifier
+
+    root = Path(__file__).resolve().parents[1]
+    lock = tomllib.loads((root / "uv.lock").read_text())
+    ruff = next(p for p in lock["package"] if p["name"] == "ruff")
+    requirements = (root / "docker/systemd-verifier-requirements.txt").read_text()
+    assert f"ruff=={ruff['version']} " in requirements
+    expected = {
+        w["hash"] for w in ruff["wheels"]
+        if "manylinux_2_17_" in w["url"] and (
+            "x86_64" in w["url"] or "aarch64" in w["url"]
+        )
+    }
+    assert len(expected) == 2
+    assert set(re.findall(r"sha256:[a-f0-9]{64}", requirements)) == expected
+    assert hashlib.sha256(qualify_systemd_verifier._TIMER.encode()).hexdigest() == (
+        "25c6da206fa8cfae5904f88ea4a51b542903626bfb9b398d4801f65e9c812508"
+    )
+    assert hashlib.sha256(qualify_systemd_verifier._SERVICE.encode()).hexdigest() == (
+        "f3fb1d935f9a54e9a40e2e30263eb52210f690bc3170faad58944f8aac2a3fe7"
+    )
+    dockerfile = (root / "docker/Dockerfile.mcp-server").read_text()
+    assert "ARG SYSTEMD_APT_VERSION=257.13-1~deb13u1" in dockerfile
+    assert '--require-hashes --no-deps --only-binary=:all:' in dockerfile
+    workflow = (root / ".github/workflows/ci.yml").read_text()
+    gate = workflow.split(
+        "- name: Qualify mixed static-unit checks in the existing MCP release image", 1,
+    )[1].split("- name: Build sshd executor image", 1)[0]
+    assert "CI_SMOKE_MCP_IMAGE_ID" in gate
+    for option in ("--pull never", "--network none", "--read-only",
+                   "--cap-drop ALL", "--user 1000:1000", "--no-healthcheck"):
+        assert option in gate
+    assert "qualify_systemd_verifier.py" in gate
+    compose = (root / "docker/docker-compose.yml").read_text()
+    assert "MCP_SYSTEMD_VERIFIER_IMAGE=${MCP_SYSTEMD_VERIFIER_IMAGE:-}" in compose
+
+
 def _run_id_from_script(script: str) -> str:
     match = re.search(r"(?m)^RUN_ID=([0-9a-f]+)$", script)
     assert match is not None, "verifier script must embed RUN_ID"

@@ -642,7 +642,7 @@ deploy_services() {
     # The plan is explicit for both directions; do not inherit stale pins
     # from docker/.env or the calling shell when the executor base changes.
     MCP_VERIFIER_OVERLAY_IMAGE="${DEPLOY_OVERLAY_IMAGE:-}" MCP_VERIFIER_OVERLAY_BASE="${DEPLOY_OVERLAY_BASE:-}" \
-      SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
+      SSH_GATEWAY_SSHD_IMAGE="$sshd_image" MCP_SERVER_IMAGE="$mcp_image" MCP_COMPOSE_RUNNER_IMAGE="$mcp_image" MCP_SYSTEMD_VERIFIER_IMAGE="$mcp_image" run_compose_up $COMPOSE up -d --no-deps --no-build "$service" || return $?
   done
 }
 
