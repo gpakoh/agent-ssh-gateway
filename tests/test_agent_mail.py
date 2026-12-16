@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
+import httpx
 import pytest
 import pytest_asyncio
 from alembic.migration import MigrationContext
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.agent_mail import MailActor, MailConflict, MailDenied, MailStore, SendMail
 from app.agent_mail_models import Mailbox, MailboxGrant, MailMessage
 from examples.mcp_client_remote.fleet.postgres_client import PostgresClient, QueryIsolationError
+from examples.mcp_server.mail_http import build_mail_http_app
 from examples.mcp_server.mail_identity import mail_actor_for_request
 from examples.mcp_server.mail_tools import MAIL_TOOLS, register_mail_tools
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
@@ -354,9 +356,67 @@ async def test_authenticated_project_mail_round_trip(mail_db, tmp_path):
     assert not sent_reply.isError
     assert sent_reply.structuredContent["result"]["thread_id"] == mid
 
-    # Revoke the durable credential while the provider still has it cached.
-    entry = token_store.find_by_hash(hash_token(credentials[B.project]))
-    assert entry is not None and token_store.revoke(entry.id) is not None
+    # Transport qualification: real HTTP JSON-RPC through SDK middleware,
+    # no injected auth context, existing DB store and exact fixture grants.
+    app = await build_mail_http_app(
+        reopened, provider, token_store,
+        issuer_url="https://mail.example.test",
+        resource_url="https://mail.example.test/mcp",
+        allowed_hosts=("mail.example.test",),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://mail.example.test",
+        ) as client:
+            async def call_http(project, credential_project, name, **fields):
+                return await client.post("/mcp", headers={
+                    "Authorization": "Bearer " + credentials[credential_project],
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-06-18",
+                }, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": {
+                        "request": {"project": project, **fields},
+                    }},
+                })
+
+            async def success(project, credential_project, name, **fields):
+                response = await call_http(project, credential_project, name, **fields)
+                assert response.status_code == 200
+                payload = response.json()["result"]
+                assert not payload["isError"]
+                return payload["structuredContent"]["result"]
+
+            outgoing = request("http-request", body="HTTP private text").model_dump()
+            denied = await call_http(B.project, A.project, "mail_send", message=outgoing)
+            assert denied.json()["result"]["isError"]
+            sent_http = await success(A.project, A.project, "mail_send", message=outgoing)
+            http_id = sent_http["id"]
+            assert (await success(A.project, A.project, "mail_send", message=outgoing))["id"] == http_id
+            assert (await success(B.project, B.project, "mail_summary"))["unread"] == 1
+            received_http = await success(
+                B.project, B.project, "mail_inbox", after_sequence=sent_http["sequence"] - 1,
+            )
+            assert received_http["messages"][0]["id"] == http_id
+            assert "body" not in received_http["messages"][0]
+            assert (await success(
+                B.project, B.project, "mail_open", message_id=http_id,
+            ))["body"] == "HTTP private text"
+            assert (await success(
+                B.project, B.project, "mail_ack", message_id=http_id,
+            ))["ack_at"] is not None
+            http_reply = request(
+                "http-reply", recipient=A.project, reply_to=http_id, body="HTTP reply",
+            ).model_dump()
+            assert (await success(
+                B.project, B.project, "mail_reply", message=http_reply,
+            ))["thread_id"] == http_id
+            # Revoke while the provider still recognizes its cached bearer.
+            entry = token_store.find_by_hash(hash_token(credentials[B.project]))
+            assert entry is not None and token_store.revoke(entry.id) is not None
+            assert (await call_http(B.project, B.project, "mail_summary")).status_code == 401
+
     with pytest.raises(MailDenied):
         await resolve(B.project, B.project, "mcp:mail:read")
     denied = await invoke(B.project, B.project, "mail_summary")

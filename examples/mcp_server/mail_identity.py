@@ -13,6 +13,7 @@ from typing import Literal
 
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
 
 from app.agent_mail import MailActor, MailDenied
 from examples.mcp_server.oauth_provider import hash_token
@@ -48,13 +49,24 @@ async def mail_actor_for_request(
     """
     if scope not in ("mcp:mail:read", "mcp:mail:send"):
         raise MailDenied("Mail access denied")
-    required = {scope, "mcp:mail:read"} if also_require_read else {scope}
+    required: set[str] = {scope, "mcp:mail:read"} if also_require_read else {scope}
+    principal = await validate_mail_access(get_access_token(), token_store, required=required)
     try:
-        access = get_access_token()
+        return MailActor(principal=principal, project=project)
+    except Exception:
+        raise MailDenied("Mail access denied") from None
+
+
+async def validate_mail_access(
+    access: AccessToken | None, token_store: TokenStore, *, required: set[str],
+) -> str:
+    """Fresh durable validation, shared by HTTP admission and tool dispatch."""
+    try:
         if (
             access is None
             or not access.token
             or access.client_id != "mcp_static"
+            or not access.scopes
             or not required.issubset(access.scopes)
         ):
             raise MailDenied("Mail access denied")
@@ -74,14 +86,15 @@ async def mail_actor_for_request(
             or not isinstance(entry.scopes, list)
             or not all(isinstance(item, str) for item in entry.scopes)
             or not set(entry.scopes).issubset({"mcp:mail:read", "mcp:mail:send"})
+            or not entry.scopes
             or not required.issubset(entry.scopes)
+            or not set(access.scopes).issubset(entry.scopes)
             or not set(access.scopes).issubset({"mcp:mail:read", "mcp:mail:send"})
             or (expiry is not None and expiry <= now)
             or (access.expires_at is not None and access.expires_at <= now)
         ):
             raise MailDenied("Mail access denied")
-        principal = mail_principal_from_token_hash(token_hash)
-        return MailActor(principal=principal, project=project)
+        return mail_principal_from_token_hash(token_hash)
     except MailDenied:
         raise
     except Exception:
