@@ -26,6 +26,7 @@ from app.agent_mail_models import Mailbox, MailboxGrant, MailMessage
 from examples.mcp_client_remote.fleet.postgres_client import PostgresClient, QueryIsolationError
 from examples.mcp_server.mail_http import build_mail_http_app
 from examples.mcp_server.mail_identity import mail_actor_for_request
+from examples.mcp_server.mail_runtime import MailRuntimeUnavailable, mail_runtime
 from examples.mcp_server.mail_tools import MAIL_TOOLS, register_mail_tools
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
 from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
@@ -421,6 +422,139 @@ async def test_authenticated_project_mail_round_trip(mail_db, tmp_path):
         await resolve(B.project, B.project, "mcp:mail:read")
     denied = await invoke(B.project, B.project, "mail_summary")
     assert denied.isError and denied.structuredContent["error"]["code"] == "POLICY_DENIED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer,reader", [
+    ("", "postgresql://reader:secret@localhost/db"),
+    ("postgresql://writer:secret@localhost/db", ""),
+    ("postgresql://writer:secret@localhost/db", "postgresql://writer:other@localhost/db"),
+    ("postgresql://writer:secret@localhost/db", "postgresql://reader:secret@other/db"),
+    ("postgresql://writer:secret@localhost/db", "postgresql://reader:secret@localhost/other"),
+    ("postgresql://writer:secret@localhost/db?host=other", "postgresql://reader:secret@localhost/db"),
+])
+async def test_mail_runtime_requires_explicit_distinct_db_configuration(writer, reader):
+    with pytest.raises(MailRuntimeUnavailable, match="Invalid mail database configuration") as exc:
+        async with mail_runtime(
+            writer, reader, None, None, issuer_url="https://mail.example.test",
+            resource_url="https://mail.example.test/agent-mail/mcp",
+            allowed_hosts=("mail.example.test",),
+        ):
+            pytest.fail("Unsafe runtime started")
+    assert "secret" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_mail_runtime_actual_roles_and_pool_lifecycle(mail_db, tmp_path):
+    raw = make_url(os.environ["FLEET_TEST_PG_DSN"]).set(drivername="postgresql")
+    assert raw.database == "fleet_test"
+    admin_dsn = raw.render_as_string(hide_password=False)
+    writer, reader = ("mail_runtime_" + uuid4().hex for _ in range(2))
+    password = uuid4().hex
+    writer_dsn = raw.set(username=writer, password=password).render_as_string(hide_password=False)
+    reader_dsn = raw.set(username=reader, password=password).render_as_string(hide_password=False)
+    async with mail_db() as session:
+        schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
+    assert schema.startswith("mail_test_")
+    tokens = TokenStore(str(tmp_path / "runtime-tokens.json"))
+    tokens.prepare_durable_storage()
+    token = "synthetic-runtime-" + uuid4().hex
+    tokens.add(StoredTokenEntry(
+        id=uuid4().hex, token_hash=hash_token(token), name="fixture",
+        profile="mail-agent", scopes=["mcp:mail:read", "mcp:mail:send"],
+        created_at=datetime.now(UTC).isoformat(),
+    ))
+    provider = GatewayOAuthProvider()
+    provider.set_token_store(tokens)
+    assert provider.load_tokens() == 1
+    access = await provider.load_access_token(token)
+    assert access is not None
+    reset = auth_context_var.set(AuthenticatedUser(auth_info=access))
+    try:
+        actor = await mail_actor_for_request(A.project, scope="mcp:mail:send", token_store=tokens)
+    finally:
+        auth_context_var.reset(reset)
+    async with mail_db.begin() as session:
+        session.add(MailboxGrant(project=actor.project, principal=actor.principal,
+                                 can_read=True, can_send=True))
+    admin = await asyncpg.connect(admin_dsn)
+    created = False
+
+    async def assert_closed(role):
+        # Backend exit can lag behind the client transport close briefly.
+        for _ in range(40):
+            if await admin.fetchval("SELECT count(*) FROM pg_stat_activity WHERE usename=$1", role) == 0:
+                return
+            await asyncio.sleep(0.05)
+        pytest.fail("Runtime database connection survived shutdown")
+
+    def runtime(w=writer_dsn, r=reader_dsn):
+        return mail_runtime(
+            w, r, provider, tokens, issuer_url="https://mail.example.test",
+            resource_url="https://mail.example.test/agent-mail/mcp",
+            allowed_hosts=("mail.example.test",), schema=schema,
+        )
+
+    try:
+        async with admin.transaction():
+            for role in (writer, reader):
+                await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+                await admin.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO {role}')
+            await admin.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO {writer}')
+            await admin.execute(f'GRANT UPDATE(last_sequence) ON "{schema}".agent_mailboxes TO {writer}')
+            await admin.execute(f'GRANT UPDATE(can_read) ON "{schema}".agent_mailbox_grants TO {writer}')
+            await admin.execute(f'GRANT INSERT, UPDATE(read_at,ack_at) ON "{schema}".agent_mail_messages TO {writer}')
+        created = True
+        with pytest.raises(MailRuntimeUnavailable):
+            async with runtime(r=admin_dsn):
+                pytest.fail("Privileged reader accepted")
+        with pytest.raises(MailRuntimeUnavailable):
+            async with runtime(w=admin_dsn):
+                pytest.fail("Privileged writer accepted")
+        async with runtime() as app:
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="https://mail.example.test",
+                ) as client:
+                    response = await client.post("/mcp", headers={
+                        "Authorization": "Bearer " + token,
+                        "Accept": "application/json, text/event-stream",
+                        "MCP-Protocol-Version": "2025-06-18",
+                    }, json={
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "mail_send", "arguments": {"request": {
+                            "project": A.project, "message": request("runtime-send").model_dump(),
+                        }}},
+                    })
+                    assert response.status_code == 200
+                    result = response.json()["result"]
+                    assert not result["isError"], result
+                    assert (await MailStore(mail_db).inbox(B))[0].id == result["structuredContent"]["result"]["id"]
+            count = await admin.fetchval("SELECT count(*) FROM pg_stat_activity WHERE usename=$1", writer)
+            assert 1 <= count <= 2
+        await assert_closed(writer)
+        await assert_closed(reader)
+
+        await admin.execute(f'GRANT SELECT(body) ON "{schema}".agent_mail_messages TO {reader}')
+        with pytest.raises(MailRuntimeUnavailable):
+            async with runtime():
+                pytest.fail("Unsafe reader ACL accepted")
+        await admin.execute(f'REVOKE SELECT(body) ON "{schema}".agent_mail_messages FROM {reader}')
+        await admin.execute(f'REVOKE INSERT ON "{schema}".agent_mail_messages FROM {writer}')
+        with pytest.raises(MailRuntimeUnavailable):
+            async with runtime():
+                pytest.fail("Incomplete writer ACL accepted")
+        await assert_closed(writer)
+        await assert_closed(reader)
+    finally:
+        try:
+            if created:
+                async with admin.transaction():
+                    for role in (writer, reader):
+                        await admin.execute(f"DROP OWNED BY {role}")
+                        await admin.execute(f"DROP ROLE {role}")
+        finally:
+            await admin.close()
 
 
 @pytest.mark.asyncio
