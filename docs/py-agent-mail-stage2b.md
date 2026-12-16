@@ -1,0 +1,66 @@
+# Agent Mail stage 2b: authenticated mailbox projections (#1202)
+
+Internal mail access primitives, built on the existing PostgreSQL store and
+MCP OAuth provider. No new service, credential, database, route or public tool
+registration in this slice. Stage 2a prepares a separate generic SQL login;
+its production activation and all-plane isolation acceptance remain required.
+
+## Identity and grant
+
+The pilot uses explicitly provisioned durable static mail-agent records, not
+ordinary OAuth consent, environment fallback, shared client_id or a claimed
+sender project. For every request the future adapter resolves an actor from
+the SDK authenticated AccessToken and a fresh exact matching TokenStore
+record. Both records must hold the required mail capability, and neither may
+mix mail and general execution scopes. Missing, duplicate, malformed, expired
+or revoked records fail closed. The domain-separated opaque principal derives
+from the canonical stored token hash; operator provisioning can derive the
+same key without obtaining the raw bearer. This is not a grant. MailStore
+still checks the explicit (principal, project) grant inside its transaction.
+Rotation changes the principal and requires deliberate grant rebinding.
+
+A durable token revoke blocks subsequent identity resolutions even if the
+OAuth provider still has an old cached token. This is a point-in-time check,
+not a transaction spanning the file token store and PostgreSQL; an already
+admitted operation can complete. DB grant revocation uses the same grant-row
+lock as MailStore operations. Public transport must re-resolve actor for each
+operation, not cache it or accept it in user input. Reply requires both read
+and send scopes and the matching DB grants. No automatic migration of existing
+OAuth clients into mail permissions.
+
+## Read and notification projections
+
+open_message allows only a participant with a read grant; missing and foreign
+message IDs return the same denial. It does not mark a message read or ack a
+task. unread_summary authorizes the target mailbox and returns its exact
+unread count and up to 10 sender project names (default 5), plus truncation
+state. Count and sender projection come from a single SQL statement snapshot.
+No subject, body, message ID, principal or request key in the summary.
+Denied, timed out and unavailable summaries must not be presented as zero.
+Future Gitea response enrichment must be best-effort, bounded, scoped to the
+actual registered project, and preserve the original tool contract.
+
+## Remaining exposure gates
+
+Do not issue mail-agent credentials or add mail scopes to ordinary OAuth
+SUPPORTED_SCOPES/DEFAULT_SCOPES/full profiles yet. Current MCP public proxy
+has off/audit/enforce modes; the internal shared FastMCP listener also has a
+separate transport path. A mail credential must be restricted at dispatch
+independently of optional proxy enforcement. Review the existing private
+listener and fleet endpoints, require authenticated OAuth and strict
+mail-only tool dispatch, no legacy bearer/query fallback, and keep the
+mail API disabled until all production isolation checks pass. Provision only
+approved registered-project grants through the operator path. Restrict
+generic SQL diagnostics to explicitly reviewed data; avoid blanket table
+grants (SSH sessions, audit, webhooks and mail are sensitive). Do not log
+message content, raw credentials or token hashes. Rollback must not expose
+private mail through legacy query or tool paths. No public activation here.
+
+## Qualification
+
+Local tests use synthetic durable token records and actual provider/SDK
+auth context, including cached-token revocation and mixed-scope rejection.
+Native Fleet PostgreSQL tests exercise the summary/open behavior and the
+complete authenticated two-project request/reply/ack flow with explicit
+fixture grants; no skipped tests accepted in that job. This is a backend
+integration test, not a live MCP tools/call or production pilot.

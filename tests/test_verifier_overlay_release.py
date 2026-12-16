@@ -136,6 +136,47 @@ def test_postdeploy_accepts_effective_pins_and_checks_selector(live, enabled):
         assert live[5] == []
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("query_env", ["MCP_POSTGRES_QUERY_DSN", "MCP_POSTGRES_QUERY_DSN="])
+def test_release_accepts_observed_optional_query_env(live, monkeypatch, enabled, query_env):
+    # CI32005: Compose emitted the bare optional key in Docker Config.Env,
+    # including after rollback. It is not a malformed overlay pin.
+    pins = PINS if enabled else release.DISABLED
+    live[1].update(dict(zip(overlay.PIN_KEYS, pins, strict=True)))
+    original = overlay._inspect
+
+    def inspect(kind, name):
+        row = original(kind, name)
+        if kind == "container" and name == overlay.OAUTH:
+            row["Config"]["Env"].append(query_env)
+        return row
+
+    monkeypatch.setattr(overlay, "_inspect", inspect)
+    parsed = overlay._env(inspect("container", overlay.OAUTH))
+    if query_env.endswith("="):
+        assert parsed["MCP_POSTGRES_QUERY_DSN"] == ""
+    else:
+        assert "MCP_POSTGRES_QUERY_DSN" not in parsed
+    assert release.release_plan("/state", BASE, MCP_REPO, SSHD_REPO) == (pins, pins)
+    release.verify_release(BASE, pins)
+
+
+@pytest.mark.parametrize("entries", [
+    ["MCP_VERIFIER_IMAGE"],
+    ["MCP_VERIFIER_OVERLAY_IMAGE"],
+    ["UNKNOWN_BARE_KEY"],
+    ["MCP_POSTGRES_QUERY_DSN", "MCP_POSTGRES_QUERY_DSN="],
+    ["MCP_POSTGRES_QUERY_DSN=", "MCP_POSTGRES_QUERY_DSN"],
+    ["BUILD_SHA=a", "BUILD_SHA=b"],
+    ["MCP_POSTGRES_QUERY_DSN", "MCP_POSTGRES_QUERY_DSN"],
+    ["=malformed"],
+    [None],
+])
+def test_release_env_refuses_ambiguous_or_unrecognized_evidence(entries):
+    with pytest.raises(overlay.ActivationError, match="invalid Docker environment evidence"):
+        overlay._env({"Config": {"Env": entries}})
+
+
 @pytest.mark.parametrize("defect", ["pins", "base", "image", "executor", "selector", "generation"])
 def test_postdeploy_refuses_drift(live, monkeypatch, defect):
     _, env, containers, images, _, _ = live

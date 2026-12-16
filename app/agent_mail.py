@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent_mail_models import Mailbox, MailboxGrant, MailMessage
@@ -64,6 +64,16 @@ class MailView(BaseModel):
     created_at: datetime
     read_at: datetime | None
     ack_at: datetime | None
+
+
+class MailSummary(BaseModel):
+    """Bounded notification projection; never contains message text or IDs."""
+
+    model_config = ConfigDict(frozen=True)
+    project: str
+    unread: int
+    senders: tuple[str, ...]
+    senders_truncated: bool
 
 
 class MailStore:
@@ -183,6 +193,66 @@ class MailStore:
                 .limit(limit)
             )
             return [MailView.model_validate(row) for row in result.scalars()]
+
+    async def open_message(self, actor: MailActor, message_id: str) -> MailView:
+        """Read a participating project's message without acknowledging it."""
+        async with self._sm.begin() as session:
+            await self._authorize(session, actor)
+            result = await session.execute(
+                select(MailMessage).where(
+                    MailMessage.id == message_id,
+                    or_(
+                        MailMessage.sender == actor.project,
+                        MailMessage.recipient == actor.project,
+                    ),
+                )
+            )
+            message = result.scalar_one_or_none()
+            if message is None:
+                raise MailDenied("Message unavailable")
+            return MailView.model_validate(message)
+
+    async def unread_summary(
+        self, actor: MailActor, *, sender_limit: int = 5
+    ) -> MailSummary:
+        """One snapshot of unread mail; a denied or failed query is not zero.
+
+        Aggregate before limiting the sender projection. Both the exact count
+        and bounded sender list are derived from the same SQL statement, so
+        concurrent sends/read receipts cannot make them internally inconsistent.
+        """
+        if type(sender_limit) is not int or not 1 <= sender_limit <= 10:
+            raise ValueError("Invalid mail sender limit")
+        async with self._sm.begin() as session:
+            await self._authorize(session, actor)
+            grouped = (
+                select(
+                    MailMessage.sender.label("sender"),
+                    func.count().label("unread"),
+                )
+                .where(
+                    MailMessage.recipient == actor.project,
+                    MailMessage.read_at.is_(None),
+                )
+                .group_by(MailMessage.sender)
+                .subquery()
+            )
+            result = await session.execute(
+                select(
+                    grouped.c.sender,
+                    func.sum(grouped.c.unread).over().label("total_unread"),
+                    func.count().over().label("total_senders"),
+                )
+                .order_by(grouped.c.unread.desc(), grouped.c.sender)
+                .limit(sender_limit)
+            )
+            rows = result.all()
+            return MailSummary(
+                project=actor.project,
+                unread=int(rows[0].total_unread) if rows else 0,
+                senders=tuple(row.sender for row in rows),
+                senders_truncated=bool(rows and rows[0].total_senders > sender_limit),
+            )
 
     async def acknowledge(
         self, actor: MailActor, message_id: str, *, read_only: bool = False
