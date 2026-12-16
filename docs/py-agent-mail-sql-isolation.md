@@ -51,6 +51,49 @@ Until those gates are met, keep real Mail inactive. Do not roll back to
 legacy generic SQL once private mail exists; preserve the restricted
 credential/disable generic access during recovery.
 
+## Bounded mail runtime composition
+
+The opt-in `examples/mcp_server/mail_runtime.py::mail_runtime` context
+owns a writer SQLAlchemy pool on the calling ASGI loop (maximum two
+connections, no overflow, bounded connection/checkout/statement/lock
+timeouts, parameter hiding, dispose on exit including failed startup).
+The caller must run the child SDK lifespan within this context. It does
+not share the Gateway process's existing SessionStore across loops or
+create a new database/service. Production startup still does not call it.
+
+Both the actual configured generic query DSN and a separately provisioned
+mail writer DSN must be explicit, use distinct logins on the same host,
+port and database, and have no URL query overrides in this pilot. The
+context reuses the actual restricted generic SQL identity guard on one
+short-lived read-only connection; compares observed database OID, server
+address/port and all three existing mail table OIDs against the writer;
+rejects privileged or member writer roles, schema CREATE, mail-table
+ownership and missing required writer privileges. No migrations, GRANT,
+role creation, credential issuance or automatic fallback. Configuration
+and connection errors are sanitized.
+
+The minimum current writer permissions are schema USAGE, SELECT on the
+three mail relations, UPDATE(last_sequence) on mailboxes, INSERT and
+UPDATE(read_at,ack_at) on messages, plus a column UPDATE privilege on
+grants because the current store uses SELECT FOR UPDATE to fence grant
+revocation. The grant-lock requirement is an explicit trusted-runtime
+authority, not permission for an MCP client to edit grants. Do not grant
+the writer unrelated tables, role membership, DDL or DELETE. The runtime
+checks required rights and selected role restrictions, not a complete
+inventory of all excess privileges. Endpoint/catalog comparison is a
+point-in-time observation, not cryptographic database identity or proof
+of every reachable SQL plane. Operator review, independent static fleet
+credential separation, live all-plane denial checks and rollback protection
+remain mandatory before production mounting/provisioning.
+
+The native disposable PostgreSQL test provisions unique synthetic reader
+and writer roles with bounded grants, exercises actual SDK HTTP mail_send
+through the owned pool, verifies the committed message with the fixture
+store, and checks startup refusals (privileged reader/writer, reader
+column grant drift and missing writer INSERT). It verifies backend
+connections close after successful and failed runtime lifespans. Local
+tests reject ambiguous or missing DSNs before connecting.
+
 ## Qualification
 
 The existing Fleet PostgreSQL job includes test_agent_mail.py. It uses
