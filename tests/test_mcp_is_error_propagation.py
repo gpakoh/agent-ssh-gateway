@@ -233,6 +233,65 @@ async def test_sync_mcp_tool_preserves_context_and_error_envelope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope_mode", ["off", "audit", "enforce"])
+@pytest.mark.parametrize("scopes", [
+    ["mcp:mail:read"],
+    ["mcp:mail:send"],
+    ["mcp:mail:read", "mcp:admin", "mcp:execute"],
+    ["mcp:mail:future"],
+])
+async def test_mail_credentials_cannot_invoke_existing_tools(monkeypatch, scope_mode, scopes):
+    from mcp.server.auth.middleware.auth_context import auth_context_var
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+    from mcp.server.auth.provider import AccessToken
+    from mcp.server.fastmcp import FastMCP
+
+    from examples.mcp_server.mcp_infra import tool_registry
+
+    monkeypatch.setenv("MCP_SCOPE_ENFORCEMENT", scope_mode)
+    isolated = FastMCP("mail-dispatch-boundary")
+    monkeypatch.setattr(tool_registry.runtime, "get_mcp", lambda: isolated)
+    monkeypatch.setattr(tool_registry, "should_register_tool", lambda _name: True)
+    calls = []
+
+    @tool_registry.register_tool("execute_target_argv")
+    def sync_tool() -> dict:
+        calls.append("sync")
+        return {"ok": True}
+
+    @tool_registry.register_tool("postgres_select")
+    async def async_tool() -> dict:
+        calls.append("async")
+        return {"ok": True}
+
+    def context(scopes):
+        return AuthenticatedUser(auth_info=AccessToken(
+            token="synthetic", client_id="mcp_static", scopes=scopes,
+        ))
+
+    reset = auth_context_var.set(context(scopes))
+    try:
+        for name in ("execute_target_argv", "postgres_select"):
+            result = await isolated.call_tool(name, {})
+            assert result.isError is True
+            assert result.structuredContent["error"]["code"] == "POLICY_DENIED"
+            assert result.structuredContent["error"]["details"]["policy"] == "mail_scope"
+            assert result.structuredContent["error"]["details"]["mutation_occurred"] is False
+        assert calls == []
+    finally:
+        auth_context_var.reset(reset)
+
+    # Existing credentials retain the existing transport policy.
+    reset = auth_context_var.set(context(["mcp:admin", "mcp:execute", "mcp:postgres"]))
+    try:
+        for name in ("execute_target_argv", "postgres_select"):
+            assert (await isolated.call_tool(name, {})).isError is False
+        assert calls == ["sync", "async"]
+    finally:
+        auth_context_var.reset(reset)
+
+
+@pytest.mark.asyncio
 async def test_sync_mcp_tool_worker_is_joined_on_anyio_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

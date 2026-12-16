@@ -45,10 +45,13 @@ actual registered project, and preserve the original tool contract.
 Do not issue mail-agent credentials or add mail scopes to ordinary OAuth
 SUPPORTED_SCOPES/DEFAULT_SCOPES/full profiles yet. Current MCP public proxy
 has off/audit/enforce modes; the internal shared FastMCP listener also has a
-separate transport path. A mail credential must be restricted at dispatch
-independently of optional proxy enforcement. Review the existing private
-listener and fleet endpoints, require authenticated OAuth and strict
-mail-only tool dispatch, no legacy bearer/query fallback, and keep the
+separate transport path. The common tool registry now denies every credential bearing a reserved
+mcp:mail: scope before either synchronous or asynchronous handler admission,
+including mixed scopes and irrespective of optional proxy enforcement.
+The shared private listener reuses these guarded wrappers. This is a
+deny-all preparation, not mail tool exposure. Before issuance, qualify an
+explicit mail-tool allowlist, the separate proxy and fleet endpoints,
+authenticated OAuth context and no legacy bearer/query fallback. Keep the
 mail API disabled until all production isolation checks pass. Provision only
 approved registered-project grants through the operator path. Restrict
 generic SQL diagnostics to explicitly reviewed data; avoid blanket table

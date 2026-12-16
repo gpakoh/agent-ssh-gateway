@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 from command_policy import CommandPolicyError
 from gateway_client import GatewayClientError
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from tool_modes import should_register_tool
 from tool_results import tool_error, tool_success
@@ -60,6 +61,26 @@ def _envelope_to_call_tool_result(envelope: dict[str, Any]):
 
 
 
+def _mail_scope_denial(name: str) -> dict[str, Any] | None:
+    """Reserve the mail credential namespace at the actual tool boundary.
+
+    Until dedicated mail handlers are qualified, no registered Gateway tool
+    is callable with mail capabilities. Mixed scopes must not widen access.
+    This check is independent of the proxy's optional scope policy and runs
+    before admission, worker submission or handler execution.
+    """
+    access = get_access_token()
+    if access is not None and any(
+        scope.startswith("mcp:mail:") for scope in access.scopes
+    ):
+        return tool_error(
+            tool=name, code="POLICY_DENIED",
+            message="Mail credentials cannot invoke this tool",
+            retryable=False, details={"policy": "mail_scope", "mutation_occurred": False},
+        )
+    return None
+
+
 def register_tool(name: str):
     """Decorator: register MCP tool only if visible in the active mode.
 
@@ -83,6 +104,9 @@ def register_tool(name: str):
 
             @functools.wraps(func)
             async def async_result_wrapper(*args, **kwargs):
+                denied = _mail_scope_denial(name)
+                if denied is not None:
+                    return _envelope_to_call_tool_result(denied)
                 result = await admitted_async_call(name, functools.partial(func, *args, **kwargs))
                 if isinstance(result, dict) and "ok" in result:
                     return _envelope_to_call_tool_result(result)
@@ -93,6 +117,9 @@ def register_tool(name: str):
 
         @functools.wraps(func)
         async def sync_result_wrapper(*args, **kwargs):
+            denied = _mail_scope_denial(name)
+            if denied is not None:
+                return _envelope_to_call_tool_result(denied)
             # FastMCP invokes plain synchronous handlers on its asyncio loop.
             # A slow SSH/Gitea call then starves OAuth /register and session
             # cleanup. AnyIO workers are separate from asyncio's default pool,
