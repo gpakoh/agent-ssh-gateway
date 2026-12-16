@@ -87,6 +87,31 @@ provisioning and rollback protection. Startup wiring alone is not
 authority to provision real credentials or private messages.
 Do not attach these handlers to the public general-purpose registry.
 
+## Dedicated credential namespace
+
+Mail credentials must start with the reserved `mcp-mail-v1_` prefix,
+which is distinct from the existing general token formats. The prefix
+is a denial boundary, not authentication: mail admission still requires
+the exact durable mail-agent record, client ID, valid scopes, revocation
+and expiry checks and the project's database grant. No production mail
+credential has been issued, so no migration of live mail tokens is
+required. Do not select this prefix for ordinary shared, healthcheck
+or extra tokens.
+
+The general public proxy rejects reserved credentials before scope
+resolution (including legacy token mode); the general tool registry
+also denies a misclassified reserved token. All five independent
+Fleet auth proxies use the same static-token extractor and reject
+reserved mail tokens even if accidentally included in their allowlist.
+Fleet startup refuses a reserved MCP_PUBLIC_TOKEN. Actual ASGI
+regressions exercise PostgreSQL, Gitea, GitHub, Docker and Context7
+proxies, with synthetic allowlist collisions, and ordinary credential
+forwarding. A mail token is not accepted on any of those routes.
+This is code-level qualification; live standalone Fleet instances, if
+any, must run this guard before a mail credential is issued. Production
+SQL isolation, operator provisioning and rollback qualification remain
+separate gates.
+
 ## Remaining exposure gates
 
 Do not issue mail-agent credentials or add mail scopes to ordinary OAuth

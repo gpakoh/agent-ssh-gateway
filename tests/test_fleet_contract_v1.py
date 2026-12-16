@@ -51,6 +51,54 @@ class _AsyncClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["postgres", "gitea", "github", "docker", "context7"])
+async def test_mail_credential_cannot_reach_standalone_fleet_even_if_allowlisted(name, monkeypatch):
+    import importlib
+
+    import httpx
+
+    server = importlib.import_module(f"fleet.{name}_server")
+    mail = "mcp-mail-v1_synthetic"
+    ordinary = "synthetic-fleet-token"
+    forwarded = []
+
+    async def upstream(request):
+        forwarded.append(request)
+        return httpx.Response(200, json={"fixture": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream), base_url="http://upstream.test",
+    ) as fake:
+        with monkeypatch.context() as patch:
+            patch.setattr(server.httpx, "AsyncClient", lambda **kwargs: fake)
+            app = server.create_auth_proxy(upstream_port=8784, valid_tokens={mail, ordinary})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fleet.test",
+        ) as client:
+            for path, headers in (
+                ("/mcp", {"Authorization": f"Bearer {mail}"}),
+                (f"/mcp?mcp_token={mail}", {}),
+                (f"/mcp?mcp_token={ordinary}", {"Authorization": f"Bearer {mail}"}),
+            ):
+                response = await client.post(path, headers=headers, json={})
+                assert response.status_code == 401
+                assert mail not in response.text
+            assert not forwarded
+            response = await client.post("/mcp", headers={"Authorization": f"Bearer {ordinary}"}, json={})
+            assert response.status_code == 200
+            assert len(forwarded) == 1
+
+
+def test_fleet_startup_refuses_reserved_mail_token(monkeypatch):
+    from fleet.shared import get_fleet_env
+
+    monkeypatch.setenv("MCP_PUBLIC_TOKEN", "mcp-mail-v1_synthetic")
+    monkeypatch.setenv("MCP_PORT", "8784")
+    with pytest.raises(RuntimeError, match="Mail credential"):
+        get_fleet_env()
+
+
+@pytest.mark.asyncio
 async def test_gitea_repo_is_minimized_and_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
     import fleet.gitea_server as server
 

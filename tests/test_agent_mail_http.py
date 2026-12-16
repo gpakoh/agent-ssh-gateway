@@ -142,10 +142,10 @@ async def test_mail_http_admission_and_revocation(tmp_path):
     token_store = TokenStore(str(tmp_path / "tokens.json"))
     token_store.prepare_durable_storage()
     for record in (
-        entry("synthetic-mail", "mail-agent", [READ, SEND]),
+        entry("mcp-mail-v1_synthetic-mail", "mail-agent", [READ, SEND]),
         entry("synthetic-general", "full", ["mcp:admin"]),
-        entry("synthetic-mixed", "mail-agent", [READ, "mcp:admin"]),
-        entry("synthetic-empty", "mail-agent", []),
+        entry("mcp-mail-v1_synthetic-mixed", "mail-agent", [READ, "mcp:admin"]),
+        entry("mcp-mail-v1_synthetic-empty", "mail-agent", []),
     ):
         token_store.add(record)
     provider = GatewayOAuthProvider()
@@ -163,37 +163,37 @@ async def test_mail_http_admission_and_revocation(tmp_path):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://mail.example.test",
         ) as client:
-            for token in (None, "unknown", "synthetic-general", "synthetic-mixed", "synthetic-empty"):
+            for token in (None, "unknown", "synthetic-general", "mcp-mail-v1_synthetic-mixed", "mcp-mail-v1_synthetic-empty"):
                 response = await rpc(client, token, "tools/list")
                 assert response.status_code == 401
-            response = await rpc(client, None, "tools/list", path="/mcp?mcp_token=synthetic-mail")
+            response = await rpc(client, None, "tools/list", path="/mcp?mcp_token=mcp-mail-v1_synthetic-mail")
             assert response.status_code == 401
-            response = await rpc(client, "synthetic-mail", "initialize", {
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "initialize", {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "mail-test", "version": "1"},
             })
             assert response.status_code == 200
             assert "mcp-session-id" not in response.headers
             assert response.json()["result"]["serverInfo"]["name"] == "py-agent-mail"
-            response = await rpc(client, "synthetic-mail", "tools/list")
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/list")
             assert {item["name"] for item in response.json()["result"]["tools"]} == MAIL_TOOLS
-            response = await rpc(client, "synthetic-mail", "tools/call", {
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/call", {
                 "name": "mail_summary", "arguments": {"request": {"project": "project-a"}},
             })
             assert response.json()["result"]["structuredContent"]["result"]["unread"] == 2
             assert db.unread_summary.await_count == 1
-            response = await rpc(client, "synthetic-mail", "tools/call", {
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/call", {
                 "name": "execute_target_argv", "arguments": {},
             })
             assert response.json()["result"]["isError"]
             for headers in ({"Host": "foreign.example.test"}, {"Origin": "https://foreign.example.test"}):
-                response = await rpc(client, "synthetic-mail", "tools/list", headers=headers)
+                response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/list", headers=headers)
                 assert response.status_code in (403, 421)
-            assert token_store.revoke("synthetic-mail") is not None
-            assert await provider.load_access_token("synthetic-mail") is not None
-            response = await rpc(client, "synthetic-mail", "tools/list")
+            assert token_store.revoke("mcp-mail-v1_synthetic-mail") is not None
+            assert await provider.load_access_token("mcp-mail-v1_synthetic-mail") is not None
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/list")
             assert response.status_code == 401
-            response = await rpc(client, "synthetic-mail", "tools/call", {
+            response = await rpc(client, "mcp-mail-v1_synthetic-mail", "tools/call", {
                 "name": "mail_summary", "arguments": {"request": {"project": "project-a"}},
             })
             assert response.status_code == 401

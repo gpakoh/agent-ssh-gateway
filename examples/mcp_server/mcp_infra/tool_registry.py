@@ -26,6 +26,7 @@ from examples.mcp_server.latency_metrics import get_tracker
 from examples.mcp_server.mcp_audit import McpAuditEvent
 from examples.mcp_server.mcp_infra import runtime
 from examples.mcp_server.mcp_infra._server_ref import server_module as _server_module
+from examples.mcp_server.tool_scopes import MAIL_TOKEN_PREFIX
 
 from .gateway_errors import (
     _gateway_error_details,
@@ -64,14 +65,15 @@ def _envelope_to_call_tool_result(envelope: dict[str, Any]):
 def _mail_scope_denial(name: str) -> dict[str, Any] | None:
     """Reserve the mail credential namespace at the actual tool boundary.
 
-    Until dedicated mail handlers are qualified, no registered Gateway tool
-    is callable with mail capabilities. Mixed scopes must not widen access.
+    No general Gateway tool is callable with mail credentials.
+    Mixed scopes or misclassified reserved tokens must not widen access.
     This check is independent of the proxy's optional scope policy and runs
     before admission, worker submission or handler execution.
     """
     access = get_access_token()
-    if access is not None and any(
-        scope.startswith("mcp:mail:") for scope in access.scopes
+    if access is not None and (
+        access.token.startswith(MAIL_TOKEN_PREFIX)
+        or any(scope.startswith("mcp:mail:") for scope in access.scopes)
     ):
         return tool_error(
             tool=name, code="POLICY_DENIED",

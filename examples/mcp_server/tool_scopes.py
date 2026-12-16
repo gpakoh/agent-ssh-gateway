@@ -6,6 +6,10 @@ TOOL_SCOPES — mapping from tool name to list of required scopes (fail-closed).
 
 from __future__ import annotations
 
+# Deliberately disjoint from existing mcp_ and OAuth token formats.
+# Prefix reserves a deny namespace; it is not proof of authentication.
+MAIL_TOKEN_PREFIX = "mcp-mail-v1_"
+
 ACCESS_PROFILES: dict[str, list[str]] = {
     "viewer": [
         "mcp:read",

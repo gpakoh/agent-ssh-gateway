@@ -18,8 +18,8 @@ from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
 
 READ = "mcp:mail:read"
 SEND = "mcp:mail:send"
-TOKEN_A = "synthetic-mail-test-a"
-TOKEN_B = "synthetic-mail-test-b"
+TOKEN_A = "mcp-mail-v1_synthetic-test-a"
+TOKEN_B = "mcp-mail-v1_synthetic-test-b"
 
 
 def _entry(raw=TOKEN_A, **overrides):
@@ -95,12 +95,15 @@ async def test_shared_static_alias_does_not_alias_principals(monkeypatch, store)
     "no_context", "wrong_client", "sdk_scope_missing", "durable_scope_missing",
     "wrong_profile", "wrong_durable_client", "refresh", "revoked",
     "expired", "invalid_expiry", "sdk_expired", "missing_record", "duplicate",
-    "durable_mixed_scope", "sdk_mixed_scope", "malformed_scope",
+    "durable_mixed_scope", "sdk_mixed_scope", "malformed_scope", "legacy_token",
 ])
 async def test_identity_fails_closed(monkeypatch, store, kind):
     entry = _entry()
     access = _access()
-    if kind == "no_context":
+    if kind == "legacy_token":
+        entry = _entry("synthetic-legacy")
+        access = _access("synthetic-legacy")
+    elif kind == "no_context":
         access = None
     elif kind == "wrong_client":
         access = _access(client_id="same-oauth-client")

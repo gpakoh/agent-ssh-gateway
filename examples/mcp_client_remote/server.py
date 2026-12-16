@@ -54,6 +54,7 @@ sys.path.insert(0, str(EXAMPLES_DIR.parent))
 from starlette.routing import Route  # noqa: E402
 from tool_modes import is_mcp_client_safe_mode  # noqa: E402
 from tool_scopes import (  # noqa: E402
+    MAIL_TOKEN_PREFIX,
     check_fleet_route,
     extract_tool_from_body,
     get_profile_scopes,
@@ -305,6 +306,14 @@ class OAuthProxyMiddleware(BaseHTTPMiddleware):
         mcp_token = request.query_params.get("mcp_token", "")
         has_bearer = auth_header.startswith("Bearer ")
         has_mcp_token = bool(mcp_token)
+
+        # Reserved mail credentials must never use the generic proxy,
+        # even when the scope resolver is unavailable or legacy mode is on.
+        if (
+            auth_header.removeprefix("Bearer ").startswith(MAIL_TOKEN_PREFIX)
+            or mcp_token.startswith(MAIL_TOKEN_PREFIX)
+        ):
+            return JSONResponse({"error": "mail_scope_denied"}, status_code=403)
 
         if MCP_AUTH_MODE == "oauth":
             if has_bearer:
