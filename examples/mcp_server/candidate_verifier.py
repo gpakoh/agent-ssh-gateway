@@ -157,7 +157,7 @@ _MAX_DURATION_MS = 604_800_000
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _ALLOWED_RECEIPT_CWD = "."
 _VERSION_PROBE_TOOLS = frozenset(
-    {"python", "python3", "uv", "pytest", "ruff", "mypy", "git"}
+    {"python", "python3", "uv", "pytest", "ruff", "mypy", "git", "systemd-analyze"}
 )
 
 # In-container evidence builder embedded into the verifier script.  It runs
@@ -177,7 +177,7 @@ import sys
 
 PREFIX = "MCP_CHECK_RECEIPT_V1:"
 TAIL_CHARS = 1500
-VERSION_TOOLS = frozenset({"python", "python3", "uv", "pytest", "ruff", "mypy", "git"})
+VERSION_TOOLS = frozenset({"python", "python3", "uv", "pytest", "ruff", "mypy", "git", "systemd-analyze"})
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 BUILTINS = frozenset({
     ".", ":", "[", "alias", "bg", "break", "builtin", "cd", "command",
@@ -735,6 +735,60 @@ def _missing_python_check_module(receipt: dict[str, Any]) -> str | None:
     return module
 
 
+# This exact static check is an OS-tool contract, not a Python entry point.
+# Do not reinterpret shell syntax, flags, globs or arbitrary executable names.
+_SYSTEMD_STATIC_PREFIX = "systemd-analyze --generators=no --man=no --recursive-errors=no verify "
+_SYSTEMD_UNIT_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
+_TOOL_PREFLIGHT_PREFIX = "MCP_VERIFY_TOOL_PREFLIGHT_V1:"
+
+
+def _is_static_systemd_check(command: str) -> bool:
+    if not command.startswith(_SYSTEMD_STATIC_PREFIX) or len(command) > 4096:
+        return False
+    paths = command[len(_SYSTEMD_STATIC_PREFIX):].split(" ")
+    return 1 <= len(paths) <= 32 and all(
+        path.endswith((".timer", ".service"))
+        and all(_SYSTEMD_UNIT_SEGMENT.fullmatch(part) for part in path.split("/"))
+        for path in paths
+    )
+
+
+def _static_tool_preflight_frame(run_id: str, image: str, index: int, command: str) -> str:
+    image_sha = hashlib.sha256(image.encode("utf-8")).hexdigest()
+    command_sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    return f"{_TOOL_PREFLIGHT_PREFIX}{run_id}:{image_sha}:{index}:{command_sha}"
+
+
+def _static_tool_preflight_failure(
+    checks: list[str], stdout: str, *, run_id: str | None, verifier_image: str | None,
+) -> CandidateVerificationError:
+    # Negative evidence only: no executed check, no synthetic success receipt.
+    if run_id is not None and verifier_image is not None:
+        for index, command in enumerate(checks):
+            if not _is_static_systemd_check(command):
+                continue
+            if stdout == _static_tool_preflight_frame(run_id, verifier_image, index, command) + "\n":
+                return CandidateVerificationError(
+                    "required systemd-analyze executable unavailable on verifier image PATH",
+                    code="VERIFIER_TOOL_UNAVAILABLE",
+                    phase="verifier_env",
+                    retryable=False,
+                    details={
+                        "phase": "verifier_env", "execution_plane": "isolated_candidate_verifier",
+                        "provenance_reason": "not_found_on_image_path_before_bootstrap",
+                        "missing_tool": "systemd-analyze", "check_index": index,
+                        "failed_check": command, "checks_executed": 0,
+                        "dependency_bootstrap_started": False, "mutation_occurred": False,
+                    },
+                )
+            # One OS tool probe is shared by all identical contracts.
+            break
+    return _receipt_failure(
+        "verifier static-tool preflight evidence is invalid",
+        code="VERIFIER_EVIDENCE_UNAVAILABLE",
+    )
+
+
 def _structured_verifier_failure(
     exit_code: int,
     checks: list[str],
@@ -755,6 +809,10 @@ def _structured_verifier_failure(
         "exit_code": int(exit_code),
         "mutation_occurred": False,
     }
+    if exit_code == 87:
+        return _static_tool_preflight_failure(
+            checks, stdout, run_id=run_id, verifier_image=verifier_image,
+        )
     if exit_code == 82:
         details["phase"] = "verifier_env"
         # Bootstrap logs are not check receipts. Never expose their raw text,
@@ -1089,6 +1147,16 @@ def build_candidate_verifier_script(
             f'[ -d {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ ! -L {_q(_PRIVATE_OVERLAY_ARTIFACT)} ] && [ -f {_q(_WHEELHOUSE_HELPER)} ] && [ ! -L {_q(_WHEELHOUSE_HELPER)} ] || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
             f'{_WHEELHOUSE_COMMAND} --verify-overlay-base {_q(overlay_base_image)} >/dev/null 2>&1 || {{ echo MCP_VERIFY_ENV_STAGE=private_overlay; exit 82; }}',
         ]
+    static_tool_preflight: list[str] = []
+    for index, check in enumerate(required_checks):
+        if _is_static_systemd_check(check):
+            frame = _q(_static_tool_preflight_frame(receipt_run_id, verifier_image, index, check))
+            static_tool_preflight = [
+                'SYSTEMD_TOOL=$(PATH="$MCP_TRUSTED_PATH" command -v systemd-analyze 2>/dev/null) || SYSTEMD_TOOL=',
+                'case "$SYSTEMD_TOOL" in /*) ;; *) SYSTEMD_TOOL= ;; esac',
+                f'[ -n "$SYSTEMD_TOOL" ] && [ -f "$SYSTEMD_TOOL" ] && [ -x "$SYSTEMD_TOOL" ] || {{ printf "%s\\n" {frame}; exit 87; }}',
+            ]
+            break
     lines = [
         "set -u",
         f"SOURCE={_q(source)}",
@@ -1099,6 +1167,7 @@ def build_candidate_verifier_script(
         'export MCP_TRUSTED_PATH',
         'MCP_CHECK_PATH=$MCP_TRUSTED_PATH',
         'export MCP_CHECK_PATH',
+        *static_tool_preflight,
         *overlay_preflight,
         'VERIFY_ROOT=$(mktemp -d /tmp/mcp-candidate-verify.XXXXXX) || exit 80',
         'cleanup() { chmod -R u+w "$VERIFY_ROOT" 2>/dev/null || true; rm -rf "$VERIFY_ROOT"; }',
@@ -1177,10 +1246,15 @@ def build_candidate_verifier_script(
         '    MCP_CHECK_PATH="$REQ_ENV/bin:$MCP_TRUSTED_PATH"',
         "  fi",
         "fi",
+        'MCP_DEPENDENCY_CHECK_PATH=$MCP_CHECK_PATH',
     ]
     for index, check in enumerate(required_checks):
         lines.extend(
             [
+                # Do not let a candidate's Python environment shadow an OS
+                # tool whose availability was established on the image PATH.
+                ('MCP_CHECK_PATH=$MCP_TRUSTED_PATH' if _is_static_systemd_check(check)
+                 else 'MCP_CHECK_PATH=$MCP_DEPENDENCY_CHECK_PATH'),
                 f"CHECK={_q(check)}",
                 'git -C "$VERIFY_ROOT/repo" status --porcelain=v1 -z --untracked-files=all >"$VERIFY_ROOT/before.status" 2>/dev/null || exit 86',
                 "python3 -c 'import time; print(time.monotonic_ns() // 1000000)' >\"$VERIFY_ROOT/t0\" || exit 86",

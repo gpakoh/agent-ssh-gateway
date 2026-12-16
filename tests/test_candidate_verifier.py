@@ -1402,6 +1402,165 @@ def test_missing_python_module_diagnostic_requires_bound_direct_invocation(
     assert "missing_module" not in err.details
 
 
+_STATIC_SYSTEMD_CHECK = (
+    "systemd-analyze --generators=no --man=no --recursive-errors=no verify "
+    "tests/fixtures/ci-buildkit-arming-witness.timer "
+    "tests/fixtures/ci-buildkit-arming-witness.service"
+)
+
+
+def test_missing_static_systemd_tool_stops_before_checkout_and_prior_checks(tmp_path: Path):
+    # No git, uv, python, systemd-analyze or even mktemp on this image PATH.
+    # A missing fixed OS tool must be classified before touching source.
+    run_id = "8826" * 8
+    image = "registry.invalid/ssh-gateway-sshd@sha256:" + "a" * 64
+    marker = tmp_path / "prior-check-ran"
+    commands = [f"printf ran > {shlex.quote(str(marker))}", _STATIC_SYSTEMD_CHECK]
+    script = build_candidate_verifier_script(
+        staging_root=tmp_path / "nonexistent-source",
+        expected_sha="a" * 40, required_checks=commands,
+        run_id=run_id, verifier_image=image,
+    )
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    result = subprocess.run(
+        ["/bin/sh"], input=script, text=True, capture_output=True,
+        env={**os.environ, "PATH": str(empty_path)}, timeout=10, check=False,
+    )
+    assert result.returncode == 87, result
+    assert not marker.exists()
+    err = candidate_verifier_module._structured_verifier_failure(
+        result.returncode, commands, result.stdout, result.stderr,
+        run_id=run_id, verifier_image=image,
+    )
+    assert err.code == "VERIFIER_TOOL_UNAVAILABLE"
+    assert err.phase == "verifier_env"
+    assert not err.retryable
+    assert err.details["check_index"] == 1
+    assert err.details["failed_check"] == _STATIC_SYSTEMD_CHECK
+    assert err.details["missing_tool"] == "systemd-analyze"
+    assert err.details["checks_executed"] == 0
+    assert err.details["dependency_bootstrap_started"] is False
+    assert err.details["mutation_occurred"] is False
+    assert "failed_receipt" not in err.details
+    for bad_stdout, bad_run, bad_image in [
+        ("", run_id, image),
+        (result.stdout * 2, run_id, image),
+        (result.stdout, "b" * 32, image),
+        (result.stdout, run_id, image + "-other"),
+    ]:
+        invalid = candidate_verifier_module._structured_verifier_failure(
+            87, commands, bad_stdout, "", run_id=bad_run, verifier_image=bad_image,
+        )
+        assert invalid.code == "VERIFIER_EVIDENCE_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("command", [
+    "systemd-analyze --generators=no --man=no --recursive-errors=no verify tests/unit.timer",
+    _STATIC_SYSTEMD_CHECK,
+])
+def test_static_systemd_check_uses_image_tool_with_normal_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
+):
+    bin_dir = tmp_path / "image-bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "systemd-analyze"
+    executable.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = --version ]; then printf 'systemd 257\\n'; exit 0; fi\n"
+        "test \"$1\" = --generators=no && test \"$2\" = --man=no && "
+        "test \"$3\" = --recursive-errors=no && test \"$4\" = verify\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + ":" + os.environ["PATH"])
+    run_id = "8827" * 8
+    image = "registry.invalid/ssh-gateway-sshd@sha256:" + "b" * 64
+    rc, stdout, _ = _run_verifier_script_locally(
+        tmp_path, ["true", command], run_id=run_id, verifier_image=image,
+    )
+    assert rc == 0, stdout
+    receipts = candidate_verifier_module._parse_check_receipts(
+        stdout, run_id=run_id, verifier_image=image, required_checks=["true", command],
+    )
+    tool = receipts[1]["primary_tool"]
+    assert tool["kind"] == "external"
+    assert tool["name"] == "systemd-analyze"
+    assert tool["sha256"] == hashlib.sha256(executable.read_bytes()).hexdigest()
+    assert tool["version"] == "systemd 257"
+
+
+def test_static_systemd_check_cannot_be_shadowed_by_candidate_venv(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname="verifier-probe"\nversion="0.1.0"\n'
+        '[project.optional-dependencies]\ndev=[]\n'
+    )
+    (repo / "uv.lock").write_text("version = 1\n")
+    (repo / ".gitignore").write_text(".venv/\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    image_bin = tmp_path / "image-bin"
+    image_bin.mkdir()
+    systemd = image_bin / "systemd-analyze"
+    systemd.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'systemd 257'; fi\nexit 0\n")
+    systemd.chmod(0o755)
+    shadow_marker = tmp_path / "shadow-executed"
+    fake_uv = image_bin / "uv"
+    fake_uv.write_text(
+        '#!/bin/sh\nmkdir -p .venv/bin\n'
+        'printf "#!/bin/sh\\nexit 0\\n" > .venv/bin/project-probe\n'
+        f'printf "%s\\n" {shlex.quote("#!/bin/sh")} '
+        f'{shlex.quote("touch " + shlex.quote(str(shadow_marker)))} '
+        "'exit 1' > .venv/bin/systemd-analyze\n"
+        'chmod +x .venv/bin/project-probe .venv/bin/systemd-analyze\n'
+    )
+    fake_uv.chmod(0o755)
+    checks = ["project-probe", _STATIC_SYSTEMD_CHECK, "project-probe"]
+    run_id = "8828" * 8
+    # Deliberately use the ordinary dependency-bootstrap path, not an overlay.
+    image = "registry.invalid/ssh-gateway-sshd:test"
+    script = build_candidate_verifier_script(
+        staging_root=repo, expected_sha=sha, required_checks=checks,
+        run_id=run_id, verifier_image=image,
+    ).replace("SOURCE=/candidate-src", f"SOURCE={shlex.quote(str(repo))}", 1)
+    result = subprocess.run(
+        ["/bin/sh"], input=script, text=True, capture_output=True,
+        env={**os.environ, "PATH": str(image_bin) + ":" + os.environ["PATH"]},
+        timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not shadow_marker.exists()
+    receipts = candidate_verifier_module._parse_check_receipts(
+        result.stdout, run_id=run_id, verifier_image=image, required_checks=checks,
+    )
+    assert [receipt["exit_code"] for receipt in receipts] == [0, 0, 0]
+    assert receipts[1]["primary_tool"]["sha256"] == hashlib.sha256(systemd.read_bytes()).hexdigest()
+    assert receipts[1]["primary_tool"]["version"] == "systemd 257"
+    assert receipts[0]["primary_tool"]["sha256"] == receipts[2]["primary_tool"]["sha256"]
+
+
+@pytest.mark.parametrize("command", [
+    _STATIC_SYSTEMD_CHECK + " && true",
+    _STATIC_SYSTEMD_CHECK + "\ntrue",
+    _STATIC_SYSTEMD_CHECK + " --root=/",
+    _STATIC_SYSTEMD_CHECK + " ../outside.service",
+    _STATIC_SYSTEMD_CHECK + " /etc/systemd/system/a.service",
+    "echo systemd-analyze",
+    "systemd-analyze verify tests/example.timer",
+    "systemd-analyze --generators=no --man=no --recursive-errors=no verify tests/*.timer",
+])
+def test_static_systemd_preflight_does_not_reinterpret_shell_or_other_contracts(command: str):
+    script = build_candidate_verifier_script(
+        staging_root=Path("/not-used"), expected_sha="a" * 40, required_checks=[command],
+    )
+    assert "MCP_VERIFY_TOOL_PREFLIGHT_V1:" not in script
+
+
 def test_real_verifier_script_missing_executable_reports_environment_plane(tmp_path: Path) -> None:
     """Exercise actual POSIX shell and verifier-owned frame, not a mocked receipt."""
     command = "mcp-verifier-nonexistent-executable-882 --version"
