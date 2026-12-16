@@ -1,0 +1,2 @@
+# Standalone Ruff in the existing Debian MCP release; glibc x86_64/aarch64 wheels from uv.lock.
+ruff==0.16.1 --hash=sha256:39897739f112253ee4fdd2e8aa9a4f9ded99fb2be367d5f31dfa4ded6025584c --hash=sha256:30affbcedf59ad5703d9c91f82266e02b47739f797e1a7b6e158e5526a6dae38

@@ -1356,6 +1356,32 @@ def _pinned_image_reference(value: str) -> bool:
     )
 
 
+def _selected_systemd_verifier_image(required_checks: list[str]) -> str | None:
+    """Reuse the digest-pinned Debian MCP release for the *entire* check list.
+
+    The deploy controller supplies this reference, never a project, check
+    string or receipt. Ordinary contracts retain their existing executor or
+    overlay. No cross-image receipt splicing or second candidate checkout.
+    """
+    if not any(_is_static_systemd_check(check) for check in required_checks):
+        return None
+    image = os.environ.get("MCP_SYSTEMD_VERIFIER_IMAGE", "")
+    if not image:
+        return None
+    if (
+        not _pinned_image_reference(image)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:-]*/mcp-server@sha256:[0-9a-f]{64}", image)
+        or image == _validated_image()
+        or image != os.environ.get("MCP_COMPOSE_RUNNER_IMAGE", "")
+    ):
+        raise _cfg_failure(
+            "invalid or non-current pinned systemd verifier release image",
+            code="VERIFIER_ENV_UNAVAILABLE",
+            phase="verifier_env",
+        )
+    return image
+
+
 def _selected_verifier_image(required_checks: list[str]) -> tuple[str, str]:
     """Select an independently operator-pinned overlay for the qualified subset.
 
@@ -1472,6 +1498,7 @@ def build_ephemeral_verifier_argv(
     container_name: str | None = None,
     android_sdk_host_path: str | None = None,
     local_image_only: bool = False,
+    systemd_release: bool = False,
 ) -> list[str]:
     """Build the fixed-security docker argv for one disposable verifier."""
     volume_subpath = _validated_volume_subpath(staging_root)
@@ -1488,7 +1515,7 @@ def build_ephemeral_verifier_argv(
     return [
         "docker",
         "run",
-        *(["--pull", "never"] if local_image_only else []),
+        *(["--pull", "never"] if local_image_only or systemd_release else []),
         "-i",
         "--rm",
         "--name",
@@ -1512,8 +1539,17 @@ def build_ephemeral_verifier_argv(
         "--mount",
         f"type=volume,src={volume_name},dst={_CONTAINER_SOURCE},volume-subpath={volume_subpath},readonly",
         *sdk_mount_args,
+        # The already-installed Debian release has its own user and declared
+        # data volume. Override that volume with a bounded private tmpfs; no
+        # application state, runtime env or Docker socket is inherited.
+        *([
+            "--workdir", "/tmp",
+            "--no-healthcheck",
+            "--env", "PATH=/usr/local/bin:/usr/bin:/bin",
+            "--tmpfs", "/app/data:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid=1000,gid=1000",
+        ] if systemd_release else []),
         "--user",
-        "mcpuser",
+        "1000:1000" if systemd_release else "mcpuser",
         "--entrypoint",
         "/usr/bin/timeout",
         image,
@@ -1602,7 +1638,8 @@ def verify_candidate_via_docker(
     """
     staging = _validated_staging_root(staging_root)
     volume_name = _validated_volume_name()
-    image, overlay_base = _selected_verifier_image(required_checks)
+    systemd_image = _selected_systemd_verifier_image(required_checks)
+    image, overlay_base = (systemd_image, "") if systemd_image else _selected_verifier_image(required_checks)
     timeout = _verification_timeout()
     container_name = _new_verifier_container_name()
     run_id = secrets.token_hex(16)
@@ -1623,6 +1660,7 @@ def verify_candidate_via_docker(
         container_name=container_name,
         android_sdk_host_path=_validated_android_sdk_host_path(),
         local_image_only=bool(overlay_base),
+        systemd_release=systemd_image is not None,
     )
 
     cleanup: Literal["removed", "absent", "unproven"] = "unproven"

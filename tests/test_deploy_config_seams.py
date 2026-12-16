@@ -735,7 +735,7 @@ set -euo pipefail
 COMPOSE=fake-compose
 PRIVATE_MCP_TARGET_OWNER="$1"
 run_compose_up() {
-    printf '%s|%s|%s|%s\\n' "${@: -1}" "${MCP_SERVER_IMAGE:-}" "${SSH_GATEWAY_SSHD_IMAGE:-}" "${MCP_COMPOSE_RUNNER_IMAGE:-}"
+    printf '%s|%s|%s|%s|%s\\n' "${@: -1}" "${MCP_SERVER_IMAGE:-}" "${SSH_GATEWAY_SSHD_IMAGE:-}" "${MCP_COMPOSE_RUNNER_IMAGE:-}" "${MCP_SYSTEMD_VERIFIER_IMAGE:-}"
 }
 """ + deploy_fn + 'deploy_services gateway-pinned mcp-pinned sshd-pinned\n'
         result = subprocess.run(
@@ -766,7 +766,7 @@ run_compose_up() {
     @pytest.mark.parametrize("target", ["mcp-server", "mcp-oauth", ""])
     def test_deploy_pins_verifier_image_into_mcp_oauth_environment(self, target):
         oauth = next(row for row in self._observed_deploy(target) if row[0] == "mcp-oauth")
-        assert oauth == ["mcp-oauth", "mcp-pinned", "sshd-pinned", "mcp-pinned"]
+        assert oauth == ["mcp-oauth", "mcp-pinned", "sshd-pinned", "mcp-pinned", "mcp-pinned"]
 
 
 class TestDeployVerifiesRunningProvenance:

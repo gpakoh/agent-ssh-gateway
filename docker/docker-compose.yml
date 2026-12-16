@@ -372,6 +372,9 @@ services:
       - MCP_TASK_CANDIDATE_ROOT=${MCP_TASK_CANDIDATE_ROOT:-/var/lib/mcp-candidates}
       - MCP_TASK_CANDIDATE_VOLUME_NAME=${MCP_TASK_CANDIDATE_VOLUME_NAME:-ssh-gateway-mcp-candidates}
       - MCP_VERIFIER_IMAGE=${SSH_GATEWAY_SSHD_IMAGE:-web-ssh-gateway-sshd:latest}
+      # Same digest-pinned MCP release, qualified during its existing build.
+      # Empty preserves the original verifier selection for standalone dev.
+      - MCP_SYSTEMD_VERIFIER_IMAGE=${MCP_SYSTEMD_VERIFIER_IMAGE:-}
       # Independently qualified local image; both immutable pins required.
       # A changed SSHD digest disables the old overlay without changing SSHD.
       - MCP_VERIFIER_OVERLAY_IMAGE=${MCP_VERIFIER_OVERLAY_IMAGE:-}
