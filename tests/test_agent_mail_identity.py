@@ -2,14 +2,17 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp import FastMCP
 
-from app.agent_mail import MailDenied
+from app.agent_mail import MailDenied, MailStore, MailSummary
 from examples.mcp_server import mail_identity
+from examples.mcp_server.mail_tools import MAIL_TOOLS, register_mail_tools
 from examples.mcp_server.oauth_provider import GatewayOAuthProvider, hash_token
 from examples.mcp_server.token_store import StoredTokenEntry, TokenStore
 
@@ -132,6 +135,68 @@ async def test_identity_fails_closed(monkeypatch, store, kind):
     _authenticated(monkeypatch, access)
     with pytest.raises(MailDenied, match="^Mail access denied$"):
         await mail_identity.mail_actor_for_request("project-a", scope=SEND, token_store=store)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_scopes,durable_scopes", [
+    ([SEND], [READ, SEND]),
+    ([READ, SEND], [SEND]),
+    ([SEND], [SEND]),
+])
+async def test_mail_reply_requires_both_scopes_in_one_observation(
+    store, monkeypatch, sdk_scopes, durable_scopes,
+):
+    store.add(_entry(scopes=durable_scopes))
+    _authenticated(monkeypatch, _access(scopes=sdk_scopes))
+    db = AsyncMock(spec=MailStore)
+    mcp = FastMCP("mail-test")
+    await register_mail_tools(mcp, db, store)
+    result = await mcp.call_tool("mail_reply", {"request": {
+        "project": "project-a",
+        "message": {
+            "recipient": "project-b", "request_key": "reply",
+            "subject": "Re", "body": "Hello", "reply_to": "a" * 32,
+        },
+    }})
+    assert result.isError
+    assert result.structuredContent["error"]["code"] == "POLICY_DENIED"
+    db.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mail_toolset_requires_empty_registry_and_fresh_identity(store, monkeypatch):
+    store.add(_entry())
+    db = AsyncMock(spec=MailStore)
+    db.unread_summary.return_value = MailSummary(
+        project="project-a", unread=2, senders=("project-b",), senders_truncated=False,
+    )
+    mcp = FastMCP("mail-test")
+    await register_mail_tools(mcp, db, store)
+    assert {tool.name for tool in await mcp.list_tools()} == MAIL_TOOLS
+    with pytest.raises(ValueError, match="must be empty"):
+        await register_mail_tools(mcp, db, store)
+    _authenticated(monkeypatch, None)
+    denied = await mcp.call_tool("mail_summary", {"request": {"project": "project-a"}})
+    assert denied.isError
+    db.unread_summary.assert_not_awaited()
+    _authenticated(monkeypatch, _access())
+    result = await mcp.call_tool("mail_summary", {"request": {"project": "project-a"}})
+    assert not result.isError and result.structuredContent["result"]["unread"] == 2
+    assert db.unread_summary.await_count == 1
+    db.unread_summary.side_effect = RuntimeError("private connection " + TOKEN_A)
+    result = await mcp.call_tool("mail_summary", {"request": {"project": "project-a"}})
+    assert result.isError and result.structuredContent["error"]["code"] == "SOURCE_UNAVAILABLE"
+    assert TOKEN_A not in str(result.structuredContent)
+    db.send.side_effect = RuntimeError("private commit failure " + TOKEN_A)
+    result = await mcp.call_tool("mail_send", {"request": {
+        "project": "project-a", "message": {
+            "recipient": "project-b", "request_key": "send",
+            "subject": "Subject", "body": "Hello",
+        },
+    }})
+    assert result.isError
+    assert result.structuredContent["error"]["code"] == "MUTATION_OUTCOME_UNKNOWN"
+    assert TOKEN_A not in str(result.structuredContent)
 
 
 @pytest.mark.asyncio
