@@ -28,11 +28,13 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
 from app.workspace.registry import get_registry
 from examples.mcp_server.agent_paths import managed_source_bundle_path
@@ -307,16 +309,40 @@ def secure_copy_and_verify(
     return snapshot
 
 
+# Only successful full proofs are reusable, and only inside this process.
+# The path scopes the observation to its existing publication/trust domain;
+# the digest, not a path, timestamp, or Git head alone, proves a warm hit.
+_BUNDLE_PROOF_CACHE_MAX = 128
+_PROVEN_BUNDLE_DIGESTS: OrderedDict[tuple[str, str], str] = OrderedDict()
+_BUNDLE_PROOF_LOCK = Lock()
+
+
+def _remember_bundle_proof(key: tuple[str, str], digest: str) -> None:
+    with _BUNDLE_PROOF_LOCK:
+        _PROVEN_BUNDLE_DIGESTS[key] = digest
+        _PROVEN_BUNDLE_DIGESTS.move_to_end(key)
+        while len(_PROVEN_BUNDLE_DIGESTS) > _BUNDLE_PROOF_CACHE_MAX:
+            _PROVEN_BUNDLE_DIGESTS.popitem(last=False)
+
+
 def bind_publication_bytes(bundle_path: Path, expected: str) -> ManagedSourcePublication:
     """Prove semantics and capture the digest over the SAME snapshot bytes.
 
-    The control plane makes one private snapshot of the published artifact
-    and runs the complete evidence chain (single advertised head equal to
-    *expected*, ``git bundle verify``, scratch clone pinned to *expected*)
-    plus the SHA-256 computation on those identical bytes. The returned
-    digest therefore describes bytes the trusted plane fully proved --
-    workers later demand exactly this digest from their own private copy.
+    On a miss the control plane makes one private snapshot and runs the
+    complete evidence chain (single advertised head, bundle verify, scratch
+    clone at the expected commit) and computes SHA-256 over those same bytes.
+    A warm hit re-reads the artifact and requires the exact digest of a
+    successful proof from this process. A changed artifact needs a new full
+    proof; there is no persistent cache or metadata-only shortcut. Workers
+    still demand the proven digest from their own private copy.
     """
+    key = (os.path.abspath(bundle_path), expected)
+    with _BUNDLE_PROOF_LOCK:
+        previous = _PROVEN_BUNDLE_DIGESTS.get(key)
+    if previous is not None and capture_bundle_digest(bundle_path) == previous:
+        _remember_bundle_proof(key, previous)
+        return ManagedSourcePublication(path=str(bundle_path), sha256=previous)
+
     snapshot, sha256 = capture_private_snapshot(bundle_path)
     try:
         if _bundle_head(snapshot) != expected:
@@ -327,6 +353,7 @@ def bind_publication_bytes(bundle_path: Path, expected: str) -> ManagedSourcePub
     finally:
         snapshot.unlink(missing_ok=True)
         snapshot.parent.rmdir()
+    _remember_bundle_proof(key, sha256)
     return ManagedSourcePublication(path=str(bundle_path), sha256=sha256)
 
 
@@ -992,12 +1019,11 @@ def ensure_managed_source_bundle(
     local/dev mode).  Once ``MCP_AGENT_SOURCE_ROOT`` is configured, an exact
     full commit id is mandatory and publication fails closed.
 
-    Every accepted artifact is bound cryptographically: the control plane
-    takes one private snapshot of the published bytes and runs the full
-    semantic proof AND the SHA-256 capture over those identical snapshot
-    bytes (:func:`bind_publication_bytes`).  The returned digest therefore
-    describes exactly the bytes that were proven -- workers later demand
-    this digest from their own private copy.
+    Every accepted artifact is bound cryptographically to a full semantic
+    proof over a private snapshot. An exact process-local SHA-256 hit can
+    reuse that proof without another snapshot or scratch clone
+    (:func:`bind_publication_bytes`). Workers still demand the proven
+    digest from their own private copy.
 
     When the local object database does not contain the requested commit
     (``git cat-file -e`` → *fatal: bad object*), a safe fallback fetches the
