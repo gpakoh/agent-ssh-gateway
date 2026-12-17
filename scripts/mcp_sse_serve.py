@@ -195,6 +195,9 @@ def is_origin_allowed(origin: str | None, extra_allowed: frozenset[str]) -> bool
       scheme, any port) -> allowed by default.
     - Origin present and exactly matches an entry in extra_allowed
       (MCP_HTTP_ALLOWED_ORIGINS) -> allowed.
+    - Browser-extension origins (chrome-extension://, moz-extension://,
+      safari-web-extension://) allowed only when explicitly configured via
+      MCP_STREAMABLE_HTTP_ALLOW_BROWSER_EXTENSION_ORIGINS=true.
     - Anything else -> rejected.
     """
     if not origin:
@@ -202,7 +205,14 @@ def is_origin_allowed(origin: str | None, extra_allowed: frozenset[str]) -> bool
     if origin in extra_allowed:
         return True
     host = _origin_host(origin)
-    return host is not None and host.lower() in LOOPBACK_HOSTS
+    if host is not None and host.lower() in LOOPBACK_HOSTS:
+        return True
+    allow_ext = os.environ.get("MCP_STREAMABLE_HTTP_ALLOW_BROWSER_EXTENSION_ORIGINS", "").strip().lower() == "true"
+    if allow_ext:
+        lowered = origin.lower()
+        if lowered.startswith(("chrome-extension://", "moz-extension://", "safari-web-extension://")):
+            return True
+    return False
 
 
 class OriginValidationMiddleware:
@@ -239,7 +249,30 @@ class OriginValidationMiddleware:
             await response(scope, receive, send)
             return
 
-        await self.app(scope, receive, send)
+        if scope.get("method") == "OPTIONS" and origin and is_origin_allowed(origin, self._extra_allowed):
+            from starlette.responses import Response  # noqa: PLC0415
+            req_headers = headers.get(b"access-control-request-headers", b"content-type, authorization, mcp-session-id")
+            response = Response(status_code=204, headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                "Access-Control-Allow-Headers": req_headers.decode("latin-1"),
+                "Access-Control-Max-Age": "600",
+                "Vary": "Origin",
+            })
+            await response(scope, receive, send)
+            return
+
+        async def send_with_cors(message: dict) -> None:
+            if message.get("type") == "http.response.start" and origin and is_origin_allowed(origin, self._extra_allowed):
+                hdrs = list(message.get("headers") or [])
+                names = {k.lower() for k, _ in hdrs}
+                if b"access-control-allow-origin" not in names:
+                    hdrs.append((b"access-control-allow-origin", origin.encode("latin-1")))
+                    hdrs.append((b"vary", b"Origin"))
+                    message = {**message, "headers": hdrs}
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors)
 
 
 class BearerAuthMiddleware:
@@ -346,10 +379,16 @@ def _extend_sdk_transport_security(mcp_instance: Any, extra_origins: frozenset[s
 
     Only appends — never removes the SDK's own sane loopback defaults.
     """
-    if not extra_origins:
-        return
+    allow_ext = os.environ.get("MCP_STREAMABLE_HTTP_ALLOW_BROWSER_EXTENSION_ORIGINS", "").strip().lower() == "true"
     settings = mcp_instance.settings.transport_security
-    settings.allowed_origins = list(settings.allowed_origins) + list(extra_origins)
+    # For private-network browser-extension clients, disable SDK DNS-rebinding
+    # Origin enforcement (our OriginValidationMiddleware + bearer already gate access).
+    # This avoids SDK wildcard-matching quirks across mcp versions.
+    if allow_ext:
+        settings.enable_dns_rebinding_protection = False
+        return
+    if extra_origins:
+        settings.allowed_origins = list(settings.allowed_origins) + list(extra_origins)
 
 
 def build_inner_app(extra_allowed_origins: frozenset[str] = frozenset()) -> Any:
