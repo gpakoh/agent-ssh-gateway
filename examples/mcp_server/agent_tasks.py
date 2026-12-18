@@ -62,6 +62,7 @@ AGENT_ARTIFACT_FILENAMES: dict[str, str] = {
 }
 _AGENT_ARTIFACTS_BY_FILENAME = {filename: key for key, filename in AGENT_ARTIFACT_FILENAMES.items()}
 AGENT_STALE_AFTER_SECONDS = 600
+AGENT_STATUS_FRESHNESS_LOG_TAIL_LINES = 40
 AGENT_REASONING_LOOP_AFTER_SECONDS = 120
 AGENT_REASONING_LOOP_MIN_LINES = 10
 AGENT_REASONING_LOOP_CONTINUATION_PROMPT = "Продолжай"
@@ -2757,6 +2758,122 @@ def _merge_valid_runtime_activity(
     return semantic_activity
 
 
+def _fresh_log_activity(
+    files: dict[str, dict[str, Any]],
+    now_epoch: int,
+    stale_after_seconds: int,
+) -> dict[str, Any] | None:
+    """Return fresh log metadata, or None when the log is absent or stale."""
+    activity = _latest_activity({"log": files.get("log") or {}}, now_epoch)
+    age = activity.get("age_seconds")
+    if not isinstance(age, int) or age >= stale_after_seconds:
+        return None
+    return activity
+
+
+def _structured_execution_seen(log_stdout: str) -> bool:
+    """Detect structural tool/execution markers in a bounded log tail.
+
+    This is deliberately narrower than generic "useful activity" matching:
+    a fresh log containing only narrator text or a reasoning loop must not
+    be promoted to evidence of continued execution.
+    """
+    return bool(
+        _OPENCODE_TOOL_ACTIVITY_RE.search(log_stdout) is not None
+        or any(marker in log_stdout for marker in _USEFUL_AGENT_ACTIVITY_MARKERS)
+    )
+
+
+def _fresh_execution_evidence(
+    *,
+    files: dict[str, dict[str, Any]],
+    startup: dict[str, Any],
+    active: bool,
+    terminal: bool,
+    runner_heartbeat_fresh: bool,
+    now_epoch: int,
+    stale_after_seconds: int,
+    log_stdout: str | None,
+    runtime_status_valid: bool,
+) -> dict[str, Any]:
+    """Report liveness evidence without claiming semantic progress.
+
+    A validated runtime marker proves only that useful work started once; a
+    fresh log mtime proves only that bytes were written. Neither proves that
+    semantic progress is still happening. Structured tool/execution markers in
+    a bounded log tail are supporting evidence of continued activity, never
+    certainty of progress. The result is reported alongside the unchanged
+    stale-semantic-progress signal so noisy loops cannot be silently masked.
+    """
+    evidence: dict[str, Any] = {
+        "observed": False,
+        "confirms_semantic_progress": False,
+        "log_fresh": False,
+        "log_age_seconds": None,
+        "heartbeat_fresh": bool(runner_heartbeat_fresh),
+        "runtime_marker_valid": bool(runtime_status_valid),
+        "structured_execution_seen": False,
+        "log_tail_read": log_stdout is not None,
+    }
+    if terminal or not active or not runner_heartbeat_fresh:
+        return evidence
+    if startup.get("useful_agent_activity_seen") is not True or not runtime_status_valid:
+        return evidence
+    log_activity = _fresh_log_activity(files, now_epoch, stale_after_seconds)
+    if log_activity is None:
+        return evidence
+    evidence["log_fresh"] = True
+    evidence["log_age_seconds"] = log_activity.get("age_seconds")
+    if log_stdout is None:
+        return evidence
+    evidence["structured_execution_seen"] = _structured_execution_seen(log_stdout)
+    evidence["observed"] = evidence["structured_execution_seen"]
+    return evidence
+
+
+def _status_fresh_execution_log_stdout(
+    run_cmd,
+    *,
+    project: str,
+    task_id: str,
+    files: dict[str, dict[str, Any]],
+    startup: dict[str, Any],
+    active: bool,
+    terminal: bool,
+    runner_heartbeat_fresh: bool,
+    runtime_status_valid: bool,
+    reconciliation_state: str | None,
+    semantic_stale: bool,
+    now_epoch: int,
+    stale_after_seconds: int,
+    tail_lines: int,
+) -> str | None:
+    """Read a bounded tail only when a stale snapshot needs disambiguation.
+
+    Keeping this guarded preserves the cheap metadata-only status path for
+    ordinary polling and for every confirmed stall/conflict. In the narrow
+    false-positive case (valid runtime marker, fresh heartbeat, fresh log,
+    stale semantic artifacts), a bounded tail is the minimum evidence needed
+    to tell continuing structured execution from a noisy reasoning loop.
+    The log text is used for boolean detection only and is not returned.
+    """
+    if reconciliation_state is not None or not semantic_stale:
+        return None
+    if terminal or not active or not runner_heartbeat_fresh or not runtime_status_valid:
+        return None
+    if startup.get("useful_agent_activity_seen") is not True:
+        return None
+    if _fresh_log_activity(files, now_epoch, stale_after_seconds) is None:
+        return None
+    log = read_agent_log_tail(
+        run_cmd,
+        project=project,
+        task_id=task_id,
+        tail_lines=tail_lines,
+    )
+    return str(log.get("stdout", ""))
+
+
 def _reasoning_loop_micro_pattern(log_stdout: str) -> dict[str, Any]:
     """Measure a low-information short-utterance loop in an agent log tail.
 
@@ -3021,11 +3138,11 @@ def agent_task_status(
 ) -> dict[str, Any]:
     """Return a lightweight task snapshot for cheap operator polling.
 
-    Unlike inspect_agent_task(), this does not read the live log tail and does
-    not run reasoning-loop detectors that need log text. It is intended as the
-    first polling surface while an agent is normally running; operators can
-    escalate to inspect_agent_task only when the compact verdict needs deeper
-    log-backed diagnosis.
+    Unlike inspect_agent_task(), this does not run reasoning-loop detectors.
+    It normally uses artifact metadata only, but reads a short bounded log
+    tail when a validated runtime marker, fresh heartbeat and fresh log could
+    otherwise cause a false likely_hung verdict. That tail is used only to
+    confirm structured execution markers; its text is never returned.
     """
     validate_task_id(task_id)
     if isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int):
@@ -3068,6 +3185,7 @@ def agent_task_status(
 
     files = {
         "status": _task_file_stat(run_cmd, project=project, task_id=task_id, filename="agent-status.md"),
+        "log": _task_file_stat(run_cmd, project=project, task_id=task_id, filename=AGENT_LOG_FILENAME),
         "heartbeat": _task_file_stat(
             run_cmd, project=project, task_id=task_id, filename=AGENT_HEARTBEAT_FILENAME
         ),
@@ -3197,6 +3315,36 @@ def agent_task_status(
         startup=startup,
         proxy_status=proxy_status,
     )
+    semantic_age = semantic_activity.get("age_seconds")
+    status_log_stdout = _status_fresh_execution_log_stdout(
+        run_cmd,
+        project=project,
+        task_id=task_id,
+        files=files,
+        startup=startup,
+        active=active,
+        terminal=terminal,
+        runner_heartbeat_fresh=runner_heartbeat_fresh,
+        runtime_status_valid=runtime_status.get("valid") is True,
+        reconciliation_state=reconciliation.get("state"),
+        semantic_stale=(
+            isinstance(semantic_age, int) and semantic_age >= stale_after_seconds
+        ),
+        now_epoch=now,
+        stale_after_seconds=stale_after_seconds,
+        tail_lines=AGENT_STATUS_FRESHNESS_LOG_TAIL_LINES,
+    )
+    fresh_execution = _fresh_execution_evidence(
+        files=files,
+        startup=startup,
+        active=active,
+        terminal=terminal,
+        runner_heartbeat_fresh=runner_heartbeat_fresh,
+        now_epoch=now,
+        stale_after_seconds=stale_after_seconds,
+        log_stdout=status_log_stdout,
+        runtime_status_valid=runtime_status.get("valid") is True,
+    )
     reconciliation["last_useful_activity"] = semantic_activity
     likely_hung = bool(active and not terminal and isinstance(semantic_age, int) and semantic_age >= stale_after_seconds)
     if reconciliation.get("state") is not None:
@@ -3216,7 +3364,11 @@ def agent_task_status(
     elif startup.get("dead_time_kind") == "opencode_startup":
         verdict = "startup_stalled"
     elif likely_hung:
-        verdict = "likely_hung"
+        if fresh_execution["observed"]:
+            verdict = "progress_unconfirmed"
+            likely_hung = False
+        else:
+            verdict = "likely_hung"
     elif active and startup.get("useful_agent_activity_seen"):
         verdict = "running"
     elif active:
@@ -3230,7 +3382,7 @@ def agent_task_status(
         "agent_status": {
             "project": project,
             "task_id": task_id,
-            "purpose": "cheap polling without log tail",
+            "purpose": "cheap polling; bounded log tail only for ambiguous freshness",
         },
     }
     if verdict in {
@@ -3240,6 +3392,7 @@ def agent_task_status(
         "startup_timeout",
         "startup_stalled",
         "likely_hung",
+        "progress_unconfirmed",
         "needs_attention",
         "unknown",
     }:
@@ -3273,6 +3426,7 @@ def agent_task_status(
         "failure": failure,
         "acceptance": gate_ledger,
         "startup": startup,
+        "fresh_execution": fresh_execution,
         "stale_after_seconds": stale_after_seconds,
         "execution_started": execution_started,
         "awaiting_executor": awaiting_executor,
@@ -3476,10 +3630,6 @@ def inspect_agent_task(
         runner_heartbeat_fresh=runner_heartbeat_fresh,
         heartbeat=heartbeat,
     )
-    likely_hung = bool(active and not terminal and isinstance(semantic_age, int) and semantic_age >= stale_after_seconds)
-    if reconciliation.get("state") is not None:
-        likely_hung = True
-
     log = read_agent_log_tail(run_cmd, project=project, task_id=task_id, tail_lines=tail_lines)
     startup = _agent_startup_diagnostics(
         status=status_token,
@@ -3498,7 +3648,22 @@ def inspect_agent_task(
         startup=startup,
         proxy_status=proxy_status,
     )
+    log_stdout = str(log.get("stdout", ""))
+    fresh_execution = _fresh_execution_evidence(
+        files=files,
+        startup=startup,
+        active=active,
+        terminal=terminal,
+        runner_heartbeat_fresh=runner_heartbeat_fresh,
+        now_epoch=now,
+        stale_after_seconds=stale_after_seconds,
+        log_stdout=log_stdout,
+        runtime_status_valid=runtime_status.get("valid") is True,
+    )
     reconciliation["last_useful_activity"] = semantic_activity
+    likely_hung = bool(active and not terminal and isinstance(semantic_age, int) and semantic_age >= stale_after_seconds)
+    if reconciliation.get("state") is not None:
+        likely_hung = True
     reasoning_loop = _detect_agent_reasoning_loop(
         log_stdout=str(log.get("stdout", "")),
         files=files,
@@ -3548,7 +3713,11 @@ def inspect_agent_task(
         verdict = "emitted_invoke_stall"
         likely_hung = True
     elif likely_hung:
-        verdict = "likely_hung"
+        if fresh_execution["observed"]:
+            verdict = "progress_unconfirmed"
+            likely_hung = False
+        else:
+            verdict = "likely_hung"
     elif active and startup.get("useful_agent_activity_seen"):
         verdict = "running"
     elif active:
@@ -3577,6 +3746,7 @@ def inspect_agent_task(
         "failure": failure,
         "acceptance": gate_ledger,
         "startup": startup,
+        "fresh_execution": fresh_execution,
         "reasoning_loop": reasoning_loop,
         "trailing_colon_stall": trailing_colon_stall,
         "emitted_invoke_stall": emitted_invoke_stall,
