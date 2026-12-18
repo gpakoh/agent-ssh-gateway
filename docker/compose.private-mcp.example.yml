@@ -33,7 +33,10 @@ services:
       MCP_AGENT_BACKEND_ROUTER_ENABLED: "true"
       MCP_AGENT_FLEET_ENABLED: ${MCP_AGENT_FLEET_ENABLED:-true}
       MCP_OPENCODE_FLEET_ADMISSION_ENABLED: ${MCP_OPENCODE_FLEET_ADMISSION_ENABLED:-false}
-      MCP_AGENT_FLEET_GENERATION_RECOVERY: ${MCP_AGENT_FLEET_GENERATION_RECOVERY:-true}
+      # The OAuth admin plane owns startup fleet generation recovery.
+      # This second transport lacks its agent-sshd startup ordering contract.
+      MCP_AGENT_FLEET_GENERATION_RECOVERY: "false"
+      OPENCODE_UPGRADE_GATE_ENABLED: "false"
       MCP_AGENT_FLEET_POOL: ${MCP_AGENT_FLEET_POOL:-ssh-gateway/agent-sshd}
       MCP_AGENT_FLEET_CAPACITY: ${MCP_AGENT_FLEET_CAPACITY:-64}
       MCP_AGENT_STATE_ROOT: ${MCP_AGENT_STATE_ROOT:-/var/lib/mcp-agent/state}

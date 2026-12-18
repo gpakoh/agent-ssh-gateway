@@ -153,6 +153,8 @@ def test_private_compose_full_access_requires_bearer_and_reuses_admin_credential
     assert env["MCP_GATEWAY_PROJECT_ROOT"].startswith("${MCP_OAUTH_PROJECT_ROOT:")
     assert env["GATEWAY_SSH_KEY_PATH"] == "/app/ssh_key"
     assert env["WORKSPACE_READONLY"] == "false"
+    assert env["MCP_AGENT_FLEET_GENERATION_RECOVERY"] == "false"
+    assert env["OPENCODE_UPGRADE_GATE_ENABLED"] == "false"
     volumes = service["volumes"]
     assert any(isinstance(v, dict) and v.get("target") == "/var/run/docker.sock" and
                v.get("bind", {}).get("create_host_path") is False for v in volumes)
