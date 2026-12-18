@@ -9,6 +9,9 @@ services:
       MCP_ACCESS_PROFILE: full
       MCP_GATEWAY_WRITE_MODE: full
       MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED: "true"
+      # Static Bearer transport has no SDK OAuth context. Privileged tools
+      # consult MCP_TOKEN_SCOPES when there is no per-request OAuth token.
+      MCP_TOKEN_SCOPES: "mcp:read,mcp:project,mcp:handoff,mcp:agent-run,mcp:execute,mcp:repo,mcp:docker,mcp:docker:admin,mcp:postgres,mcp:docs,mcp:admin"
       GATEWAY_API_KEY: ${MCP_OAUTH_GATEWAY_API_KEY:?set MCP_OAUTH_GATEWAY_API_KEY}
       GITEA_TOKEN: ${GITEA_TOKEN:?set GITEA_TOKEN}
       GITEA_API_BASE: ${GITEA_API_BASE:-}

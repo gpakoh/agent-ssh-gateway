@@ -144,6 +144,9 @@ def test_private_compose_full_access_requires_bearer_and_reuses_admin_credential
     assert env["MCP_ACCESS_PROFILE"] == "full"
     assert env["MCP_GATEWAY_WRITE_MODE"] == "full"
     assert env["MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED"] == "true"
+    from examples.mcp_server.tool_scopes import get_profile_scopes
+
+    assert set(env["MCP_TOKEN_SCOPES"].split(",")) == set(get_profile_scopes("full"))
     assert env["GATEWAY_API_KEY"].startswith("${MCP_OAUTH_GATEWAY_API_KEY:")
     assert env["GITEA_TOKEN"].startswith("${GITEA_TOKEN:")
     assert env["GITEA_API_BASE"] == "${GITEA_API_BASE:-}"
