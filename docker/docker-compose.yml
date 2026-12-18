@@ -192,9 +192,10 @@ services:
     networks:
       internal_net: {}
     ports:
-      # Bind to a private interface only (default loopback). Set MCP_BIND_HOST
-      # in docker/.env for an isolated private network address (e.g. vmbr2).
-      - "${MCP_BIND_HOST:-127.0.0.1}:8087:8087"
+      # mcp-private-proxy owns the private host address and forwards here.
+      # Keep the container port published on loopback; override only when no
+      # host proxy owns the external listener.
+      - "${MCP_PORT_BIND_HOST:-127.0.0.1}:8087:8087"
     environment:
       - GATEWAY_BASE_URL=http://web-ssh-gateway:8085
       - GATEWAY_API_KEY=${MCP_GATEWAY_API_KEY:?set MCP_GATEWAY_API_KEY}
