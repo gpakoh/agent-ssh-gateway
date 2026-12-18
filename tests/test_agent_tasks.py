@@ -5085,3 +5085,242 @@ class TestTerminalHeartbeatConflict:
         assert lightweight["verdict"] != "finished"
         assert lightweight["reconciliation"]["state"] == "terminal_conflict_live_runner"
         assert lightweight["reconciliation"]["terminal_claim_conflict"] is True
+
+
+class TestFreshExecutionEvidence:
+    TASK_ID = "a12345678901"
+    NOW = 2_000
+    STALE = 840
+    STRUCTURED_LOG = (
+        "→ Read examples/mcp_server/agent_tasks.py\n"
+        "Explore Agent found the call sites.\n"
+        "→ Grep likely_hung in agent_tasks.py\n"
+        "Explore Agent returned three matches.\n"
+    )
+    NOISY_LOG = "\n".join(
+        [
+            "I should execute the verification gates now.",
+            "Let me run the tests and checks together.",
+            "I'll run ruff, mypy, compileall, and diff check.",
+            "I need to execute the full gate set.",
+            "Давай запущу все проверки сейчас.",
+            "I will run the required verification batch.",
+            "Let me execute the tests and static checks.",
+            "I should run the checks in one batch.",
+            "I'll verify with tests, ruff and mypy.",
+            "I need to run all required checks now.",
+            "Давай снова проверю тесты и статические проверки.",
+            "I will run the full verification batch.",
+        ]
+    ) + "\n"
+
+    @staticmethod
+    def _runner(cwd):
+        def run_cmd(_project: str, command: str) -> dict:
+            result = subprocess.run(
+                ["sh", "-c", command],
+                cwd=cwd,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            return {
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "exit_code": result.returncode,
+            }
+
+        return run_cmd
+
+    def _task_dir(
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        status_text="Status: running\n",
+        log_text=None,
+        heartbeat_state="running",
+        with_heartbeat=True,
+        runtime_source="private_output_classifier",
+        with_runtime=True,
+    ):
+        monkeypatch.delenv("MCP_AGENT_STATE_ROOT", raising=False)
+        td = tmp_path / ".ai-bridge" / "tasks" / self.TASK_ID
+        td.mkdir(parents=True)
+        (td / "agent-status.md").write_text(status_text, encoding="utf-8")
+        (td / "consensus.md").write_text("# Agent consensus\n", encoding="utf-8")
+        (td / "attempt-state.json").write_text(
+            json.dumps(
+                {"attempt_id": "attempt-1", "fingerprint": "fp", "job_id": "job-1"}
+            ),
+            encoding="utf-8",
+        )
+        if log_text is not None:
+            (td / "opencode-output.log").write_text(log_text, encoding="utf-8")
+        if with_heartbeat:
+            (td / "agent-heartbeat.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "state": heartbeat_state,
+                        "phase": "loop",
+                        "updated_at": "2026-09-03T12:00:00Z",
+                        "updated_epoch": self.NOW - 20,
+                        "runner_pid": 123,
+                        "exit_code": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        if with_runtime:
+            (td / "agent-runtime.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "phase": "runtime",
+                        "source": runtime_source,
+                        "started_at": "2026-09-03T12:00:00Z",
+                        "started_epoch": self.NOW - self.STALE,
+                        "runner_pid": 123,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return td
+
+    def _ages(self, td, *, stale=None, overrides=None):
+        stamp = self.NOW - (self.STALE if stale is None else stale)
+        for child in td.iterdir():
+            os.utime(child, (stamp, stamp))
+        for name, age in (overrides or {}).items():
+            os.utime(td / name, (self.NOW - age, self.NOW - age))
+
+    def _snapshots(self, tmp_path, td, *, job_status=None, **kwargs):
+        runner = self._runner(tmp_path)
+        common = dict(
+            project="my-proj",
+            task_id=self.TASK_ID,
+            stale_after_seconds=600,
+            now_epoch=self.NOW,
+        )
+        if job_status is not None:
+            common["job_status"] = job_status
+        return (
+            agent_task_status(runner, **common),
+            inspect_agent_task(
+                runner,
+                **common,
+                reasoning_loop_after_seconds=60,
+                **kwargs,
+            ),
+        )
+
+    def _running_job(self, job_id):
+        return {"job_id": job_id, "status": "running"}
+
+    def test_incident_fresh_structured_log_keeps_stale_marker_visible(self, tmp_path, monkeypatch):
+        td = self._task_dir(tmp_path, monkeypatch, log_text=self.STRUCTURED_LOG)
+        self._ages(td, overrides={"opencode-output.log": 5, "agent-heartbeat.json": 20})
+        status, inspect = self._snapshots(
+            tmp_path, td, job_status=self._running_job
+        )
+
+        for result in (status, inspect):
+            assert result["likely_hung"] is False
+            assert result["verdict"] == "progress_unconfirmed"
+            assert result["last_useful_activity"]["age_seconds"] == self.STALE
+            assert result["last_useful_activity"]["source"] in {"status", "consensus"}
+            assert result["fresh_execution"]["observed"] is True
+            assert result["fresh_execution"]["structured_execution_seen"] is True
+            assert result["fresh_execution"]["confirms_semantic_progress"] is False
+            assert result["fresh_execution"]["log_age_seconds"] == 5
+        assert status["log_included"] is False
+        assert status["next"]["inspect_agent_task"]["task_id"] == self.TASK_ID
+        assert "recovery" not in inspect
+
+    def test_heartbeat_only_does_not_mask_stale_semantic_progress(self, tmp_path, monkeypatch):
+        td = self._task_dir(tmp_path, monkeypatch)
+        self._ages(td, overrides={"agent-heartbeat.json": 20})
+        status, inspect = self._snapshots(
+            tmp_path, td, job_status=self._running_job
+        )
+
+        for result in (status, inspect):
+            assert result["runner_heartbeat_fresh"] is True
+            assert result["fresh_execution"]["observed"] is False
+            assert result["likely_hung"] is True
+            assert result["verdict"] == "likely_hung"
+
+    def test_noisy_log_does_not_mask_stale_semantic_progress(self, tmp_path, monkeypatch):
+        td = self._task_dir(tmp_path, monkeypatch, log_text=self.NOISY_LOG)
+        self._ages(td, overrides={"opencode-output.log": 5, "agent-heartbeat.json": 20})
+        status, inspect = self._snapshots(
+            tmp_path, td, job_status=self._running_job
+        )
+
+        assert status["fresh_execution"]["structured_execution_seen"] is False
+        assert status["fresh_execution"]["observed"] is False
+        assert status["likely_hung"] is True
+        assert status["verdict"] == "likely_hung"
+        assert inspect["reasoning_loop"]["detected"] is True
+        assert inspect["likely_hung"] is True
+        assert inspect["verdict"] == "reasoning_loop"
+        assert inspect["recovery"]["replacement_allowed_now"] is False
+
+    def test_stale_structured_log_does_not_mask_stale_semantic_progress(self, tmp_path, monkeypatch):
+        td = self._task_dir(tmp_path, monkeypatch, log_text=self.STRUCTURED_LOG)
+        self._ages(td, overrides={"agent-heartbeat.json": 20})
+        status, inspect = self._snapshots(
+            tmp_path, td, job_status=self._running_job
+        )
+
+        for result in (status, inspect):
+            assert result["fresh_execution"]["log_fresh"] is False
+            assert result["fresh_execution"]["observed"] is False
+            assert result["likely_hung"] is True
+            assert result["verdict"] == "likely_hung"
+
+    def test_terminal_task_with_fresh_log_is_not_reopened(self, tmp_path, monkeypatch):
+        td = self._task_dir(
+            tmp_path,
+            monkeypatch,
+            status_text="Status: needs-review\n",
+            log_text=self.STRUCTURED_LOG,
+            with_heartbeat=False,
+        )
+        self._ages(td, overrides={"opencode-output.log": 5})
+        status, inspect = self._snapshots(tmp_path, td)
+
+        for result in (status, inspect):
+            assert result["terminal"] is True
+            assert result["verdict"] == "finished"
+            assert result["likely_hung"] is False
+            assert result["fresh_execution"]["observed"] is False
+
+    def test_terminal_conflict_with_fresh_log_preserves_reconciliation_gate(self, tmp_path, monkeypatch):
+        td = self._task_dir(
+            tmp_path,
+            monkeypatch,
+            status_text="Status: needs-review\n",
+            log_text=self.STRUCTURED_LOG,
+        )
+        self._ages(
+            td,
+            overrides={
+                "opencode-output.log": 5,
+                "agent-heartbeat.json": 20,
+                "attempt-state.json": 30,
+            },
+        )
+
+        def completed_job(job_id):
+            return {"job_id": job_id, "status": "completed"}
+
+        status, inspect = self._snapshots(tmp_path, td, job_status=completed_job)
+
+        for result in (status, inspect):
+            assert result["reconciliation"]["state"] == "terminal_conflict_live_runner"
+            assert result["likely_hung"] is True
+            assert result["verdict"] == "terminal_conflict_live_runner"
+            assert result["fresh_execution"]["observed"] is False
+        assert inspect["recovery"]["replacement_allowed_now"] is False
