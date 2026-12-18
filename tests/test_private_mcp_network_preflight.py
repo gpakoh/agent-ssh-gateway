@@ -152,7 +152,13 @@ def test_private_compose_full_access_requires_bearer_and_reuses_admin_credential
     assert env["GITEA_API_BASE"] == "${GITEA_API_BASE:-}"
     assert env["MCP_GATEWAY_PROJECT_ROOT"].startswith("${MCP_OAUTH_PROJECT_ROOT:")
     assert env["GATEWAY_SSH_KEY_PATH"] == "/app/ssh_key"
+    assert env["MCP_SSH_TARGETS_FILE"] == "/run/ssh-targets/targets.json"
+    assert env["MCP_SSH_TARGET_KEY_DIR"] == "/run/ssh-targets/keys"
+    assert env["SITE_MEDIA_WORKER_TOKEN"].startswith("${SITE_MEDIA_WORKER_TOKEN:")
+    assert env["MEDIA_API_BASE_URL"] == "http://media-processing:8091"
     assert env["WORKSPACE_READONLY"] == "false"
+    assert service["networks"]["media_net"] == {}
+    assert overlay["networks"]["media_net"]["external"] is True
     assert env["MCP_AGENT_FLEET_GENERATION_RECOVERY"] == "false"
     assert env["OPENCODE_UPGRADE_GATE_ENABLED"] == "false"
     volumes = service["volumes"]

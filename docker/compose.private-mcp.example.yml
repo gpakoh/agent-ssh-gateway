@@ -19,16 +19,22 @@ services:
       GITEA_FORWARDED_PROTO: ${GITEA_FORWARDED_PROTO:-}
       GITEA_TRUSTED_REMOTE_HOSTS: ${GITEA_TRUSTED_REMOTE_HOSTS:-}
       GITHUB_TOKEN: ${MCP_OAUTH_GITHUB_TOKEN:-}
+      SITE_MEDIA_WORKER_TOKEN: ${SITE_MEDIA_WORKER_TOKEN:?operator media client secret required}
+      MEDIA_API_BASE_URL: http://media-processing:8091
       GATEWAY_SSH_HOST: ${MCP_OAUTH_SSH_HOST:?set MCP_OAUTH_SSH_HOST}
       GATEWAY_SSH_PORT: ${MCP_OAUTH_SSH_PORT:?set MCP_OAUTH_SSH_PORT}
       GATEWAY_SSH_USERNAME: ${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
       GATEWAY_SSH_KEY_PATH: /app/ssh_key
+      MCP_SSH_TARGETS_FILE: /run/ssh-targets/targets.json
+      MCP_SSH_TARGET_KEY_DIR: /run/ssh-targets/keys
+      MCP_OPERATOR_DEPLOYMENT_CONTRACTS: ${MCP_OPERATOR_DEPLOYMENT_CONTRACTS:-}
       MCP_AGENT_EXECUTOR_SSH_HOST: ${MCP_AGENT_EXECUTOR_SSH_HOST:-agent-sshd}
       MCP_AGENT_EXECUTOR_SSH_PORT: ${MCP_AGENT_EXECUTOR_SSH_PORT:-2222}
       MCP_AGENT_EXECUTOR_SSH_USERNAME: ${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
       MCP_AGENT_EXECUTOR_SSH_KEY_PATH: /app/ssh_key
       MCP_GATEWAY_PROJECT_ROOT: ${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}
       MCP_PROJECT_MAP_JSON: ${MCP_OAUTH_PROJECT_MAP_JSON:-}
+      MCP_OAUTH_ASTRO_SITES_ROOT: ${MCP_OAUTH_ASTRO_SITES_ROOT:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}/astra/sites}
       MCP_ALLOWED_PROJECT_ROOTS: ${MCP_ALLOWED_PROJECT_ROOTS:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}}
       MCP_AGENT_BACKEND_ROUTER_ENABLED: "true"
       MCP_AGENT_FLEET_ENABLED: ${MCP_AGENT_FLEET_ENABLED:-true}
@@ -86,16 +92,35 @@ services:
         read_only: true
       - ${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:rw
       - type: bind
+        source: ${MCP_COMFYUI_CONFIG_ROOT:?set existing ComfyUI config checkout}
+        target: ${MCP_COMFYUI_CONFIG_ROOT:?set existing ComfyUI config checkout}
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MCP_OAUTH_ASTRO_SITES_ROOT:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}/astra/sites}
+        target: ${MCP_OAUTH_ASTRO_SITES_ROOT:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}/astra/sites}
+        read_only: false
+        bind:
+          create_host_path: false
+      - ${MCP_SSH_TARGETS_CONFIG_SOURCE:?operator-owned targets JSON required}:/run/ssh-targets/targets.json:ro
+      - ${MCP_SSH_LXC103_KEY_SOURCE:?operator-owned lxc103 key required}:/run/ssh-targets/keys/lxc103:ro
+      - ${MCP_SSH_LXC104_KEY_SOURCE:?operator-owned lxc104 key required}:/run/ssh-targets/keys/lxc104:ro
+      - type: bind
         source: /run/docker.sock
         target: /var/run/docker.sock
         bind:
           create_host_path: false
     networks:
       internal_net: {}
+      media_net: {}
       private_mcp_macvlan:
         ipv4_address: ${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:?set private MCP address}
 
 networks:
+  media_net:
+    external: true
+    name: quart-media-internal
   private_mcp_macvlan:
     external: true
     name: ${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:?set existing private macvlan name}
