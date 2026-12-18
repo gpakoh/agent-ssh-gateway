@@ -2,6 +2,88 @@
 # Reuses the exact destination address from the private auth policy.
 services:
   mcp-server:
+    # FULL parity for the private browser bridge is explicitly bearer-only.
+    # The Streamable HTTP entrypoint disables trusted-IP auth in this mode.
+    environment:
+      MCP_GATEWAY_TOOL_MODE: mcp_client_write
+      MCP_ACCESS_PROFILE: full
+      MCP_GATEWAY_WRITE_MODE: full
+      MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED: "true"
+      GATEWAY_API_KEY: ${MCP_OAUTH_GATEWAY_API_KEY:?set MCP_OAUTH_GATEWAY_API_KEY}
+      GITEA_TOKEN: ${GITEA_TOKEN:?set GITEA_TOKEN}
+      GITEA_API_BASE: ${GITEA_API_BASE:-}
+      GITEA_FORWARDED_HOST: ${GITEA_FORWARDED_HOST:-}
+      GITEA_FORWARDED_PROTO: ${GITEA_FORWARDED_PROTO:-}
+      GITEA_TRUSTED_REMOTE_HOSTS: ${GITEA_TRUSTED_REMOTE_HOSTS:-}
+      GITHUB_TOKEN: ${MCP_OAUTH_GITHUB_TOKEN:-}
+      GATEWAY_SSH_HOST: ${MCP_OAUTH_SSH_HOST:?set MCP_OAUTH_SSH_HOST}
+      GATEWAY_SSH_PORT: ${MCP_OAUTH_SSH_PORT:?set MCP_OAUTH_SSH_PORT}
+      GATEWAY_SSH_USERNAME: ${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
+      GATEWAY_SSH_KEY_PATH: /app/ssh_key
+      MCP_AGENT_EXECUTOR_SSH_HOST: ${MCP_AGENT_EXECUTOR_SSH_HOST:-agent-sshd}
+      MCP_AGENT_EXECUTOR_SSH_PORT: ${MCP_AGENT_EXECUTOR_SSH_PORT:-2222}
+      MCP_AGENT_EXECUTOR_SSH_USERNAME: ${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
+      MCP_AGENT_EXECUTOR_SSH_KEY_PATH: /app/ssh_key
+      MCP_GATEWAY_PROJECT_ROOT: ${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}
+      MCP_PROJECT_MAP_JSON: ${MCP_OAUTH_PROJECT_MAP_JSON:-}
+      MCP_ALLOWED_PROJECT_ROOTS: ${MCP_ALLOWED_PROJECT_ROOTS:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}}
+      MCP_AGENT_BACKEND_ROUTER_ENABLED: "true"
+      MCP_AGENT_FLEET_ENABLED: ${MCP_AGENT_FLEET_ENABLED:-true}
+      MCP_OPENCODE_FLEET_ADMISSION_ENABLED: ${MCP_OPENCODE_FLEET_ADMISSION_ENABLED:-false}
+      MCP_AGENT_FLEET_GENERATION_RECOVERY: ${MCP_AGENT_FLEET_GENERATION_RECOVERY:-true}
+      MCP_AGENT_FLEET_POOL: ${MCP_AGENT_FLEET_POOL:-ssh-gateway/agent-sshd}
+      MCP_AGENT_FLEET_CAPACITY: ${MCP_AGENT_FLEET_CAPACITY:-64}
+      MCP_AGENT_STATE_ROOT: ${MCP_AGENT_STATE_ROOT:-/var/lib/mcp-agent/state}
+      MCP_AGENT_WORKSPACE_ROOT: ${MCP_AGENT_WORKSPACE_ROOT:-/var/lib/mcp-agent/workspaces}
+      MCP_AGENT_SOURCE_ROOT: ${MCP_AGENT_SOURCE_ROOT:-/var/lib/mcp-agent/sources}
+      MCP_TASK_CANDIDATE_ROOT: ${MCP_TASK_CANDIDATE_ROOT:-/var/lib/mcp-candidates}
+      MCP_VERIFIER_IMAGE: ${SSH_GATEWAY_SSHD_IMAGE:-web-ssh-gateway-sshd:latest}
+      MCP_SYSTEMD_VERIFIER_IMAGE: ${MCP_SYSTEMD_VERIFIER_IMAGE:-}
+      MCP_VERIFIER_OVERLAY_IMAGE: ${MCP_VERIFIER_OVERLAY_IMAGE:-}
+      MCP_VERIFIER_OVERLAY_BASE: ${MCP_VERIFIER_OVERLAY_BASE:-}
+      MCP_COMPOSE_RUNNER_IMAGE: ${MCP_COMPOSE_RUNNER_IMAGE:-}
+      MCP_COMPOSE_DOCKER_CONFIG_VOLUME: ${MCP_COMPOSE_DOCKER_CONFIG_VOLUME:-}
+      MCP_DOCKER_RUN_ALLOWED_IMAGES: ${MCP_DOCKER_RUN_ALLOWED_IMAGES:-}
+      MCP_DOCKER_RUN_ISOLATED_IMAGES: ${MCP_DOCKER_RUN_ISOLATED_IMAGES:-}
+      MCP_DOCKER_RUN_ISOLATE_NETWORK: ${MCP_DOCKER_RUN_ISOLATE_NETWORK:-0}
+      PGHOST: mcp-postgres
+      PGPORT: "5432"
+      PGDATABASE: ${MCP_OAUTH_PGDATABASE:-gateway}
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PGSSLMODE: ${MCP_OAUTH_PGSSLMODE:-disable}
+      PGAPPNAME: mcp-server
+      MCP_POSTGRES_QUERY_DSN: ${MCP_POSTGRES_QUERY_DSN:-}
+      MCP_SUPERVISOR_JOURNAL_ROOT: /var/lib/mcp-supervisor
+      WORKSPACE_READONLY: "false"
+      OPENCODE_PROXY_PROVIDER_URL: ${OPENCODE_PROXY_PROVIDER_URL:-}
+      OPENCODE_PROXY_REQUIRED: ${OPENCODE_PROXY_REQUIRED:-true}
+    # Reuse the OAuth administrative resources, but NOT its OAuth token store.
+    # This is intentionally a root-equivalent administrative attachment:
+    # Docker socket, workspace RW, state and secret-source access.
+    group_add:
+      - "${DOCKER_GROUP_GID:-116}"
+    volumes:
+      - ${PROJECTS_YAML_PATH:-../projects.yaml}:/app/projects.yaml:rw
+      - mcp_supervisor_journal:/var/lib/mcp-supervisor
+      - mcp_candidate_store:/var/lib/mcp-candidates
+      - site_audit_deploy_state:/var/lib/site-audit-deploy-state
+      - xloud_deploy_state:/var/lib/xloud-deploy-state
+      - telegram_storage_deploy_state:/var/lib/telegram-storage-deploy-state
+      - content_harvester_deploy_state:/var/lib/content-harvester-deploy-state
+      - actions_secret_sources:/run/mcp-secret-sources:ro
+      - agent_runtime:/var/lib/mcp-agent
+      - agent_sources:/var/lib/mcp-agent/sources
+      - type: bind
+        source: ${MCP_OAUTH_SSH_KEY_PATH:?set MCP_OAUTH_SSH_KEY_PATH}
+        target: /app/ssh_key
+        read_only: true
+      - ${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}:rw
+      - type: bind
+        source: /run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
     networks:
       internal_net: {}
       private_mcp_macvlan:

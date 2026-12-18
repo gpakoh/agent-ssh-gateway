@@ -136,6 +136,29 @@ def test_compose_uses_existing_network_and_env_address():
     )
 
 
+def test_private_compose_full_access_requires_bearer_and_reuses_admin_credentials():
+    overlay = yaml.safe_load((ROOT / "docker" / "compose.private-mcp.example.yml").read_text())
+    service = overlay["services"]["mcp-server"]
+    env = service["environment"]
+    assert env["MCP_GATEWAY_TOOL_MODE"] == "mcp_client_write"
+    assert env["MCP_ACCESS_PROFILE"] == "full"
+    assert env["MCP_GATEWAY_WRITE_MODE"] == "full"
+    assert env["MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED"] == "true"
+    assert env["GATEWAY_API_KEY"].startswith("${MCP_OAUTH_GATEWAY_API_KEY:")
+    assert env["GITEA_TOKEN"].startswith("${GITEA_TOKEN:")
+    assert env["GITEA_API_BASE"] == "${GITEA_API_BASE:-}"
+    assert env["MCP_GATEWAY_PROJECT_ROOT"].startswith("${MCP_OAUTH_PROJECT_ROOT:")
+    assert env["GATEWAY_SSH_KEY_PATH"] == "/app/ssh_key"
+    assert env["WORKSPACE_READONLY"] == "false"
+    volumes = service["volumes"]
+    assert any(isinstance(v, dict) and v.get("target") == "/var/run/docker.sock" and
+               v.get("bind", {}).get("create_host_path") is False for v in volumes)
+    assert any(isinstance(v, dict) and v.get("target") == "/app/ssh_key" and
+               v.get("read_only") is True for v in volumes)
+    assert "mcp_oauth_data:/app/data" not in volumes
+    assert service["group_add"] == ["${DOCKER_GROUP_GID:-116}"]
+
+
 def test_deploy_preflight_precedes_replacement_and_rollback_retains_overlay():
     source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
     assert source.index("private_mcp_network_preflight.py") < source.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
