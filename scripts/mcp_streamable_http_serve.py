@@ -118,6 +118,7 @@ _PRIVATE_IPV4_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
 TRANSPORT_LABEL = "MCP Streamable HTTP"
+FULL_ACCESS_OPT_IN_ENV_VAR = "MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED"
 
 
 def resolve_host() -> str:
@@ -153,6 +154,24 @@ def _private_ipv4(raw: str, env_var: str) -> str:
     if not any(address in network for network in _PRIVATE_IPV4_NETWORKS):
         raise ConfigError(f"{env_var} requires exact RFC1918 IPv4 addresses")
     return str(address)
+
+
+def require_full_bearer_access() -> bool:
+    """Explicit admin opt-in: never allow trusted-IP bypass for this profile.
+
+    The private HTTP listener is not an OAuth authorization server. Its full
+    profile is therefore restricted to a separately authenticated Bearer
+    connection, irrespective of private-network peer identity.
+    """
+    if os.environ.get("MCP_ACCESS_PROFILE", "mcp_client_safe").strip() != "full":
+        return False
+    if os.environ.get(FULL_ACCESS_OPT_IN_ENV_VAR) != "true":
+        raise ConfigError(f"MCP_ACCESS_PROFILE=full requires {FULL_ACCESS_OPT_IN_ENV_VAR}=true")
+    if os.environ.get("MCP_GATEWAY_TOOL_MODE", "").strip().lower() != "mcp_client_write":
+        raise ConfigError("Full private MCP requires MCP_GATEWAY_TOOL_MODE=mcp_client_write")
+    if os.environ.get("MCP_GATEWAY_WRITE_MODE") != "full":
+        raise ConfigError("Full private MCP requires MCP_GATEWAY_WRITE_MODE=full")
+    return True
 
 
 def resolve_trusted_clients(host: str) -> tuple[frozenset[str], str]:
@@ -268,6 +287,7 @@ def build_app() -> tuple[Any, str, int]:
     the bearer token is even inspected.
     """
     require_safe_mode()
+    full_bearer_only = require_full_bearer_access()
     token = require_bearer_token()
     host = resolve_host()
     port = resolve_port()
@@ -288,13 +308,22 @@ def build_app() -> tuple[Any, str, int]:
         extra_allowed_hosts.add(bind_host)
     extra_allowed_hosts = frozenset(h for h in extra_allowed_hosts if h)
 
-    clients, private_server = resolve_trusted_clients(host)
-    try:
-        profile, private_origins = resolve_private_client_profile(
-            len(clients), extra_allowed_origins, os.environ.get("MCP_GATEWAY_TOOL_MODE", "").strip().lower()
-        )
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
+    # Full/admin mode must *never* inherit the trusted-IP shortcut, even if
+    # historical MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS remain configured.
+    clients, private_server = (
+        (frozenset(), "") if full_bearer_only else resolve_trusted_clients(host)
+    )
+    if full_bearer_only:
+        # No private peer app is created: legacy trusted-client profile
+        # settings cannot re-enable network-only administrative access.
+        profile, private_origins = "readonly", frozenset()
+    else:
+        try:
+            profile, private_origins = resolve_private_client_profile(
+                len(clients), extra_allowed_origins, os.environ.get("MCP_GATEWAY_TOOL_MODE", "").strip().lower()
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
     if clients:
         from starlette.applications import Starlette  # noqa: PLC0415
 
