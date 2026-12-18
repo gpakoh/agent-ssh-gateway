@@ -1587,8 +1587,10 @@ def _uv_run_needs_external_fallback(raw: dict[str, Any]) -> bool:
     missing_project = (
         raw.get("exit_code") == 2
         and phases == ["verifier_check_phase: sync"]
-        and stdout_lower.strip()
-        == "error: no `pyproject.toml` found in current directory or any parent directory"
+        and any(
+            line.strip() == "error: no `pyproject.toml` found in current directory or any parent directory"
+            for line in (*stdout_lower.splitlines(), *stderr_lower.splitlines())
+        )
     )
     return (
         missing_project
