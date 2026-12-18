@@ -192,6 +192,15 @@ esac
 # Persistent private MCP attachment, selected only by operator env.
 # Refuse partial configuration before replacing any production container.
 PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"
+PRIVATE_MCP_FULL_BRIDGE_ENABLED="${MCP_PRIVATE_FULL_BRIDGE_ENABLED:-false}"
+case "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" in
+  true|false) ;;
+  *) echo "Private MCP full Bearer profile: NO-GO (MCP_PRIVATE_FULL_BRIDGE_ENABLED must be true or false)" >&2; exit 1 ;;
+esac
+if [ "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" = "true" ] && [ -z "$PRIVATE_MCP_NETWORK" ]; then
+  echo "Private MCP full Bearer profile: NO-GO (requires existing private macvlan)" >&2
+  exit 1
+fi
 PRIVATE_MCP_BASE_COMPOSE="$COMPOSE"
 PRIVATE_MCP_PREVIOUS_ATTACHMENT=""
 PRIVATE_MCP_TARGET_OWNER=""
@@ -208,6 +217,16 @@ if [ -n "$PRIVATE_MCP_NETWORK" ] ||
     mcp-oauth) COMPOSE="$COMPOSE -f docker/compose.private-mcp-shared.example.yml" ;;
     *) echo "Private MCP network: NO-GO (invalid target)" >&2; exit 1 ;;
   esac
+  # Only the forward rollout receives administrative credentials/mounts.
+  # Rollback intentionally reconstructs the original network-only overlay,
+  # which the previous immutable MCP image understands.
+  if [ "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" = "true" ]; then
+    if [ "$PRIVATE_MCP_TARGET_OWNER" != "mcp-server" ]; then
+      echo "Private MCP full Bearer profile: NO-GO (requires mcp-server listener)" >&2
+      exit 1
+    fi
+    COMPOSE="$COMPOSE -f docker/compose.private-mcp-full.example.yml"
+  fi
   PRIVATE_MCP_ROLLBACK_OWNER="$PRIVATE_MCP_PREVIOUS_ATTACHMENT"
   case "$PRIVATE_MCP_PREVIOUS_ATTACHMENT" in
     mcp-server) PRIVATE_MCP_ROLLBACK_OVERLAY="docker/compose.private-mcp.example.yml" ;;
