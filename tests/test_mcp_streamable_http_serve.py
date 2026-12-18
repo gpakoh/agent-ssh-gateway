@@ -433,6 +433,67 @@ def _direct_client(app, peer=PRIVATE_PEER, destination=PRIVATE_LISTENER):
     return TestClient(direct_scope, base_url=f"http://{PRIVATE_HOST}")
 
 
+class TestFullBearerProfile:
+    """Full access is deliberate, and never inherits trusted-peer bypass."""
+
+    @pytest.mark.parametrize(
+        ("key", "value", "message"),
+        [
+            ("MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED", "false", "FULL_ACCESS_ENABLED"),
+            ("MCP_GATEWAY_TOOL_MODE", "mcp_client", "mcp_client_write"),
+            ("MCP_GATEWAY_WRITE_MODE", "off", "WRITE_MODE=full"),
+        ],
+    )
+    def test_missing_full_access_precondition_fails_closed(
+        self, private_env, monkeypatch, key, value, message
+    ):
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        monkeypatch.setenv("MCP_ACCESS_PROFILE", "full")
+        monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "full")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED", "true")
+        monkeypatch.setenv(key, value)
+        with pytest.raises(ConfigError, match=message):
+            private_env.build_app()
+
+    def test_full_requires_bearer_even_for_trusted_peer(self, private_env, monkeypatch):
+        async def ok(request):
+            return PlainTextResponse("ok")
+
+        inner = Starlette(routes=[Route("/mcp", ok, methods=["GET", "POST", "DELETE"])])
+        monkeypatch.setattr(private_env, "build_inner_app", lambda *args: inner)
+        monkeypatch.setattr(
+            private_env,
+            "build_private_streamable_http_apps",
+            lambda *args: pytest.fail("trusted-client app must never be built in full bearer mode"),
+        )
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        monkeypatch.setenv("MCP_ACCESS_PROFILE", "full")
+        monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "full")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED", "true")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE", "full")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED", "true")
+
+        app, _, _ = private_env.build_app()
+        direct = _direct_client(app)
+        headers = {"origin": EXTENSION_ORIGIN}
+        assert direct.get("/mcp", headers=headers).status_code == 401
+        assert direct.get("/mcp", headers={**headers, "authorization": "Bearer wrong"}).status_code == 401
+        assert direct.get("/mcp", headers={**headers, "authorization": "Bearer test-bearer"}).status_code == 200
+        assert direct.get("/mcp", headers={"authorization": "Bearer test-bearer", "origin": "https://evil.example"}).status_code == 403
+        assert _direct_client(app, peer="192.168.56.11").get(
+            "/mcp", headers={**headers, "authorization": "Bearer test-bearer"}
+        ).status_code == 200
+
+    def test_full_never_starts_without_bearer_token(self, private_env, monkeypatch):
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        monkeypatch.setenv("MCP_ACCESS_PROFILE", "full")
+        monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "full")
+        monkeypatch.setenv("MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED", "true")
+        monkeypatch.delenv(BEARER_TOKEN_ENV_VAR)
+        with pytest.raises(ConfigError, match="BEARER_TOKEN"):
+            private_env.build_app()
+
+
 class TestPrivateNetworkAuthentication:
     def test_disabled_by_default(self, private_env, monkeypatch):
         monkeypatch.delenv(private_env.TRUSTED_CLIENT_IPS_ENV_VAR)

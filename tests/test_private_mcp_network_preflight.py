@@ -136,6 +136,56 @@ def test_compose_uses_existing_network_and_env_address():
     )
 
 
+def test_private_compose_full_access_requires_bearer_and_reuses_admin_credentials():
+    overlay = yaml.safe_load((ROOT / "docker" / "compose.private-mcp-full.example.yml").read_text())
+    service = overlay["services"]["mcp-server"]
+    env = service["environment"]
+    assert env["MCP_GATEWAY_TOOL_MODE"] == "mcp_client_write"
+    assert env["MCP_ACCESS_PROFILE"] == "full"
+    assert env["MCP_GATEWAY_WRITE_MODE"] == "full"
+    assert env["MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED"] == "true"
+    from examples.mcp_server.tool_scopes import get_profile_scopes
+
+    assert set(env["MCP_TOKEN_SCOPES"].split(",")) == set(get_profile_scopes("full"))
+    assert env["GATEWAY_API_KEY"].startswith("${MCP_OAUTH_GATEWAY_API_KEY:")
+    assert env["GITEA_TOKEN"].startswith("${GITEA_TOKEN:")
+    assert env["GITEA_API_BASE"] == "${GITEA_API_BASE:-}"
+    assert env["MCP_GATEWAY_PROJECT_ROOT"].startswith("${MCP_OAUTH_PROJECT_ROOT:")
+    assert env["GATEWAY_SSH_KEY_PATH"] == "/app/ssh_key"
+    assert env["MCP_SSH_TARGETS_FILE"] == "/run/ssh-targets/targets.json"
+    assert env["MCP_SSH_TARGET_KEY_DIR"] == "/run/ssh-targets/keys"
+    assert env["SITE_MEDIA_WORKER_TOKEN"].startswith("${SITE_MEDIA_WORKER_TOKEN:")
+    assert env["MEDIA_API_BASE_URL"] == "http://media-processing:8091"
+    assert env["WORKSPACE_READONLY"] == "false"
+    assert service["networks"]["media_net"] == {}
+    assert overlay["networks"]["media_net"]["external"] is True
+    assert env["MCP_AGENT_FLEET_GENERATION_RECOVERY"] == "false"
+    assert env["OPENCODE_UPGRADE_GATE_ENABLED"] == "false"
+    volumes = service["volumes"]
+    assert any(isinstance(v, dict) and v.get("target") == "/var/run/docker.sock" and
+               v.get("bind", {}).get("create_host_path") is False for v in volumes)
+    assert any(isinstance(v, dict) and v.get("target") == "/app/ssh_key" and
+               v.get("read_only") is True for v in volumes)
+    assert "mcp_oauth_data:/app/data" not in volumes
+    assert service["group_add"] == ["${DOCKER_GROUP_GID:-116}"]
+
+
+def test_full_bearer_overlay_is_forward_only_not_reused_for_rollback():
+    source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
+    assert 'MCP_PRIVATE_FULL_BRIDGE_ENABLED:-false' in source
+    assert 'PRIVATE_MCP_FULL_BRIDGE_ENABLED' in source
+    full_forward = 'COMPOSE="$COMPOSE -f docker/compose.private-mcp-full.example.yml"'
+    assert source.count(full_forward) == 1
+    assert source.index(full_forward) < source.index('PRIVATE_MCP_ROLLBACK_OWNER="$PRIVATE_MCP_PREVIOUS_ATTACHMENT"')
+    rollback_start = source.index('COMPOSE="${PRIVATE_MCP_BASE_COMPOSE:-$COMPOSE}"')
+    rollback_end = source.index('if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE"', rollback_start)
+    rollback = source[rollback_start:rollback_end]
+    assert "docker/compose.private-mcp-full.example.yml" not in rollback
+    assert 'COMPOSE="$COMPOSE -f $PRIVATE_MCP_ROLLBACK_OVERLAY"' in rollback
+    base = yaml.safe_load((ROOT / "docker" / "compose.private-mcp.example.yml").read_text())
+    assert "environment" not in base["services"]["mcp-server"]
+
+
 def test_deploy_preflight_precedes_replacement_and_rollback_retains_overlay():
     source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
     assert source.index("private_mcp_network_preflight.py") < source.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
