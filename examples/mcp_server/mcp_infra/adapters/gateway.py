@@ -488,10 +488,13 @@ def gateway_project_list(
       store inventory work.
     - compact: reduce each returned row to project_id, root and type.
 
-    Backward compatibility: calling with no arguments returns the previous
-    count/projects/candidate_store contract unchanged. Filtered or paginated
-    calls additionally report total (post-filter count), returned, offset and
-    limit. candidate_store diagnostics are preserved on every successful call.
+    The projects field contains only locally available workspaces (plus
+    coordination-only entries). Configured projects whose roots are unavailable
+    are always returned separately in unavailable_projects, including for an
+    unfiltered call; registered_count includes both groups. This is diagnostic
+    only and never authorizes workspace access. Filtered or paginated calls
+    additionally report total (available post-filter count), returned, offset
+    and limit. candidate_store diagnostics are preserved on every successful call.
     """
     try:
         _validate_project_list_args(project_id, query, project_type, tags, parent, limit, offset)
@@ -542,21 +545,28 @@ def gateway_project_list(
         result["offset"] = offset
         result["limit"] = limit
     result["projects"] = page
-    if project_id is not None or query is not None:
-        # Unavailable source/runtime registrations are still reserved IDs.
-        # Never include them as usable projects or silently call them absent.
-        diagnostic = getattr(registry, "list_unavailable_projects", None)
-        if callable(diagnostic):
-            unavailable = [
-                row for row in diagnostic()
-                if _project_row_matches(
-                    row, project_id=project_id, query=query,
-                    project_type=project_type, tags=tags, parent=parent,
-                )
-            ]
-            if unavailable:
-                result["unavailable_projects"] = unavailable
-                result["unavailable_count"] = len(unavailable)
+
+    # A containerized MCP server may have the source projects.yaml mounted
+    # without the host workspace roots. Those configured entries are reserved
+    # but not locally usable; hiding them on an unfiltered list made the whole
+    # catalog look like it contained only coordination-only projects. Always
+    # surface them as diagnostics, while keeping them OUT of "projects" so
+    # callers cannot mistake an unavailable root for an active workspace.
+    diagnostic = getattr(registry, "list_unavailable_projects", None)
+    unavailable: list[dict[str, str]] = []
+    if callable(diagnostic):
+        unavailable = [
+            row for row in diagnostic()
+            if _project_row_matches(
+                row, project_id=project_id, query=query,
+                project_type=project_type, tags=tags, parent=parent,
+            )
+        ]
+    if unavailable:
+        result["registered_count"] = total + len(unavailable)
+        result["unavailable_projects"] = unavailable
+        result["unavailable_count"] = len(unavailable)
+
     result["candidate_store"] = _candidate_store_status()
     return tool_success(
         tool="project_list",
