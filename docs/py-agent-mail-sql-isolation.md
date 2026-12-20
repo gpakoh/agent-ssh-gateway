@@ -14,7 +14,10 @@ where used, the standalone fleet postgres adapter). It is an independent
 connection string, never the Fleet/database-owner credential. No default
 password, automatic role creation, new database, worker or service.
 The unconfigured legacy mode remains compatible while Mail is inactive.
-An explicitly empty/invalid DSN does not fall back to PG_DSN.
+An empty/whitespace-only DSN means unconfigured (same as unset), because
+Compose pass-through and .env files commonly materialise an absent
+optional DSN as "". A non-empty but invalid DSN does not fall back to
+PG_DSN.
 
 Provision a dedicated login in the existing database through the approved
 operator configuration path. It must not own the database, be a superuser,

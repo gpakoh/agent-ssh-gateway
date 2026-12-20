@@ -66,7 +66,10 @@ async def _get_client() -> PostgresClient:
         async with _client_lock:
             if _client is None:
                 query_dsn = os.environ.get("MCP_POSTGRES_QUERY_DSN")
-                if query_dsn is not None:
+                # Empty/whitespace-only means unconfigured (same as unset);
+                # a non-empty DSN always selects the isolated client and
+                # never falls back to the legacy _dsn() connection.
+                if query_dsn and query_dsn.strip():
                     _client = PostgresClient(query_dsn, require_isolated_role=True)
                 else:
                     _client = PostgresClient(_dsn())
