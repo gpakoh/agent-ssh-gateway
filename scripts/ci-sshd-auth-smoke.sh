@@ -217,4 +217,15 @@ docker run --rm --network none -i \
     printf "%s\n" "$output" | grep -q F821
   fi
   echo "standalone verifier Ruff positive + negative controls: PASS"
+  printf "%s\n" "[pytest]" > standalone-pytest.ini
+  printf "%s\n" "def test_pass(): assert True" > test_standalone.py
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest -c standalone-pytest.ini -q -p no:cacheprovider test_standalone.py
+  printf "%s\n" "def test_fail(): assert False" > test_standalone_fail.py
+  if PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest -c standalone-pytest.ini -q -p no:cacheprovider test_standalone_fail.py; then
+    echo "pytest failed to detect failing assertion" >&2
+    exit 1
+  else
+    test "$?" = 1
+  fi
+  echo "standalone verifier pytest positive + negative controls: PASS"
 '

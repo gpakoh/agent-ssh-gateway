@@ -79,6 +79,13 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
     rm /tmp/verifier-requirements.txt && \
     ruff --version
 
+COPY pytest-requirements.txt /tmp/pytest-requirements.txt
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+        --require-hashes --no-deps --only-binary=:all: \
+        -r /tmp/pytest-requirements.txt && \
+    rm /tmp/pytest-requirements.txt && \
+    su -s /bin/sh mcpuser -c 'python3 -m pytest --version'
+
 COPY --chmod=0444 locked-ruff-admission.py /usr/local/libexec/mcp-verifier/locked-ruff-admission.py
 # Check the final receipt as the same unprivileged user before the
 # immutable-image offline smoke. Fail at the exact artifact predicate.
