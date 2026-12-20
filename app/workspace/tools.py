@@ -35,13 +35,18 @@ def workspace_list_projects(registry: WorkspaceRegistry | None = None) -> list[d
     return r.list_projects()
 
 
-def project_info(project_id: str, registry: WorkspaceRegistry | None = None) -> dict[str, Any]:
+def project_info(
+    project_id: str,
+    registry: WorkspaceRegistry | None = None,
+    *,
+    display_root: bool = False,
+) -> dict[str, Any]:
     """Return detailed metadata for a single project.
 
     Raises WorkspacePolicyError if the project_id is unknown.
     """
     r = registry or get_registry()
-    return r.project_info(project_id)
+    return r.project_info(project_id, display_root=display_root)
 
 
 def project_tree(

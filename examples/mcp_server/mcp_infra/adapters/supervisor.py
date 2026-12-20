@@ -248,6 +248,44 @@ def _reset_project_registry_caches() -> bool:
     return ok
 
 
+def recover_registry_journals_at_startup() -> list[dict[str, Any]]:
+    """Best-effort crash recovery for the workspace-registry namespace.
+
+    ``integrate_file`` persists a journal before mutating a registry file;
+    a process killed mid-write leaves a pending journal that blocks all
+    later registry writes until ``supervisor_recover_integrations`` is
+    called manually.  ``recover_pending`` is idempotent (per-target flock,
+    journal revalidation under the lock, fail-closed retention of unsafe
+    or malformed journals) and scoped to the exact journal namespace of
+    the registry config directory, so running it once at startup is safe
+    and never touches other projects' journals.  Any failure here is
+    logged and swallowed: startup must not fail because a previous crash
+    left a journal that needs manual intervention.
+    """
+    try:
+        config_dir = _resolve_registry_config_dir()
+        journal_root = _journal_root_for_project("workspace-registry", config_dir)
+        results = recover_pending(config_dir, journal_root)
+    except Exception:
+        logger.exception("Startup registry journal recovery failed; continuing")
+        return []
+    for item in results:
+        logger.warning(
+            "Startup registry journal recovery: %s status=%s retained=%s",
+            item.relative_path,
+            item.status,
+            item.journal_retained,
+        )
+    return [
+        {
+            "path": item.relative_path,
+            "status": item.status,
+            "journal_retained": item.journal_retained,
+        }
+        for item in results
+    ]
+
+
 def _registration_visibility(
     result_project_id: str,
     result_root: str,

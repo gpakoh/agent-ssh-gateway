@@ -157,7 +157,7 @@ class TestLoadRegistry:
     def test_load_invalid_yaml_raises(self, tmp_path):
         p = tmp_path / "bad.yaml"
         p.write_text("not: valid: yaml: [", encoding="utf-8")
-        with pytest.raises(yaml.YAMLError):
+        with pytest.raises(WorkspacePolicyError, match="Registry file is not valid YAML"):
             load_registry(str(p))
 
     def test_load_not_a_directory(self, registry_root, yaml_path):
@@ -210,6 +210,7 @@ class TestLoadRegistry:
         assert load_registry_roots(registry_path)["astro-sites"] == site_root
         registry = WorkspaceRegistry.load(registry_path)
         assert registry.project_info("example")["root"] == str(site_root / "example")
+        assert registry.project_info("example", display_root=True)["root"] == "astra/sites/example"
         projects, _ = load_registry(registry_path)
         assert projects["example"].root == site_root / "example"
 
@@ -432,6 +433,11 @@ class TestProjectInfo:
         root = Path(info["root"])
         assert root.exists()
         assert (root / "app").exists()
+
+    def test_display_root_is_registry_relative(self, registry):
+        info = registry.project_info("web-ssh-gateway", display_root=True)
+        assert info["root"] == "web-ssh-gateway"
+        assert not Path(info["root"]).is_absolute()
 
     def test_unknown_project_raises(self, registry):
         with pytest.raises(WorkspacePolicyError, match="Unknown project"):

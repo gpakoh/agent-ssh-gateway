@@ -838,4 +838,17 @@ _docker_deploy_contract_impl = docker._docker_deploy_contract_impl
 
 if __name__ == "__main__":
     prepare_oauth_token_store()
+    # Clear any pending registry crash-recovery journals left by a previous
+    # process so registry writes are not blocked until manual recovery.
+    # recover_registry_journals_at_startup() already logs and swallows its
+    # own failures; this guard only keeps an unexpected error in the
+    # startup path from preventing the server from starting.
+    try:
+        supervisor.recover_registry_journals_at_startup()
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "Startup registry journal recovery raised unexpectedly; continuing"
+        )
     mcp.run()
