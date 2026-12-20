@@ -172,18 +172,35 @@ def _map_workspace_error(exc: Exception) -> HTTPException:
 
 @router.get("/api/workspace/projects")
 def list_projects(_identity: AuthIdentity = Depends(require_master_key)) -> dict[str, Any]:
-    """List all registered workspace projects."""
-    projects = workspace_list_projects()
-    return {"projects": projects, "count": len(projects)}
+    """List all registered workspace projects.
+
+    Mirrors the MCP ``project_list`` shape: available projects in
+    ``projects`` (including coordination-only entries), configured but
+    inaccessible roots in ``unavailable_projects``, and ``registered_count``
+    covering both groups.  Unavailable entries are diagnostics only and
+    never authorize workspace access.
+    """
+    registry = get_registry()
+    projects = workspace_list_projects(registry=registry)
+    unavailable = registry.list_unavailable_projects()
+    result: dict[str, Any] = {"projects": projects, "count": len(projects)}
+    if unavailable:
+        result["registered_count"] = len(projects) + len(unavailable)
+        result["unavailable_projects"] = unavailable
+        result["unavailable_count"] = len(unavailable)
+    conflicts = registry.list_registry_conflicts()
+    if conflicts:
+        result["registry_conflicts"] = conflicts
+    return result
 
 
 @router.get("/api/workspace/projects/{project_id}")
 def get_project_info(
     project_id: str, _identity: AuthIdentity = Depends(require_master_key)
 ) -> dict[str, Any]:
-    """Get metadata for a single project."""
+    """Get metadata for a single project (registry-relative root only)."""
     try:
-        return project_info(project_id)
+        return project_info(project_id, display_root=True)
     except (KeyError, WorkspacePolicyError):
         raise HTTPException(
             status_code=404, detail=_err(404, f"Project not found: {project_id}")

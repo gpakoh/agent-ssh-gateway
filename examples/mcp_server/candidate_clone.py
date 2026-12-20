@@ -7,6 +7,7 @@ import enum
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -59,6 +60,8 @@ from examples.mcp_server.source_publication_policy import (
     classify_source_failure_message,
 )
 from examples.mcp_server.verifier_storage import terminal_verifier_lease
+
+logger = logging.getLogger(__name__)
 
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,160}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,200}$")
@@ -2007,6 +2010,29 @@ def _enforce_delivery_guard(delivery_guard: Callable[[], None] | None) -> None:
         ) from exc
 
 
+def _reset_all_registry_caches() -> None:
+    """Invalidate both registry caches after a candidate registry mutation.
+
+    ``app.workspace.registry`` and ``mcp_infra.adapters.workspace`` keep
+    independent singletons; resetting only one leaves ``project_list``
+    serving a stale snapshot until restart.  Best-effort: a cache reset
+    failure must not mask the registry mutation itself, but it is logged
+    so a stale cache is observable instead of silently hidden.
+    """
+    try:
+        reset_registry()
+    except Exception:  # noqa: BLE001 - cache invalidation is best-effort
+        logger.exception("App workspace registry cache reset failed")
+    try:
+        from examples.mcp_server.mcp_infra.adapters.workspace import (
+            reset_workspace_registry_cache,
+        )
+
+        reset_workspace_registry_cache()
+    except Exception:  # noqa: BLE001 - cache invalidation is best-effort
+        logger.exception("MCP workspace registry cache reset failed")
+
+
 def _unregister_candidate(
     *,
     config_dir: Path,
@@ -2015,7 +2041,7 @@ def _unregister_candidate(
     root: str,
 ) -> ProjectUnregistrationResult:
     try:
-        return unregister_project_exact(
+        result = unregister_project_exact(
             config_dir=config_dir,
             journal_root=journal_root,
             project_id=project_id,
@@ -2024,6 +2050,8 @@ def _unregister_candidate(
         )
     except ProjectRegistrationError as exc:
         raise _fail(exc.code, exc.message) from exc
+    _reset_all_registry_caches()
+    return result
 
 
 def _registry_store_paths(config_dir: Path) -> list[Path]:
@@ -2218,11 +2246,11 @@ def _register_candidate(
             parent=None,
             persist_to_source=runtime_overlay is None,
         )
-        reset_registry()
+        _reset_all_registry_caches()
         return True, result.registry_hash
     except ProjectRegistrationError as exc:
         if exc.code == "ALREADY_EXISTS":
-            reset_registry()
+            _reset_all_registry_caches()
             return False, None
         raise _fail(exc.code, exc.message) from exc
 
@@ -4214,7 +4242,6 @@ def _cleanup_candidate_locked(
             project_id=project_id,
             root=expected_registry_root,
         )
-        reset_registry()
         completed = dict(expected_identity)
         completed["phase"] = "complete"
         completed["verifier_cache_cleanup"] = {"state": "pending", "removed_trees": 0}
@@ -4299,7 +4326,6 @@ def _cleanup_candidate_locked(
         project_id=project_id,
         root=expected_registry_root,
     )
-    reset_registry()
     tombstone = dict(tombstone)
     tombstone["phase"] = "registry_removed"
     _write_cleanup_tombstone(tombstone_path, tombstone)

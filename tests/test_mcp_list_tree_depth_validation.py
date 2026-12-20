@@ -51,7 +51,7 @@ projects:
     )
     reset_registry()
     registry = WorkspaceRegistry.load(yaml_path)
-    registry_module._registry = registry
+    registry_module.set_registry(registry, yaml_path)
     yield project_root
     reset_registry()
 

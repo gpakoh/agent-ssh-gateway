@@ -120,6 +120,23 @@ class TestWorkspaceProjects:
         assert data["project_id"] == "web-ssh-gateway"
         assert "type" in data
 
+    def test_project_info_does_not_leak_absolute_host_path(self):
+        resp = _get("/api/workspace/projects/web-ssh-gateway")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["root"] == "web-ssh-gateway"
+        assert not Path(data["root"]).is_absolute()
+
+    def test_list_projects_reports_unavailable_and_registered_count(self):
+        resp = _get("/api/workspace/projects")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["count"] == len(data["projects"])
+        # The fixture registry has no unavailable entries, so the
+        # diagnostic fields stay absent (backwards compatible).
+        assert "unavailable_projects" not in data
+        assert "registered_count" not in data
+
     def test_project_info_not_found(self):
         resp = _get("/api/workspace/projects/nonexistent")
         assert resp.status_code == 404
