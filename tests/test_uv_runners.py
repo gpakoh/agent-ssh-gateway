@@ -764,8 +764,10 @@ class TestReadOnlyFallbackMypyPackageBase:
         # `uv pip install -r` invocation), not merely before some `for req in`.
         assert script.index(pre) < script.index('-r "$req_src"')
         # Detection is content-based, not name-based: a manifest that only
-        # mentions torch in a comment must not trigger the pre-step.
-        assert 'grep -Eiq' in script and 'torch' in script
+        # mentions torch in a comment must not trigger the pre-step. torch
+        # is usually transitive via sentence-transformers, so both names
+        # must trigger it.
+        assert 'grep -Eiq' in script and '(torch|sentence-transformers)' in script
         # Locked projects resolve torch from uv.lock; no pre-step there.
         locked = _build_readonly_fallback_script("pytest", "/project", ["tests"])
         assert locked.count(pre) == 1
