@@ -370,16 +370,31 @@ class TestIsolatedQueryConfiguration:
         assert create.call_args.kwargs["setup"] is pg._check_query_identity
 
     @pytest.mark.asyncio
-    async def test_legacy_adapter_explicit_override_never_falls_back(self, monkeypatch):
+    @pytest.mark.parametrize("query_dsn", ["", "   "])
+    async def test_empty_query_dsn_uses_legacy_dsn(self, monkeypatch, query_dsn):
+        """Empty/whitespace-only MCP_POSTGRES_QUERY_DSN means unconfigured
+        (same as unset) in the standalone fleet adapter too."""
         import fleet.postgres_server as srv
 
         monkeypatch.setattr(srv, "_client", None)
-        monkeypatch.setenv("MCP_POSTGRES_QUERY_DSN", "")
+        monkeypatch.setenv("MCP_POSTGRES_QUERY_DSN", query_dsn)
+        monkeypatch.setattr(srv, "_dsn", lambda: "postgresql://legacy@localhost/db")
+        client = await srv._get_client()
+        assert client._require_isolated_role is False
+        assert client._dsn == "postgresql://legacy@localhost/db"
+
+    @pytest.mark.asyncio
+    async def test_nonempty_invalid_query_dsn_never_falls_back(self, monkeypatch):
+        """A non-empty query DSN always selects the isolated client."""
+        import fleet.postgres_server as srv
+
+        monkeypatch.setattr(srv, "_client", None)
+        monkeypatch.setenv("MCP_POSTGRES_QUERY_DSN", "not-a-dsn")
         legacy = MagicMock(side_effect=AssertionError("Must not use legacy DSN"))
         monkeypatch.setattr(srv, "_dsn", legacy)
         client = await srv._get_client()
         assert client._require_isolated_role is True
-        assert client._dsn == ""
+        assert client._dsn == "not-a-dsn"
         legacy.assert_not_called()
 
 

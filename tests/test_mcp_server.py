@@ -453,6 +453,28 @@ class TestUnavailableToolReasons:
         assert "postgres_select" in reasons
         assert "postgres_health" in reasons
 
+    @pytest.mark.parametrize("query_dsn", ["", "   ", "\t\n"])
+    def test_empty_query_dsn_uses_pg_dsn_for_availability(self, monkeypatch, query_dsn):
+        """Regression: PG_QUERY_DSN="" (Compose pass-through artifact)
+        with a present PG_DSN must not mark postgres_* unavailable."""
+        import examples.mcp_server.server as srv
+
+        monkeypatch.setattr(srv, "PG_QUERY_DSN", query_dsn)
+        monkeypatch.setattr(srv, "PG_DSN", "postgresql://u:p@h:5432/d")
+        reasons = srv._unavailable_tool_reasons()
+        assert "postgres_select" not in reasons
+        assert "postgres_health" not in reasons
+
+    @pytest.mark.parametrize("query_dsn", ["", "   "])
+    def test_empty_query_dsn_without_pg_dsn_is_unavailable(self, monkeypatch, query_dsn):
+        import examples.mcp_server.server as srv
+
+        monkeypatch.setattr(srv, "PG_QUERY_DSN", query_dsn)
+        monkeypatch.setattr(srv, "PG_DSN", None)
+        reasons = srv._unavailable_tool_reasons()
+        assert "postgres_select" in reasons
+        assert "postgres_health" in reasons
+
     def test_no_reasons_when_everything_present(self, monkeypatch):
         import examples.mcp_server.server as srv
 
@@ -561,16 +583,35 @@ def test_pg_dsn_falls_back_to_env_vars_when_legacy_host_file_absent():
     assert srv.PG_DSN.startswith("postgresql://postgres:s3cr3t@")
 
 
-def test_explicit_query_dsn_never_falls_back_to_legacy(monkeypatch):
+@pytest.mark.parametrize("query_dsn", ["", "   ", "\t\n"])
+def test_empty_query_dsn_uses_legacy_pg_dsn(monkeypatch, query_dsn):
+    """Empty/whitespace-only MCP_POSTGRES_QUERY_DSN means unconfigured
+    (same as unset): Compose pass-through commonly materialises an
+    absent optional DSN as "". It must select the legacy PG_DSN path."""
     import examples.mcp_server.server as srv
 
     monkeypatch.setattr(srv, "_pg_client", None)
     monkeypatch.setattr(srv, "PG_DSN", "postgresql://legacy@localhost/db")
-    monkeypatch.setattr(srv, "PG_QUERY_DSN", "")
+    monkeypatch.setattr(srv, "PG_QUERY_DSN", query_dsn)
+    client = srv._get_pg_client()
+    assert client is not None
+    assert client._require_isolated_role is False
+    assert client._dsn == "postgresql://legacy@localhost/db"
+
+
+def test_nonempty_invalid_query_dsn_never_falls_back_to_legacy(monkeypatch):
+    """A non-empty query DSN is a credential intent: it always selects
+    the isolated client, even when invalid (PostgresClient then fails
+    closed with QueryIsolationError before connecting)."""
+    import examples.mcp_server.server as srv
+
+    monkeypatch.setattr(srv, "_pg_client", None)
+    monkeypatch.setattr(srv, "PG_DSN", "postgresql://legacy@localhost/db")
+    monkeypatch.setattr(srv, "PG_QUERY_DSN", "not-a-dsn")
     client = srv._get_pg_client()
     assert client is not None
     assert client._require_isolated_role is True
-    assert client._dsn == ""
+    assert client._dsn == "not-a-dsn"
 
 
 def test_query_dsn_is_independent_of_legacy_pg_configuration(monkeypatch):
