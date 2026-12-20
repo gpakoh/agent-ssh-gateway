@@ -1524,6 +1524,19 @@ def _build_readonly_fallback_script(
         '    rm -f "$TMP_ROOT/uv.lock"',
         '    cd "$TMP_ROOT"',
         "    verifier_uv uv sync --all-extras --no-install-project --link-mode copy 2>&1",
+        # torch has no musllinux wheels on the Alpine executor; projects
+        # whose CI installs the CPU wheel from download.pytorch.org before
+        # their requirements (deep-researcher) would otherwise fail
+        # resolution of sentence-transformers -> torch. Pre-install the
+        # pinned CPU wheel only when a manifest actually requires torch;
+        # a comment-only mention must not trigger it. A failed pre-step
+        # aborts under `set -eu` and is classified as a sync failure.
+        '    for req in ' + requirement_args + '; do',
+        '      if [ -f "$PROJECT_DIR/$req" ] && grep -Eiq \'^[[:space:]]*torch([[:space:]=<>!~;]|$)\' "$PROJECT_DIR/$req"; then',
+        '        verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" "torch==2.14.1+cpu" --index https://download.pytorch.org/whl/cpu --link-mode copy 2>&1',
+        '        break',
+        '      fi',
+        '    done',
         f"    for req in {requirement_args}; do",
         '      req_src="$PROJECT_DIR/$req"',
         '      req_cache="$TMP_ROOT/.source-$(printf %s "$req" | tr / _)"',
