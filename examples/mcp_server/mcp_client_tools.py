@@ -1527,12 +1527,14 @@ def _build_readonly_fallback_script(
         # torch has no musllinux wheels on the Alpine executor; projects
         # whose CI installs the CPU wheel from download.pytorch.org before
         # their requirements (deep-researcher) would otherwise fail
-        # resolution of sentence-transformers -> torch. Pre-install the
-        # pinned CPU wheel only when a manifest actually requires torch;
-        # a comment-only mention must not trigger it. A failed pre-step
-        # aborts under `set -eu` and is classified as a sync failure.
+        # resolution of sentence-transformers -> torch. torch is usually
+        # transitive (sentence-transformers), so detect both names.
+        # Pre-install the pinned CPU wheel only when a manifest actually
+        # requires one of them; a comment-only mention must not trigger
+        # it. A failed pre-step aborts under `set -eu` and is classified
+        # as a sync failure.
         '    for req in ' + requirement_args + '; do',
-        '      if [ -f "$PROJECT_DIR/$req" ] && grep -Eiq \'^[[:space:]]*torch([[:space:]=<>!~;]|$)\' "$PROJECT_DIR/$req"; then',
+        '      if [ -f "$PROJECT_DIR/$req" ] && grep -Eiq \'^[[:space:]]*(torch|sentence-transformers)([[:space:]=<>!~;]|$)\' "$PROJECT_DIR/$req"; then',
         '        verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" "torch==2.14.1+cpu" --index https://download.pytorch.org/whl/cpu --link-mode copy 2>&1',
         '        break',
         '      fi',
