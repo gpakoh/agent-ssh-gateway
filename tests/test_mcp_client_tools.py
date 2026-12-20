@@ -133,7 +133,7 @@ projects:
 """
         )
         reset_registry()
-        registry_module._registry = WorkspaceRegistry.load(yaml_path)
+        registry_module.set_registry(WorkspaceRegistry.load(yaml_path), yaml_path)
         yield
         reset_registry()
 
@@ -238,7 +238,7 @@ projects:
             encoding="utf-8",
         )
         reset_registry()
-        registry_module._registry = WorkspaceRegistry.load(yaml_path)
+        registry_module.set_registry(WorkspaceRegistry.load(yaml_path), yaml_path)
         yield
         reset_registry()
 

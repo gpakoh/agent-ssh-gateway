@@ -16,6 +16,7 @@ import fnmatch
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -189,6 +190,26 @@ def _configured_registry_roots(data: dict[str, Any], path: Path) -> dict[str, Pa
     return roots
 
 
+def _load_yaml_mapping(path: Path, *, label: str) -> dict[str, Any]:
+    """Parse a YAML mapping, normalizing parse errors to WorkspacePolicyError.
+
+    A corrupt or partially written registry file must fail closed with a
+    stable, diagnosable error instead of leaking a raw ``yaml.YAMLError``
+    (or silently dropping registrations). Empty files parse to ``None``
+    and are rejected here; callers that tolerate an empty overlay handle
+    that case before calling this helper.
+    """
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise WorkspacePolicyError(f"{label} cannot be read: {path}") from exc
+    except yaml.YAMLError as exc:
+        raise WorkspacePolicyError(f"{label} is not valid YAML: {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise WorkspacePolicyError(f"{label} must be a YAML mapping")
+    return data
+
+
 def load_registry_roots(path: str | Path) -> dict[str, Path]:
     """Return the server-configured project-root allowlist."""
     path = Path(path)
@@ -196,9 +217,7 @@ def load_registry_roots(path: str | Path) -> dict[str, Path]:
         raise WorkspacePolicyError(f"Registry file not found: {path}")
     if not path.is_file():
         raise WorkspacePolicyError(f"Registry path is not a file: {path}")
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise WorkspacePolicyError("Registry file must be a YAML mapping")
+    data = _load_yaml_mapping(path, label="Registry file")
     return _configured_registry_roots(data, path)
 
 
@@ -222,20 +241,82 @@ def _add_project_entries(
     source: str,
     unavailable: dict[str, dict[str, str]] | None = None,
     coordination_only: dict[str, dict[str, Any]] | None = None,
+    conflicts: dict[str, dict[str, str]] | None = None,
 ) -> None:
+    """Merge one registry source into ``projects``.
+
+    Priority rule (single source of truth for both readers and the
+    control-plane): the runtime overlay wins over the source registry for
+    the same project id.  An overlay entry replaces the source entry
+    entirely -- including when the overlay entry is invalid or its root is
+    missing, in which case the project becomes unavailable instead of
+    silently falling back to the source entry.  Every shadowed id is
+    recorded in ``conflicts`` and logged so the divergence is diagnosable
+    instead of invisible.
+
+    Exception: a source ``coordination-only`` reservation is never
+    shadowed by an overlay checkout.  Coordination-only mappings are
+    valid only from the source registry (they authorize Gitea-only
+    coordination without a filesystem root); an overlay entry for the
+    same id is rejected and the reservation stays unavailable, so a
+    runtime write cannot turn a Gitea-only project into a local
+    workspace.
+    """
     for pid, cfg in projects_raw.items():
-        if (
+        previous: ProjectInfo | None = None
+        if source == "runtime_overlay" and (
             pid in projects
             or (coordination_only is not None and pid in coordination_only)
             or (
-                source == "runtime_overlay" and unavailable is not None
+                unavailable is not None
                 and unavailable.get(pid, {}).get("reason") == "invalid_coordination_mapping"
             )
         ):
+            if (
+                (coordination_only is not None and pid in coordination_only)
+                or (
+                    unavailable is not None
+                    and unavailable.get(pid, {}).get("reason") == "invalid_coordination_mapping"
+                )
+            ):
+                logger.warning(
+                    "Rejecting runtime_overlay entry for %s: source coordination-only "
+                    "reservation is not shadowable", pid,
+                )
+                if unavailable is not None:
+                    unavailable[pid] = {
+                        "project_id": str(pid),
+                        "type": "coordination-only",
+                        "source": "runtime_overlay",
+                        "reason": "invalid_coordination_mapping",
+                    }
+                continue
+            previous = projects.pop(pid, None)
+            if unavailable is not None:
+                unavailable.pop(pid, None)
+            if conflicts is not None:
+                conflicts[pid] = {
+                    "project_id": str(pid),
+                    "source": "source_registry",
+                    "overlay": "runtime_overlay",
+                    "resolution": "runtime_overlay_wins",
+                }
+            logger.warning(
+                "Project %s from runtime_overlay shadows source_registry entry; "
+                "overlay wins", pid,
+            )
+        elif pid in projects or (coordination_only is not None and pid in coordination_only):
             logger.warning("Skipping project %s from %s: duplicate project id", pid, source)
             continue
         if not isinstance(cfg, dict):
             logger.warning("Skipping project %s from %s: config must be a mapping", pid, source)
+            if source == "runtime_overlay" and unavailable is not None:
+                unavailable[pid] = {
+                    "project_id": str(pid),
+                    "type": "unknown",
+                    "source": source,
+                    "reason": "invalid_mapping",
+                }
             continue
         if cfg.get("type") == "coordination-only":
             repo = cfg.get("gitea_repo")
@@ -270,8 +351,15 @@ def _add_project_entries(
                     }
             continue
         relative_root = cfg.get("root", "")
-        if not relative_root:
-            logger.warning("Skipping project %s from %s: missing 'root'", pid, source)
+        if not isinstance(relative_root, str) or not relative_root.strip():
+            logger.warning("Skipping project %s from %s: missing or invalid 'root'", pid, source)
+            if source == "runtime_overlay" and unavailable is not None:
+                unavailable[pid] = {
+                    "project_id": str(pid),
+                    "type": str(cfg.get("type", "unknown")),
+                    "source": source,
+                    "reason": "root_missing_config" if not relative_root else "invalid_root_config",
+                }
             continue
         root_selector = cfg.get("root_selector", "default")
         if not isinstance(root_selector, str) or root_selector not in registry_roots:
@@ -280,8 +368,30 @@ def _add_project_entries(
                 pid,
                 source,
             )
+            if source == "runtime_overlay" and unavailable is not None:
+                unavailable[pid] = {
+                    "project_id": str(pid),
+                    "root": str(relative_root),
+                    "type": str(cfg.get("type", "unknown")),
+                    "source": source,
+                    "reason": "invalid_root_selector",
+                }
             continue
-        root = _resolve(registry_roots[root_selector], relative_root)
+        try:
+            root = _resolve(registry_roots[root_selector], relative_root)
+        except WorkspacePolicyError:
+            if source == "runtime_overlay" and unavailable is not None:
+                unavailable[pid] = {
+                    "project_id": str(pid),
+                    "root": str(relative_root),
+                    "type": str(cfg.get("type", "unknown")),
+                    "source": source,
+                    "reason": "invalid_root",
+                }
+            if source == "runtime_overlay":
+                logger.warning("Skipping project %s from %s: invalid project root", pid, source)
+                continue
+            raise
         if not root.is_dir():
             reason = "root_missing" if not root.exists() else "root_not_directory"
             logger.warning("Skipping project %s from %s: %s", pid, source, reason)
@@ -295,6 +405,13 @@ def _add_project_entries(
                 }
             continue
 
+        # gitea_repo is a source-registry-only identity: an overlay entry
+        # may shadow metadata, but it must never rebind a project to a
+        # different Gitea repository.  When the overlay shadows a source
+        # entry, carry the source entry's gitea_repo forward.
+        gitea_repo = cfg.get("gitea_repo") if source == "source_registry" else None
+        if gitea_repo is None and source == "runtime_overlay":
+            gitea_repo = previous.gitea_repo if previous is not None else None
         projects[pid] = ProjectInfo(
             project_id=pid,
             root=root,
@@ -302,7 +419,7 @@ def _add_project_entries(
             description=str(cfg.get("description", "")),
             tags=list(cfg.get("tags", [])),
             parent=cfg.get("parent"),
-            gitea_repo=cfg.get("gitea_repo") if source == "source_registry" else None,
+            gitea_repo=gitea_repo,
         )
         if unavailable is not None:
             unavailable.pop(pid, None)
@@ -313,10 +430,13 @@ def load_registry(
     *,
     unavailable: dict[str, dict[str, str]] | None = None,
     coordination_only: dict[str, dict[str, Any]] | None = None,
+    conflicts: dict[str, dict[str, str]] | None = None,
 ) -> tuple[dict[str, ProjectInfo], Path]:
     """Load project registry from a YAML file plus optional runtime overlay.
 
-    Returns (projects dict, registry_root).
+    The runtime overlay has priority over the source registry for the same
+    project id (see ``_add_project_entries``); shadowed ids are recorded in
+    ``conflicts`` when provided.  Returns (projects dict, registry_root).
     Raises WorkspacePolicyError on invalid config.
     """
     path = Path(path)
@@ -325,11 +445,7 @@ def load_registry(
     if not path.is_file():
         raise WorkspacePolicyError(f"Registry path is not a file: {path}")
 
-    raw = path.read_text(encoding="utf-8")
-    data: dict[str, Any] = yaml.safe_load(raw)
-
-    if not isinstance(data, dict):
-        raise WorkspacePolicyError("Registry file must be a YAML mapping")
+    data = _load_yaml_mapping(path, label="Registry file")
 
     registry_roots = _configured_registry_roots(data, path)
     registry_root = registry_roots["default"]
@@ -342,15 +458,25 @@ def load_registry(
     _add_project_entries(
         projects, projects_raw, registry_roots,
         source="source_registry", unavailable=unavailable,
-        coordination_only=coordination_only,
+        coordination_only=coordination_only, conflicts=conflicts,
     )
 
     runtime_path = resolve_runtime_registry_path(path)
     if runtime_path is not None and runtime_path.exists():
         if not runtime_path.is_file():
             raise WorkspacePolicyError("Runtime registry overlay path is not a file")
-        overlay_raw = runtime_path.read_text(encoding="utf-8")
-        overlay_loaded = yaml.safe_load(overlay_raw)
+        try:
+            overlay_loaded = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            raise WorkspacePolicyError(
+                f"Runtime registry overlay cannot be read: {runtime_path}"
+            ) from exc
+        except yaml.YAMLError as exc:
+            raise WorkspacePolicyError(
+                f"Runtime registry overlay is not valid YAML: {runtime_path}: {exc}"
+            ) from exc
+        # An empty overlay file is a valid no-op (seeded by the control
+        # plane); a non-empty overlay must be a YAML mapping.
         overlay_data: dict[str, Any] = {} if overlay_loaded is None else overlay_loaded
         if not isinstance(overlay_data, dict):
             raise WorkspacePolicyError("Runtime registry overlay must be a YAML mapping")
@@ -362,7 +488,7 @@ def load_registry(
         _add_project_entries(
             projects, overlay_projects, registry_roots,
             source="runtime_overlay", unavailable=unavailable,
-            coordination_only=coordination_only,
+            coordination_only=coordination_only, conflicts=conflicts,
         )
 
     return projects, registry_root
@@ -388,11 +514,13 @@ class WorkspaceRegistry:
         granted_scopes: set[str] | None = None,
         unavailable_projects: dict[str, dict[str, str]] | None = None,
         coordination_projects: dict[str, dict[str, Any]] | None = None,
+        registry_conflicts: dict[str, dict[str, str]] | None = None,
     ):
         self._projects = projects
         self._coordination_projects = dict(coordination_projects or {})
         self._allowed_roots = allowed_roots
         self._unavailable_projects = dict(unavailable_projects or {})
+        self._registry_conflicts = dict(registry_conflicts or {})
 
         project_roots_raw: dict[str, Path] = {
             pid: info.root for pid, info in projects.items()
@@ -416,14 +544,17 @@ class WorkspaceRegistry:
         """
         unavailable: dict[str, dict[str, str]] = {}
         coordination: dict[str, dict[str, Any]] = {}
+        conflicts: dict[str, dict[str, str]] = {}
         projects, _yaml_registry_root = load_registry(
             registry_path, unavailable=unavailable, coordination_only=coordination,
+            conflicts=conflicts,
         )
         if allowed_roots is None:
             allowed_roots = list(load_registry_roots(registry_path).values())
         return cls(
             projects, allowed_roots, granted_scopes,
             unavailable_projects=unavailable, coordination_projects=coordination,
+            registry_conflicts=conflicts,
         )
 
     def _display_project_root(self, root: Path) -> str:
@@ -463,8 +594,23 @@ class WorkspaceRegistry:
         """
         return [dict(self._unavailable_projects[pid]) for pid in sorted(self._unavailable_projects)]
 
-    def project_info(self, project_id: str) -> dict[str, Any]:
-        """Return detailed metadata for a single project."""
+    def list_registry_conflicts(self) -> list[dict[str, str]]:
+        """Expose project ids present in both source and runtime overlay.
+
+        The runtime overlay wins (see ``_add_project_entries``); this is
+        diagnostics only and never authorizes workspace access.
+        """
+        return [dict(self._registry_conflicts[pid]) for pid in sorted(self._registry_conflicts)]
+
+    def project_info(self, project_id: str, *, display_root: bool = False) -> dict[str, Any]:
+        """Return detailed metadata for a single project.
+
+        By default ``root`` is the resolved host-absolute filesystem path,
+        which internal callers (workspace tools, MCP adapters, Gateway
+        client) rely on.  Public surfaces (REST, MCP ``info``) pass
+        ``display_root=True`` to get the registry-relative root instead,
+        so host paths never leak through the API.
+        """
         info = self._projects.get(project_id)
         if info is None:
             coordination = self._coordination_projects.get(project_id)
@@ -473,7 +619,11 @@ class WorkspaceRegistry:
             raise WorkspacePolicyError(f"Unknown project: {project_id}")
         result: dict[str, Any] = {
             "project_id": info.project_id,
-            "root": str(info.root),
+            "root": (
+                self._display_project_root(info.root)
+                if display_root
+                else str(info.root)
+            ),
             "type": info.type,
             "description": info.description,
             "tags": info.tags,
@@ -598,26 +748,102 @@ class WorkspaceRegistry:
 # ── Module-level singleton (lazy) ─────────────────────────────────
 
 _registry: WorkspaceRegistry | None = None
+_registry_path: Path | None = None
+_registry_fingerprint: tuple | None = None
+_registry_lock = threading.RLock()
+
+
+def _registry_fingerprint_for(path: Path) -> tuple:
+    """Fingerprint of the source registry and its runtime overlay.
+
+    Each entry is ``(path, exists, st_dev, st_ino, st_mtime_ns, st_size)``
+    or ``None`` when the overlay is not configured.  A missing overlay
+    fingerprints as ``exists=False``, so its later appearance (or
+    disappearance) is detected without a restart.  ``st_ino`` catches
+    atomic replacements that preserve mtime/size; ``st_mtime_ns`` catches
+    in-place edits (the control-plane writes through a pinned fd).
+    """
+    def _stat(entry: Path | None) -> tuple | None:
+        if entry is None:
+            return None
+        try:
+            st = entry.stat()
+        except OSError:
+            return (str(entry), False, None, None, None, None)
+        return (str(entry), True, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    return (_stat(path), _stat(resolve_runtime_registry_path(path)))
 
 
 def get_registry(registry_path: str | Path | None = None) -> WorkspaceRegistry:
     """Get or create the module-level WorkspaceRegistry singleton.
 
-    The first call determines registry_path. Subsequent calls return the
-    existing instance. This allows tests to inject a custom registry.
+    The first call determines registry_path.  Subsequent calls return the
+    cached instance unless the source registry or the runtime overlay
+    changed on disk (mtime/size/inode fingerprint), in which case the
+    registry is reloaded under a lock and the new snapshot is published
+    atomically -- callers never observe a partially loaded state.  A
+    failed reload raises and leaves the previous snapshot in place. A
+    before/after fingerprint check prevents publishing a mixed snapshot.
     """
-    global _registry
-    if _registry is not None:
-        return _registry
-    path = registry_path or get_registry_root() / "projects.yaml"
-    _registry = WorkspaceRegistry.load(path)
-    return _registry
+    global _registry, _registry_path, _registry_fingerprint
+    with _registry_lock:
+        if _registry is not None and _registry_path is not None:
+            requested = (
+                Path(registry_path).resolve()
+                if registry_path is not None
+                else _registry_path
+            )
+            if requested == _registry_path:
+                try:
+                    current = _registry_fingerprint_for(_registry_path)
+                except Exception:
+                    current = None
+                if current is not None and current == _registry_fingerprint:
+                    return _registry
+        path = Path(registry_path).resolve() if registry_path else get_registry_root() / "projects.yaml"
+        # Source and overlay are read separately. Never cache their contents
+        # under a fingerprint observed only after the load.
+        for attempt in range(3):
+            before = _registry_fingerprint_for(path)
+            loaded = WorkspaceRegistry.load(path)
+            after = _registry_fingerprint_for(path)
+            if before != after:
+                logger.warning(
+                    "Workspace registry changed during load; retrying (%s/3)",
+                    attempt + 1,
+                )
+                continue
+            _registry = loaded
+            _registry_path = path
+            _registry_fingerprint = after
+            return loaded
+        raise WorkspacePolicyError(
+            "Workspace registry changed during all 3 load attempts; "
+            "previous cached snapshot was preserved"
+        )
+
+
+def set_registry(registry: WorkspaceRegistry, registry_path: str | Path) -> None:
+    """Inject a pre-loaded registry (tests / explicit bootstrap).
+
+    Records the current on-disk fingerprint so subsequent ``get_registry()``
+    calls return this instance until the source or overlay actually changes.
+    """
+    global _registry, _registry_path, _registry_fingerprint
+    with _registry_lock:
+        _registry = registry
+        _registry_path = Path(registry_path).resolve()
+        _registry_fingerprint = _registry_fingerprint_for(_registry_path)
 
 
 def reset_registry() -> None:
     """Reset the singleton (for testing)."""
-    global _registry
-    _registry = None
+    global _registry, _registry_path, _registry_fingerprint
+    with _registry_lock:
+        _registry = None
+        _registry_path = None
+        _registry_fingerprint = None
 
 
 # ── Helpers ──────────────────────────────────────────────────────

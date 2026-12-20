@@ -876,12 +876,32 @@ class TestMcpOauthServiceCoherence:
             assert registry_mount.endswith(":ro"), service_name
 
         for service_name, service in services.items():
-            if service_name == "mcp-oauth":
+            if service_name in ("mcp-oauth", "web-ssh-gateway"):
                 continue
             assert not any(
                 isinstance(v, str) and v.startswith("mcp_supervisor_journal:")
                 for v in service.get("volumes", [])
             ), service_name
+
+    def test_gateway_reads_runtime_overlay_read_only(self):
+        """D1: the Gateway must see the same logical registry as MCP.
+
+        The runtime overlay lives on the shared mcp_supervisor_journal
+        volume; the Gateway gets it strictly read-only plus the env var
+        that makes resolve_runtime_registry_path() find it.  Writes stay
+        with the MCP admin plane (projects.yaml remains :ro here).
+        """
+        compose = _load_compose()
+        gateway = compose["services"]["web-ssh-gateway"]
+        env = _env_dict(gateway["environment"])
+        assert env.get("MCP_SUPERVISOR_JOURNAL_ROOT") == "/var/lib/mcp-supervisor"
+        assert "mcp_supervisor_journal:/var/lib/mcp-supervisor:ro" in gateway["volumes"]
+        registry_mount = next(
+            v
+            for v in gateway["volumes"]
+            if isinstance(v, str) and ":/app/projects.yaml:" in v
+        )
+        assert registry_mount.endswith(":ro")
 
     def test_supervisor_journal_volume_target_is_preowned_by_appuser(self):
         text = MCP_SERVER_DOCKERFILE.read_text(encoding="utf-8")
@@ -976,8 +996,8 @@ class TestMcpOauthServiceCoherence:
 
 class TestMcpOauthWorkspaceMount:
     """projects.yaml (registry_root: /media/1TB/Python) and
-    MCP_GATEWAY_PROJECT_ROOT/MCP_PROJECT_MAP_JSON were all correctly
-    configured, but mcp-oauth had no bind mount at all for the actual
+    MCP_GATEWAY_PROJECT_ROOT were all correctly configured, but
+    mcp-oauth had no bind mount at all for the actual
     project source trees -- WorkspaceRegistry could resolve config but
     never find a single project's files on disk, so project_list always
     returned count: 0 (confirmed live) regardless of registry content.
@@ -1017,8 +1037,8 @@ class TestMcpOauthWorkspaceMount:
 
     def test_source_and_target_use_the_same_path(self):
         """Source and target must be identical -- projects.yaml's
-        registry_root and MCP_PROJECT_MAP_JSON's per-project paths are
-        already host-absolute; a different container-side path would
+        registry_root is already host-absolute; a different container-side
+        path would
         require translating every one of those configured paths too.
         The mount string is "${VAR:?msg}:${VAR:?msg}:rw" -- the `:?`
         inside each ${...} expression makes a naive split(":") on the

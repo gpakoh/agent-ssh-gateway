@@ -322,7 +322,6 @@ services:
       - MCP_AGENT_EXECUTOR_SSH_USERNAME=${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
       - MCP_AGENT_EXECUTOR_SSH_KEY_PATH=/app/ssh_key
       - MCP_GATEWAY_PROJECT_ROOT=${MCP_OAUTH_PROJECT_ROOT:-}
-      - MCP_PROJECT_MAP_JSON=${MCP_OAUTH_PROJECT_MAP_JSON:-}
       # Non-secret canonical Astra site root. A different host root must be
       # explicitly reconciled with projects.yaml before deploying.
       - MCP_OAUTH_ASTRO_SITES_ROOT=${MCP_OAUTH_ASTRO_SITES_ROOT:-${MCP_OAUTH_PROJECT_ROOT:?set MCP_OAUTH_PROJECT_ROOT}/astra/sites}
@@ -476,13 +475,12 @@ services:
       # MCP_OAUTH_PROJECT_ROOT (set in docker/.env, not tracked here,
       # and already wired into MCP_GATEWAY_PROJECT_ROOT below), so no
       # new env var and no path-translation logic needed anywhere else:
-      # projects.yaml's registry_root and MCP_PROJECT_MAP_JSON's
-      # per-project paths are already host-absolute under that same
-      # root. Was entirely missing until now: projects.yaml and the
-      # env-based project map were both correctly configured, but
-      # WorkspaceRegistry had no actual filesystem access to any
-      # registered project, so project_list always returned count: 0
-      # regardless of the registry's own content (confirmed live).
+      # projects.yaml's registry_root is already host-absolute under
+      # that same root. Was entirely missing until now: projects.yaml
+      # was correctly configured, but WorkspaceRegistry had no actual
+      # filesystem access to any registered project, so project_list
+      # always returned count: 0 regardless of the registry's own
+      # content (confirmed live).
       # :ro matches WORKSPACE_READONLY's already-documented default (see
       # app/api_help.py's own docs: "Container filesystem read-only. All
       # project volumes mounted :ro") -- read access for search_text/
@@ -624,6 +622,11 @@ services:
       - PERSISTENT_SESSIONS_ENABLED=true
       - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@mcp-postgres:5432/gateway
       - WORKSPACE_READONLY=${WORKSPACE_READONLY:-true}
+      # Read-only access to the shared runtime project-registry overlay
+      # (runtime-projects.yaml) so the Gateway sees the same logical
+      # registry as MCP. Writes stay with the MCP admin plane; this
+      # container never writes the overlay or projects.yaml.
+      - MCP_SUPERVISOR_JOURNAL_ROOT=/var/lib/mcp-supervisor
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?set ENCRYPTION_KEY}
       - GATEWAY_SSH_HOST=sshd
       - GATEWAY_SSH_PORT=2222
@@ -643,6 +646,10 @@ services:
       - ssh_keys:/app/ssh_keys:ro
       - gateway_logs:/app/logs
       - known_hosts:/app/data
+      # Runtime project-registry overlay, read-only: the Gateway loads
+      # projects.yaml plus this overlay (see app/workspace/registry.py).
+      # The MCP admin plane owns all writes to this volume.
+      - mcp_supervisor_journal:/var/lib/mcp-supervisor:ro
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
