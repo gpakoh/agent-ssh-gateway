@@ -525,9 +525,13 @@ def _verifier_environment_failure(
     # preserve the check's exit status. Keep the existing primary missing-
     # lock/project fallback eligibility; a failed fallback is terminal.
     # This classification does not authorize another execution.
+    # The verifier script merges uv stderr into stdout (2>&1) and the SSH
+    # job adapter may merge both streams, so the phase marker can live in
+    # either stream; accept it from both, but never when execute was reached.
     phases = [
         line
         for line in str(raw.get("stderr") or "").splitlines()
+        + str(raw.get("stdout") or raw.get("output") or "").splitlines()
         if line.startswith("VERIFIER_CHECK_PHASE:")
     ]
     if phases == ["VERIFIER_CHECK_PHASE: sync"]:
@@ -542,6 +546,22 @@ def _verifier_environment_failure(
                 stdout = str(raw.get("stdout") or raw.get("output") or "").lower()
                 if "test session starts" not in stdout and "collected " not in stdout:
                     return "VERIFIER_BOOTSTRAP_FAILED"
+    # Marker-only sync failures: uv's exact lockfile-parse and dependency
+    # resolution diagnostics can only originate from `uv sync`, never from
+    # a check that already started. Require no execute phase and no pytest
+    # collection evidence, mirroring the phase gate above.
+    if raw.get("exit_code") in (1, 2) and "VERIFIER_CHECK_PHASE: execute" not in phases:
+        combined = (
+            (raw.get("stderr") or "") + "\n"
+            + (raw.get("stdout") or raw.get("output") or "")
+        ).lower()
+        if (
+            "error: failed to parse `uv.lock`" in combined
+            or "error: no solution found when resolving dependencies" in combined
+        ):
+            stdout = str(raw.get("stdout") or raw.get("output") or "").lower()
+            if "test session starts" not in stdout and "collected " not in stdout:
+                return "VERIFIER_BOOTSTRAP_FAILED"
     return None
 
 
