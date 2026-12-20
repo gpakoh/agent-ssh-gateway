@@ -746,6 +746,30 @@ class TestReadOnlyFallbackMypyPackageBase:
         ) in script
         assert 'diff -q "$req_src" "$req_cache"' in script
 
+    def test_readonly_fallback_installs_torch_cpu_before_requirements(self):
+        """torch has no musllinux wheels on the Alpine executor; projects
+        whose CI installs `torch==2.14.1+cpu` from download.pytorch.org
+        (deep-researcher) must get the CPU wheel pre-installed before the
+        requirements cycle, or `uv pip install -r` fails to resolve
+        sentence-transformers -> torch (#882 residual)."""
+        from mcp_client_tools import _build_readonly_fallback_script
+
+        script = _build_readonly_fallback_script("pytest", "/project", ["tests"])
+        pre = (
+            'verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" '
+            '"torch==2.14.1+cpu" --index https://download.pytorch.org/whl/cpu --link-mode copy'
+        )
+        assert pre in script
+        # Pre-step must run before the requirements install cycle (the
+        # `uv pip install -r` invocation), not merely before some `for req in`.
+        assert script.index(pre) < script.index('-r "$req_src"')
+        # Detection is content-based, not name-based: a manifest that only
+        # mentions torch in a comment must not trigger the pre-step.
+        assert 'grep -Eiq' in script and 'torch' in script
+        # Locked projects resolve torch from uv.lock; no pre-step there.
+        locked = _build_readonly_fallback_script("pytest", "/project", ["tests"])
+        assert locked.count(pre) == 1
+
     def test_readonly_fallback_uv_lock_change_triggers_resync(self):
         """The stamp diff-check must also cover uv.lock: a lockfile change
         (e.g. after `uv lock`/`uv add`) must invalidate the cached venv even
