@@ -139,6 +139,42 @@ services:
       retries: 3
       start_period: 5s
 
+  glibc-sshd:
+    # glibc verifier-only executor. The Alpine executors cannot install
+    # manylinux wheels (torch), so verifier checks for projects whose
+    # requirements pull torch/sentence-transformers run here instead.
+    # Same workspace bind and verifier root as `sshd`, no agent runtime.
+    image: ${SSH_GATEWAY_GLIBC_SSHD_IMAGE:-web-ssh-gateway-sshd-glibc:latest}
+    build:
+      context: sshd-glibc
+      dockerfile: Dockerfile
+    container_name: ssh-gateway-glibc-sshd
+    hostname: glibc-sshd
+    networks:
+      internal_net: {}
+    volumes:
+      - ${WORKSPACE_HOST_PATH:-..}:${WORKSPACE_CONTAINER_PATH:-/workspace}:rw
+      - agent_runtime:/var/lib/mcp-agent
+      - agent_sources:/var/lib/mcp-agent/sources:ro
+      - glibc_sshd_host_keys:/etc/ssh/hostkeys
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 16G
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "sshd", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
   redis:
     mem_limit: 1g
     image: redis:7-alpine
@@ -210,6 +246,11 @@ services:
       # at startup on any other value -- Docker admin, agent-launch, and
       # postgres tools are never reachable through either private mode.
       - MCP_GATEWAY_TOOL_MODE=${MCP_GATEWAY_TOOL_MODE:-mcp_client}
+      # glibc verifier executor: torch-dependent checks route here.
+      - MCP_GLIBC_EXECUTOR_SSH_HOST=${MCP_GLIBC_EXECUTOR_SSH_HOST:-glibc-sshd}
+      - MCP_GLIBC_EXECUTOR_SSH_PORT=${MCP_GLIBC_EXECUTOR_SSH_PORT:-2222}
+      - MCP_GLIBC_EXECUTOR_SSH_USERNAME=${MCP_OAUTH_SSH_USERNAME:-mcpuser}
+      - MCP_GLIBC_EXECUTOR_SSH_KEY_PATH=${GATEWAY_SSH_KEY_PATH:-/app/ssh_key}
       - MCP_CLIENT_SAFE_MODE=${MCP_CLIENT_SAFE_MODE:-true}
       - MCP_ACCESS_PROFILE=${MCP_ACCESS_PROFILE:-mcp_client_safe}
       - MCP_STREAMABLE_HTTP_HOST=0.0.0.0
@@ -321,6 +362,11 @@ services:
       - MCP_AGENT_EXECUTOR_SSH_PORT=${MCP_AGENT_EXECUTOR_SSH_PORT:-2222}
       - MCP_AGENT_EXECUTOR_SSH_USERNAME=${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
       - MCP_AGENT_EXECUTOR_SSH_KEY_PATH=/app/ssh_key
+      # glibc verifier executor: torch-dependent checks route here.
+      - MCP_GLIBC_EXECUTOR_SSH_HOST=${MCP_GLIBC_EXECUTOR_SSH_HOST:-glibc-sshd}
+      - MCP_GLIBC_EXECUTOR_SSH_PORT=${MCP_GLIBC_EXECUTOR_SSH_PORT:-2222}
+      - MCP_GLIBC_EXECUTOR_SSH_USERNAME=${MCP_OAUTH_SSH_USERNAME:?set MCP_OAUTH_SSH_USERNAME}
+      - MCP_GLIBC_EXECUTOR_SSH_KEY_PATH=/app/ssh_key
       - MCP_GATEWAY_PROJECT_ROOT=${MCP_OAUTH_PROJECT_ROOT:-}
       # Non-secret canonical Astra site root. A different host root must be
       # explicitly reconciled with projects.yaml before deploying.
@@ -712,6 +758,8 @@ volumes:
   sshd_host_keys:
     driver: local
   agent_sshd_host_keys:
+    driver: local
+  glibc_sshd_host_keys:
     driver: local
   known_hosts:
     driver: local
