@@ -293,6 +293,64 @@ def test_sync_exit_two_preserves_primary_fallback_but_not_fallback_replay(diagno
     assert response["error"]["retryable"] is False
 
 
+@pytest.mark.parametrize("diagnostic", [
+    # Real uv output for a corrupt lockfile (verified against uv locally).
+    "error: Failed to parse `uv.lock`\n  Caused by: TOML parse error at line 1, column 1\n",
+    # Real uv output for an unresolvable dependency graph.
+    "error: No solution found when resolving dependencies\n",
+])
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+def test_sync_only_bootstrap_failure_is_typed_when_phase_or_marker_in_stdout(
+    diagnostic, stream,
+):
+    """A sync-only failure must be a typed VERIFIER_* diagnostic, not a
+    code failure, even when the SSH job adapter merges uv stderr into
+    stdout and the phase marker is not in stderr (#882 residual)."""
+    from mcp_client_tools import _verifier_environment_failure
+
+    raw = {
+        "exit_code": 2 if "Failed to parse" in diagnostic else 1,
+        "stderr": diagnostic if stream == "stderr" else "VERIFIER_CHECK_PHASE: sync\n",
+        "stdout": diagnostic if stream == "stdout" else "",
+        "job_id": "sync-bootstrap",
+    }
+    assert _verifier_environment_failure(
+        "pytest", raw, allow_external_fallback=True,
+    ) == "VERIFIER_BOOTSTRAP_FAILED"
+
+
+def test_sync_only_bootstrap_failure_with_phase_only_in_stdout():
+    """Phase marker merged into stdout (2>&1 in the verifier script) still
+    proves the failure happened before the check started (#882 residual)."""
+    from mcp_client_tools import _verifier_environment_failure
+
+    raw = {
+        "exit_code": 1,
+        "stderr": "",
+        "stdout": "VERIFIER_CHECK_PHASE: sync\nerror: No solution found when resolving dependencies\n",
+        "job_id": "sync-bootstrap-stdout-phase",
+    }
+    assert _verifier_environment_failure(
+        "pytest", raw, allow_external_fallback=True,
+    ) == "VERIFIER_BOOTSTRAP_FAILED"
+
+
+def test_execute_phase_bootstrap_text_in_stdout_is_not_typed():
+    """Once execute was reached, bootstrap-looking text in stdout is the
+    check's own output and must not be re-typed as a bootstrap failure."""
+    from mcp_client_tools import _verifier_environment_failure
+
+    raw = {
+        "exit_code": 1,
+        "stderr": "VERIFIER_CHECK_PHASE: sync\nVERIFIER_CHECK_PHASE: execute\n",
+        "stdout": "error: No solution found when resolving dependencies\n",
+        "job_id": "execute-phase",
+    }
+    assert _verifier_environment_failure(
+        "pytest", raw, allow_external_fallback=True,
+    ) is None
+
+
 @pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy", "compileall"])
 @pytest.mark.parametrize("diagnostic_stream", ["stdout", "stderr"])
 def test_execute_phase_lockfile_diagnostic_does_not_replay_check(
