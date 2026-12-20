@@ -1258,6 +1258,14 @@ def _verifier_requirement_paths(targets: list[str]) -> tuple[str, ...]:
         component = path.parts[0]
         if component not in {".", ".."} and re.fullmatch(r"[A-Za-z0-9_.-]+", component):
             scoped_dirs.add(component)
+    # Root-level projects commonly keep the CI-installed manifest under
+    # docker/ (deep-researcher, NOD master_server, gateway_client), with no
+    # root requirements file at all. Always include the root docker/
+    # manifests: installing the root project's manifest into a nested
+    # component's verifier env is a harmless superset, while omitting it
+    # leaves the check with an empty environment. Never add
+    # component/docker/ manifests for nested services.
+    scoped_dirs.add("docker")
     return (*req_names, *(f"{directory}/{req}" for directory in sorted(scoped_dirs) for req in req_names))
 
 

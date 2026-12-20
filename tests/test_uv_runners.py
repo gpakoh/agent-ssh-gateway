@@ -1217,7 +1217,28 @@ def test_target_scoped_requirement_paths_do_not_include_sibling_services():
         "requirements.txt",
         "requirements-dev.txt",
         "requirements-test.txt",
+        "docker/requirements.txt",
+        "docker/requirements-dev.txt",
+        "docker/requirements-test.txt",
     )
+
+
+@pytest.mark.parametrize("targets", [["."], ["tests"], ["tests/test_graph.py"], ["client/src"]])
+def test_docker_requirements_are_scoped_manifests(targets):
+    """Projects whose CI installs `docker/requirements.txt` (deep-researcher,
+    NOD master_server, gateway_client) must have that manifest visible to
+    the verifier fallback; otherwise `uv sync` resolves an empty project
+    and pytest fails on imports instead of a typed bootstrap diagnostic
+    (#882 residual)."""
+    from mcp_client_tools import _verifier_requirement_paths
+
+    paths = _verifier_requirement_paths(targets)
+    assert "docker/requirements.txt" in paths
+    assert "docker/requirements-dev.txt" in paths
+    assert "docker/requirements-test.txt" in paths
+    # Sibling-service isolation is unchanged: only the requested scope's
+    # docker/ manifest is added, never another component's.
+    assert not any(path.startswith("payment_service/") for path in paths)
 
 
 @pytest.mark.parametrize("root_metadata", [False, True])
@@ -3670,7 +3691,11 @@ class TestSyncRunPytestReadonlyFallback:
         assert result["ok"] is True
         script = captured["script"]
         assert "requirements-test.txt" in script
-        assert "for req in requirements.txt requirements-dev.txt requirements-test.txt; do" in script
+        assert (
+            "for req in requirements.txt requirements-dev.txt requirements-test.txt "
+            "docker/requirements.txt docker/requirements-dev.txt docker/requirements-test.txt; do"
+            in script
+        )
         assert 'req_src="$PROJECT_DIR/$req"' in script
         assert 'verifier_uv uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python3" -r "$req_src" --link-mode copy 2>&1' in script
 
