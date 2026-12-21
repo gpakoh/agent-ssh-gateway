@@ -1,0 +1,20 @@
+[Unit]
+Description=MCP private proxy (host-owned address and browser CORS)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/agent-ssh-gateway/mcp-private-proxy.env
+Environment=LISTEN_PORT=8087
+Environment=UPSTREAM_HOST=127.0.0.1
+Environment=UPSTREAM_PORT=8087
+ExecStartPre=/bin/sh /usr/local/sbin/ensure-mcp-private-address.sh
+ExecStart=/usr/bin/python3 /usr/local/sbin/mcp-private-proxy.py
+Restart=always
+RestartSec=2
+StandardOutput=append:/var/log/mcp-private-proxy.log
+StandardError=append:/var/log/mcp-private-proxy.log
+
+[Install]
+WantedBy=multi-user.target

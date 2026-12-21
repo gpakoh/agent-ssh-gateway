@@ -266,9 +266,16 @@ class OriginValidationMiddleware:
             if message.get("type") == "http.response.start" and origin and is_origin_allowed(origin, self._extra_allowed):
                 hdrs = list(message.get("headers") or [])
                 names = {k.lower() for k, _ in hdrs}
+                added_cors_header = False
                 if b"access-control-allow-origin" not in names:
                     hdrs.append((b"access-control-allow-origin", origin.encode("latin-1")))
+                    added_cors_header = True
+                if b"access-control-expose-headers" not in names:
+                    hdrs.append((b"access-control-expose-headers", b"Mcp-Session-Id, Mcp-Protocol-Version"))
+                    added_cors_header = True
+                if added_cors_header and b"vary" not in names:
                     hdrs.append((b"vary", b"Origin"))
+                if added_cors_header:
                     message = {**message, "headers": hdrs}
             await send(message)
 

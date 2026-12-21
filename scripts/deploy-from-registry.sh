@@ -197,8 +197,10 @@ case "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" in
   true|false) ;;
   *) echo "Private MCP full Bearer profile: NO-GO (MCP_PRIVATE_FULL_BRIDGE_ENABLED must be true or false)" >&2; exit 1 ;;
 esac
-if [ "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" = "true" ] && [ -z "$PRIVATE_MCP_NETWORK" ]; then
-  echo "Private MCP full Bearer profile: NO-GO (requires existing private macvlan)" >&2
+if [ "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" = "true" ] && [ -z "$PRIVATE_MCP_NETWORK" ] &&
+   { [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS:-}" ] ||
+     [ -n "${MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP:-}" ]; }; then
+  echo "Private MCP full Bearer profile: NO-GO (trusted-IP settings require the private macvlan listener; clear them for host-proxy mode)" >&2
   exit 1
 fi
 PRIVATE_MCP_BASE_COMPOSE="$COMPOSE"
@@ -244,6 +246,21 @@ if [ -n "$PRIVATE_MCP_NETWORK" ] ||
   esac
   if ! $COMPOSE config -q >/dev/null 2>&1; then
     echo "Private MCP network: NO-GO (invalid Compose configuration)" >&2
+    exit 1
+  fi
+elif [ "$PRIVATE_MCP_FULL_BRIDGE_ENABLED" = "true" ]; then
+  # Host-proxy full mode: no macvlan, no trusted-IP listener. The host
+  # owns MCP_BIND_HOST and mcp-private-proxy forwards to the loopback
+  # publish. The full overlay itself carries no network attachment, so it
+  # applies directly on the base stack; rollback restores the base stack
+  # (no rollback overlay is recorded), which is the safe profile.
+  if [ "${MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE:-readonly}" != "readonly" ]; then
+    echo "Private MCP full Bearer profile: NO-GO (host-proxy mode requires MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE=readonly)" >&2
+    exit 1
+  fi
+  COMPOSE="$COMPOSE -f docker/compose.private-mcp-full.example.yml"
+  if ! $COMPOSE config -q >/dev/null 2>&1; then
+    echo "Private MCP full Bearer profile: NO-GO (invalid Compose configuration)" >&2
     exit 1
   fi
 fi

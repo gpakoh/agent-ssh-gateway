@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+: "${MCP_PRIVATE_IFACE:?set MCP_PRIVATE_IFACE}"
+: "${MCP_PRIVATE_ADDRESS:?set MCP_PRIVATE_ADDRESS}"
+
+IFACE=$MCP_PRIVATE_IFACE
+ADDRESS=$MCP_PRIVATE_ADDRESS
+
+ip link set "$IFACE" up
+ip addr replace "$ADDRESS" dev "$IFACE"

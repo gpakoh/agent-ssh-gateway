@@ -1,5 +1,11 @@
 # Explicit administrative Bearer-only private MCP runtime, forward deploy only.
 # NEVER include on rollback to the old safe image. Requires operator opt-in.
+# Transport-agnostic: no macvlan attachment. Works both with the legacy
+# private macvlan listener and with the host-proxy mode (host owns
+# MCP_BIND_HOST, Docker publishes the port on 127.0.0.1, and
+# mcp-private-proxy forwards to it). The trusted-IP settings are cleared
+# explicitly so a stale docker/.env value cannot re-enable network-only
+# auth alongside the full Bearer profile.
 services:
   mcp-server:
     # FULL parity for the private browser bridge is explicitly bearer-only.
@@ -9,6 +15,10 @@ services:
       MCP_ACCESS_PROFILE: full
       MCP_GATEWAY_WRITE_MODE: full
       MCP_STREAMABLE_HTTP_FULL_ACCESS_ENABLED: "true"
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS: ""
+      MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP: ""
+      MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE: readonly
+      MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED: "false"
       # Static Bearer transport has no SDK OAuth context. Privileged tools
       # consult MCP_TOKEN_SCOPES when there is no per-request OAuth token.
       MCP_TOKEN_SCOPES: "mcp:read,mcp:project,mcp:handoff,mcp:agent-run,mcp:execute,mcp:repo,mcp:docker,mcp:docker:admin,mcp:postgres,mcp:docs,mcp:admin"

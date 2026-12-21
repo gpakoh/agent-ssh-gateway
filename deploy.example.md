@@ -58,6 +58,43 @@ See `nginx-gateway.conf.example` for a sample SSL + mTLS configuration.
 - [ ] Enable mTLS or SSO for internet-facing deployments
 - [ ] Configure target allowlist (ALLOWED_TARGET_CIDRS)
 
+## Private MCP host proxy
+
+Use exactly one owner for the private MCP address:
+
+- Host-owned mode: the host owns `MCP_BIND_HOST`, Docker publishes the container
+  port on `127.0.0.1`, and `MCP_STREAMABLE_HTTP_MACVLAN_NETWORK` stays unset.
+  Install `deploy/mcp-private-proxy.service` together with
+  `scripts/ensure-mcp-private-address.sh` and `scripts/mcp-private-proxy.py`;
+  the unit reapplies the host address before each start, so a reboot cannot
+  leave the proxy without its bind address.
+- Legacy macvlan mode: the container owns `MCP_BIND_HOST` via
+  `MCP_STREAMABLE_HTTP_MACVLAN_NETWORK`; do not run a host proxy on that address.
+
+Mixing the two modes makes a deploy move the address into the container while
+the proxy still tries to bind it, which leaves the proxy in a restart loop.
+Browser clients also require `Access-Control-Expose-Headers: Mcp-Session-Id`;
+both the MCP server middleware and the proxy emit it.
+
+### Full access through the host proxy
+
+Full (administrative, Bearer-only) access works in host-proxy mode without
+any macvlan attachment:
+
+- Set `MCP_PRIVATE_FULL_BRIDGE_ENABLED=true` in `docker/.env` and leave
+  `MCP_STREAMABLE_HTTP_MACVLAN_NETWORK`, `MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS`
+  and `MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP` unset/empty
+  (`MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE=readonly`).
+- `scripts/deploy-from-registry.sh` then applies
+  `docker/compose.private-mcp-full.example.yml` directly on the base stack.
+  That overlay carries no network attachment and clears the trusted-IP
+  settings explicitly, so the container keeps publishing only on
+  `127.0.0.1:8087` and the host proxy forwards to it.
+- The overlay reuses the OAuth admin plane's secrets and mounts (Docker
+  socket, workspace RW, `mcp-postgres`, SSH keys, `MCP_TOKEN_SCOPES=full`);
+  deploy fails closed (`compose config -q`) if any required variable is
+  missing. Rollback restores the base stack only — never the full overlay.
+
 ---
 
 ## Troubleshooting
