@@ -171,14 +171,18 @@ def _map_workspace_error(exc: Exception) -> HTTPException:
 
 
 @router.get("/api/workspace/projects")
-def list_projects(_identity: AuthIdentity = Depends(require_master_key)) -> dict[str, Any]:
+def list_projects(
+    include_unavailable: bool = False,
+    _identity: AuthIdentity = Depends(require_master_key),
+) -> dict[str, Any]:
     """List all registered workspace projects.
 
     Mirrors the MCP ``project_list`` shape: available projects in
     ``projects`` (including coordination-only entries), configured but
-    inaccessible roots in ``unavailable_projects``, and ``registered_count``
-    covering both groups.  Unavailable entries are diagnostics only and
-    never authorize workspace access.
+    inaccessible roots reported by ``unavailable_count`` (the full
+    ``unavailable_projects`` array only with ``include_unavailable=true``),
+    and ``registered_count`` covering both groups.  Unavailable entries are
+    diagnostics only and never authorize workspace access.
     """
     registry = get_registry()
     projects = workspace_list_projects(registry=registry)
@@ -186,7 +190,8 @@ def list_projects(_identity: AuthIdentity = Depends(require_master_key)) -> dict
     result: dict[str, Any] = {"projects": projects, "count": len(projects)}
     if unavailable:
         result["registered_count"] = len(projects) + len(unavailable)
-        result["unavailable_projects"] = unavailable
+        if include_unavailable:
+            result["unavailable_projects"] = unavailable
         result["unavailable_count"] = len(unavailable)
     conflicts = registry.list_registry_conflicts()
     if conflicts:
