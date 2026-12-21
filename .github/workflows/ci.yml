@@ -1056,7 +1056,7 @@ jobs:
       - name: Fleet recovery real-Postgres regressions
         run: |
           set -euo pipefail
-          uv run pytest tests/test_fleet_recovery_pg.py tests/test_agent_mail.py -q -rs --junitxml=fleet-pg-results.xml
+          uv run pytest tests/test_fleet_recovery_pg.py tests/test_agent_mail.py tests/test_agent_mail_provisioning.py -q -rs --junitxml=fleet-pg-results.xml
           uv run python - <<'PY'
           import sys
           import xml.etree.ElementTree as ET
