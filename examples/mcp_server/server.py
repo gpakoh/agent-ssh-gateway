@@ -156,8 +156,26 @@ agent_client = (
     else client
 )
 
+_glibc_executor_host = os.environ.get("MCP_GLIBC_EXECUTOR_SSH_HOST", "").strip()
+_glibc_client_configured = bool(_glibc_executor_host)
+glibc_client = (
+    GatewayClient(
+        base_url=client.base_url,
+        api_key=client.api_key,
+        session_id="",
+        ssh_host=_glibc_executor_host,
+        ssh_port=int(os.environ.get("MCP_GLIBC_EXECUTOR_SSH_PORT", "2222")),
+        ssh_user=os.environ.get("MCP_GLIBC_EXECUTOR_SSH_USERNAME", "").strip(),
+        ssh_key_path=os.environ.get("MCP_GLIBC_EXECUTOR_SSH_KEY_PATH", "").strip()
+        or os.environ.get("GATEWAY_SSH_KEY_PATH", "").strip(),
+    )
+    if _glibc_client_configured
+    else None
+)
+
 _gateway_client_sessions = GatewayClientSessionPool()
 _agent_client_sessions = GatewayClientSessionPool()
+_glibc_client_sessions = GatewayClientSessionPool()
 
 
 def _current_mcp_session() -> Any | None:
@@ -236,6 +254,25 @@ def get_agent_client() -> Any:
         return agent_client
     return _agent_client_sessions.get(
         agent_client,
+        session,
+        _current_mcp_lifecycle_owner(),
+        reuse_key=_current_auth_reuse_key(),
+    )
+
+
+def get_glibc_client() -> Any | None:
+    """Resolve the glibc verifier-executor client, or None if unconfigured.
+
+    Returns None (not the default client) so callers keep the Alpine
+    executor when the glibc plane is not deployed.
+    """
+    if not _glibc_client_configured or glibc_client is None:
+        return None
+    session = _current_mcp_session()
+    if session is None:
+        return glibc_client
+    return _glibc_client_sessions.get(
+        glibc_client,
         session,
         _current_mcp_lifecycle_owner(),
         reuse_key=_current_auth_reuse_key(),

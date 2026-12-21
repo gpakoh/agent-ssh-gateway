@@ -1269,6 +1269,29 @@ def _verifier_requirement_paths(targets: list[str]) -> tuple[str, ...]:
     return (*req_names, *(f"{directory}/{req}" for directory in sorted(scoped_dirs) for req in req_names))
 
 
+_TORCH_REQUIREMENT_RE = re.compile(
+    r"^[ \t]*(torch|sentence-transformers)([ \t=<>!~;]|$)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _needs_glibc_executor(
+    requirement_paths: list[str] | tuple[str, ...],
+    manifest_contents: dict[str, str],
+) -> bool:
+    """Decide whether a check needs the glibc verifier executor.
+
+    torch has no musllinux wheels, so the Alpine executors cannot install
+    it. A scoped manifest that actually requires torch (directly or via
+    sentence-transformers) routes the check to the glibc executor when one
+    is configured. Comment-only mentions do not trigger it.
+    """
+    return any(
+        path in manifest_contents and bool(_TORCH_REQUIREMENT_RE.search(manifest_contents[path]))
+        for path in requirement_paths
+    )
+
+
 def _fallback_bytecode_cache_command(*, invalidate: bool = False) -> str:
     """Prepare or reset only the owned fallback cache, under the verifier lock."""
     # Existing fallback roots may inherit group-write ACLs despite umask.
@@ -1787,6 +1810,27 @@ def _run_uv_tool(
     except ValueError as e:
         code, msg = str(e).split(":", 1) if ":" in str(e) else ("INVALID_INPUT", str(e))
         return tool_error(code=code.strip(), message=msg.strip(), tool_name=tool_name)
+
+    # Route torch-dependent checks to the glibc executor when configured:
+    # the Alpine executors cannot install manylinux wheels. Read the scoped
+    # manifests locally (the project is bind-mounted read-only here); an
+    # unreadable manifest simply does not trigger the route.
+    if tool_key == "pytest":
+        try:
+            from server import get_glibc_client
+
+            glibc_client = get_glibc_client()
+        except Exception:
+            glibc_client = None
+        if glibc_client is not None:
+            manifest_contents: dict[str, str] = {}
+            for rel in _verifier_requirement_paths(targets):
+                try:
+                    manifest_contents[rel] = (project_dir / rel).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+            if _needs_glibc_executor(_verifier_requirement_paths(targets), manifest_contents):
+                client = glibc_client
 
     # An explicit .py file selector (including a pytest node ID) must exist
     # before we attribute a linter/test error to product code. Permission or

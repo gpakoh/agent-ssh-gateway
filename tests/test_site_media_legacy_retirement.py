@@ -31,8 +31,10 @@ def test_retired_codec_is_not_in_gateway_sources_images_or_ci() -> None:
     assert "CI_SMOKE_MEDIA_IMAGE_ID" not in workflow_text
     assert "gpakoh/site-media-worker" not in workflow_text
 
-    # Keep the three Gateway-owned release artifacts and their LKG deploy.
-    assert workflow_text.count("bash scripts/ci-docker-push-pinned.sh") == 3
+    # Keep the Gateway-owned release artifacts and their LKG deploy:
+    # gateway, mcp-server, sshd executor and the glibc verifier executor.
+    assert workflow_text.count("bash scripts/ci-docker-push-pinned.sh") == 4
+    assert "gpakoh/ssh-gateway-sshd-glibc" in workflow_text
     assert "build-and-push" in workflow["jobs"]
     assert workflow["jobs"]["deploy"]["needs"] == ["build-and-push"]
     assert "host-smoke" in workflow["jobs"]

@@ -252,6 +252,8 @@ GATEWAY_REPO="${WEB_SSH_GATEWAY_REPO:?set WEB_SSH_GATEWAY_REPO in docker/.env}"
 MCP_REPO="${MCP_SERVER_REPO:?set MCP_SERVER_REPO in docker/.env}"
 # CI publishes the executor next to the gateway artifact.
 SSHD_REPO="${SSH_GATEWAY_SSHD_REPO:-${GATEWAY_REPO%/*}/ssh-gateway-sshd}"
+# glibc verifier executor, published next to the Alpine executor.
+GLIBC_SSHD_REPO="${SSH_GATEWAY_GLIBC_SSHD_REPO:-${GATEWAY_REPO%/*}/ssh-gateway-sshd-glibc}"
 # CI's deploy job passes DEPLOY_SHA=${{ github.sha }}, the exact commit
 # that passed every other job and triggered this deploy -- build-and-push
 # already tags images with both :latest and :$DEPLOY_SHA. Deploying the
@@ -650,6 +652,17 @@ deploy_services() {
   local gateway_image="$1" mcp_image="$2" sshd_image="$3"
   SSH_GATEWAY_SSHD_IMAGE="$sshd_image" WEB_SSH_GATEWAY_IMAGE="$gateway_image" run_compose_up $COMPOSE up -d --no-deps --no-build sshd web-ssh-gateway || return $?
   SSH_GATEWAY_SSHD_IMAGE="$sshd_image" run_compose_up $COMPOSE up -d --no-deps --no-build agent-sshd || return $?
+  # glibc verifier executor is best-effort: its digest is resolved from the
+  # same tag as the other images, but a missing glibc artifact must not fail
+  # the primary deploy. Routing falls back to the Alpine executor when the
+  # glibc client is unconfigured or the service is absent.
+  if [ -n "${GLIBC_SSHD_REPO:-}" ]; then
+    local glibc_image
+    glibc_image="$(repo_digest "$GLIBC_SSHD_REPO:$DEPLOY_TAG" 2>/dev/null || true)"
+    if [ -n "$glibc_image" ]; then
+      SSH_GATEWAY_GLIBC_SSHD_IMAGE="$glibc_image" run_compose_up $COMPOSE up -d --no-deps --no-build glibc-sshd || log "glibc-sshd deploy failed (non-fatal; routing falls back to Alpine executor)"
+    fi
+  fi
   # Release the old static address before recreating its new owner. This
   # order also applies to rollback, which restores the observed old topology.
   local service
