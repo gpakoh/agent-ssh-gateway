@@ -500,6 +500,15 @@ class TestOriginValidationMiddleware:
         resp = client.get("/probe", headers={"Origin": "http://custom.local:1234"})
         assert resp.status_code == 200
 
+    def test_response_exposes_mcp_session_id_to_allowed_browser_origin(self):
+        origin = "chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef"
+        client = self._client(frozenset({origin}))
+        resp = client.get("/probe", headers={"Origin": origin})
+        assert resp.status_code == 200
+        assert resp.headers["access-control-expose-headers"] == (
+            "Mcp-Session-Id, Mcp-Protocol-Version"
+        )
+
     def test_rejection_does_not_echo_full_origin_in_body(self):
         client = self._client()
         resp = client.get("/probe", headers={"Origin": "http://evil-looking-value.example.com"})

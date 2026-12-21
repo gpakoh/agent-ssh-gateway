@@ -161,6 +161,14 @@ def test_private_compose_full_access_requires_bearer_and_reuses_admin_credential
     assert overlay["networks"]["media_net"]["external"] is True
     assert env["MCP_AGENT_FLEET_GENERATION_RECOVERY"] == "false"
     assert env["OPENCODE_UPGRADE_GATE_ENABLED"] == "false"
+    # Host-proxy mode: no macvlan attachment in this overlay, and trusted-IP
+    # settings are cleared explicitly so stale docker/.env values cannot
+    # re-enable network-only auth alongside the full Bearer profile.
+    assert "private_mcp_macvlan" not in service.get("networks", {})
+    assert env["MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS"] == ""
+    assert env["MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP"] == ""
+    assert env["MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE"] == "readonly"
+    assert env["MCP_STREAMABLE_HTTP_TRUSTED_NETWORK_VERIFIED"] == "false"
     volumes = service["volumes"]
     assert any(isinstance(v, dict) and v.get("target") == "/var/run/docker.sock" and
                v.get("bind", {}).get("create_host_path") is False for v in volumes)
@@ -175,7 +183,8 @@ def test_full_bearer_overlay_is_forward_only_not_reused_for_rollback():
     assert 'MCP_PRIVATE_FULL_BRIDGE_ENABLED:-false' in source
     assert 'PRIVATE_MCP_FULL_BRIDGE_ENABLED' in source
     full_forward = 'COMPOSE="$COMPOSE -f docker/compose.private-mcp-full.example.yml"'
-    assert source.count(full_forward) == 1
+    # Two forward paths: legacy macvlan listener and host-proxy mode.
+    assert source.count(full_forward) == 2
     assert source.index(full_forward) < source.index('PRIVATE_MCP_ROLLBACK_OWNER="$PRIVATE_MCP_PREVIOUS_ATTACHMENT"')
     rollback_start = source.index('COMPOSE="${PRIVATE_MCP_BASE_COMPOSE:-$COMPOSE}"')
     rollback_end = source.index('if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE"', rollback_start)
@@ -184,6 +193,69 @@ def test_full_bearer_overlay_is_forward_only_not_reused_for_rollback():
     assert 'COMPOSE="$COMPOSE -f $PRIVATE_MCP_ROLLBACK_OVERLAY"' in rollback
     base = yaml.safe_load((ROOT / "docker" / "compose.private-mcp.example.yml").read_text())
     assert "environment" not in base["services"]["mcp-server"]
+
+
+def test_host_proxy_full_mode_applies_full_overlay_without_macvlan():
+    """MCP_PRIVATE_FULL_BRIDGE_ENABLED=true with no macvlan/trusted-IP
+    settings must select the full overlay directly on the base stack, and
+    rollback must restore the base stack only (no rollback overlay)."""
+    source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
+    start = source.index('PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"')
+    end = source.index('GATEWAY_REPO=', start)
+    rollback_start = source.index('if [ "$SITE_MEDIA_FIRST_ATTACHMENT" = "true" ]; then')
+    rollback_end = source.index('if ! deploy_services "$PREVIOUS_GATEWAY_IMAGE"', rollback_start)
+    script = """
+set -euo pipefail
+ROOT=.
+BASE_COMPOSE=fake-compose
+COMPOSE=$BASE_COMPOSE
+MCP_PRIVATE_FULL_BRIDGE_ENABLED=true
+MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_PROFILE=readonly
+fake-compose() { :; }
+log() { :; }
+PREVIOUS_GATEWAY_IMAGE=old
+PREVIOUS_MCP_IMAGE=old
+PREVIOUS_SSHD_IMAGE=old
+PREVIOUS_OVERLAY_IMAGE=-
+PREVIOUS_OVERLAY_BASE=-
+DEPLOY_OVERLAY_IMAGE=stale-image
+DEPLOY_OVERLAY_BASE=stale-base
+SITE_MEDIA_FIRST_ATTACHMENT=false
+""" + source[start:end] + """
+printf 'DEPLOY=%s\\n' "$COMPOSE"
+""" + source[rollback_start:rollback_end] + """
+printf 'ROLLBACK=%s\\nOWNER=%s\\n' "$COMPOSE" "${PRIVATE_MCP_TARGET_OWNER:-}"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert result.stdout.splitlines() == [
+        "DEPLOY=fake-compose -f docker/compose.private-mcp-full.example.yml",
+        "ROLLBACK=fake-compose",
+        "OWNER=",
+    ]
+
+
+@pytest.mark.parametrize("env_name", [
+    "MCP_STREAMABLE_HTTP_TRUSTED_CLIENT_IPS",
+    "MCP_STREAMABLE_HTTP_TRUSTED_SERVER_IP",
+])
+def test_host_proxy_full_mode_rejects_stale_trusted_ip_settings(env_name):
+    source = (ROOT / "scripts" / "deploy-from-registry.sh").read_text()
+    start = source.index('PRIVATE_MCP_NETWORK="${MCP_STREAMABLE_HTTP_MACVLAN_NETWORK:-}"')
+    end = source.index('GATEWAY_REPO=', start)
+    script = """
+set -euo pipefail
+ROOT=.
+BASE_COMPOSE=fake-compose
+COMPOSE=$BASE_COMPOSE
+MCP_PRIVATE_FULL_BRIDGE_ENABLED=true
+""" + f'{env_name}=10.10.20.2\n' + source[start:end]
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert "trusted-IP settings require the private macvlan listener" in result.stderr
 
 
 def test_deploy_preflight_precedes_replacement_and_rollback_retains_overlay():
