@@ -466,6 +466,7 @@ def gateway_project_list(
     limit: int | None = None,
     offset: int = 0,
     compact: bool = False,
+    include_unavailable: bool = False,
 ) -> dict[str, Any]:
     """List registered projects and reconcile the managed candidate store.
 
@@ -490,11 +491,12 @@ def gateway_project_list(
 
     The projects field contains only locally available workspaces (plus
     coordination-only entries). Configured projects whose roots are unavailable
-    are always returned separately in unavailable_projects, including for an
-    unfiltered call; registered_count includes both groups. This is diagnostic
-    only and never authorizes workspace access. Filtered or paginated calls
-    additionally report total (available post-filter count), returned, offset
-    and limit. candidate_store diagnostics are preserved on every successful call.
+    are reported by count only (unavailable_count; registered_count includes
+    both groups) unless include_unavailable is true, which adds the full
+    unavailable_projects diagnostic array. This is diagnostic only and never
+    authorizes workspace access. Filtered or paginated calls additionally
+    report total (available post-filter count), returned, offset and limit.
+    candidate_store diagnostics are preserved on every successful call.
     """
     try:
         _validate_project_list_args(project_id, query, project_type, tags, parent, limit, offset)
@@ -550,8 +552,10 @@ def gateway_project_list(
     # without the host workspace roots. Those configured entries are reserved
     # but not locally usable; hiding them on an unfiltered list made the whole
     # catalog look like it contained only coordination-only projects. Always
-    # surface them as diagnostics, while keeping them OUT of "projects" so
-    # callers cannot mistake an unavailable root for an active workspace.
+    # surface them by count, while keeping them OUT of "projects" so callers
+    # cannot mistake an unavailable root for an active workspace. The full
+    # array is opt-in via include_unavailable: it can be ~80% of the response
+    # even for a compact, paginated call.
     diagnostic = getattr(registry, "list_unavailable_projects", None)
     unavailable: list[dict[str, str]] = []
     if callable(diagnostic):
@@ -564,7 +568,8 @@ def gateway_project_list(
         ]
     if unavailable:
         result["registered_count"] = total + len(unavailable)
-        result["unavailable_projects"] = unavailable
+        if include_unavailable:
+            result["unavailable_projects"] = unavailable
         result["unavailable_count"] = len(unavailable)
 
     result["candidate_store"] = _candidate_store_status()

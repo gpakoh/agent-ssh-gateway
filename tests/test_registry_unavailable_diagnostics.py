@@ -67,15 +67,23 @@ def test_project_list_exposes_stale_entry_without_authorizing_workspace(tmp_path
     monkeypatch.setattr(gateway_adapter, "_candidate_store_status", lambda: {"status": "ok"})
 
     for filters in ({"project_id": "nod-shared"}, {"query": "nod-shared"}):
+        # Default: only the count, never the full unavailable array.
         result = gateway_adapter.gateway_project_list(**filters, compact=True)
         assert result["ok"] is True
         data = result["result"]
         assert data["count"] == 0
         assert data["projects"] == []
         assert data["unavailable_count"] == 1
-        assert data["unavailable_projects"][0]["reason"] == "root_missing"
-        assert data["unavailable_projects"][0]["root"] == "NOD_gateway/nod-shared"
-        assert str(tmp_path) not in str(data["unavailable_projects"])
+        assert "unavailable_projects" not in data
+
+        # Opt-in: the full diagnostic array, with relative roots only.
+        opted = gateway_adapter.gateway_project_list(**filters, compact=True, include_unavailable=True)
+        assert opted["ok"] is True
+        odata = opted["result"]
+        assert odata["unavailable_count"] == 1
+        assert odata["unavailable_projects"][0]["reason"] == "root_missing"
+        assert odata["unavailable_projects"][0]["root"] == "NOD_gateway/nod-shared"
+        assert str(tmp_path) not in str(odata["unavailable_projects"])
 
     other = gateway_adapter.gateway_project_list(project_id="healthy", compact=True)
     assert other["result"]["count"] == 1
@@ -96,11 +104,19 @@ def test_unfiltered_project_list_reports_all_unavailable_registry_entries(tmp_pa
     assert data["projects"] == registry.list_projects()
     assert data["unavailable_count"] == 2
     assert data["registered_count"] == 3
-    unavailable_ids = {row["project_id"] for row in data["unavailable_projects"]}
+    # Default: the array is hidden behind include_unavailable.
+    assert "unavailable_projects" not in data
+
+    opted = gateway_adapter.gateway_project_list(include_unavailable=True)
+    assert opted["ok"] is True
+    odata = opted["result"]
+    assert odata["unavailable_count"] == 2
+    assert odata["registered_count"] == 3
+    unavailable_ids = {row["project_id"] for row in odata["unavailable_projects"]}
     assert unavailable_ids == {"nod-shared", "file-root"}
-    assert all("root" in row and "reason" in row for row in data["unavailable_projects"])
+    assert all("root" in row and "reason" in row for row in odata["unavailable_projects"])
     # Unavailable registrations remain diagnostics, never active workspace rows.
-    assert unavailable_ids.isdisjoint({row["project_id"] for row in data["projects"]})
+    assert unavailable_ids.isdisjoint({row["project_id"] for row in odata["projects"]})
 
 
 def test_existing_id_with_missing_root_never_reports_valid_duplicate(tmp_path):
