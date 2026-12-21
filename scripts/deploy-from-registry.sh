@@ -436,6 +436,16 @@ smoke() {
       echo "FAIL"; ok=false
     fi
   fi
+  # glibc verifier executor is best-effort: trust its host key when the
+  # service is up, but never fail the primary deploy over it.
+  if $ok; then
+    echo -n "  glibc-sshd (known host): "
+    if docker exec -e AGENT_SSH_HOST="${MCP_GLIBC_EXECUTOR_SSH_HOST:-glibc-sshd}" -e AGENT_SSH_PORT="${MCP_GLIBC_EXECUTOR_SSH_PORT:-2222}" web-ssh-gateway python3 scripts/ensure-agent-known-host.py; then
+      echo "OK"
+    else
+      echo "WARN (non-fatal; glibc routing falls back to Alpine executor)"
+    fi
+  fi
   wait_docker_health "mcp-server"      mcp-server      120 || ok=false
   # mcp-oauth (the public ChatGPT-facing OAuth endpoint, port 8788) reuses
   # the same mcp-server image but was, until this check existed, never
