@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import enum
 import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -3381,6 +3383,30 @@ class CandidateAdoptionReceipt:
 
 
 @dataclass(frozen=True)
+class CandidateReconciliationReceipt:
+    project_id: str
+    source_project: str
+    branch: str
+    head: str
+    # Compatibility field: reconciliation intentionally accepts stale v1 only
+    # and rejects v2, so successful receipts always report False.
+    already_reconciled: bool
+    reconciled_from_metadata_version: int
+    conflicting_metadata_keys: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "source_project": self.source_project,
+            "branch": self.branch,
+            "head": self.head,
+            "already_reconciled": self.already_reconciled,
+            "reconciled_from_metadata_version": self.reconciled_from_metadata_version,
+            "conflicting_metadata_keys": list(self.conflicting_metadata_keys),
+        }
+
+
+@dataclass(frozen=True)
 class IdentityProof:
     source_project: str
     branch: str
@@ -3452,6 +3478,369 @@ def _require_managed_bundle_marker(
     _equivalent_git(root, ["merge-base", "--is-ancestor", base, head], "prove bundle base ancestry")
 
 
+def _candidate_metadata_conflicts(
+    metadata: dict[str, Any], *, expected: dict[str, str],
+) -> list[str]:
+    conflicts: list[str] = []
+    for key, value in expected.items():
+        if metadata.get(key) != value:
+            conflicts.append(key)
+    return conflicts
+
+
+_RECONCILE_METADATA_MAX_BYTES = 64 * 1024
+_RECONCILE_METADATA_MAX_DEPTH = 8
+_RECONCILE_METADATA_MAX_NODES = 256
+_RECONCILE_METADATA_MAX_ITEMS = 64
+_RECONCILE_METADATA_MAX_STRING = 4096
+_RECONCILE_METADATA_MAX_KEY = 128
+_RECONCILE_METADATA_MAX_INT = 2**53
+
+
+def _reject_non_json_constant(value: str) -> Any:
+    raise ValueError(f"non-JSON constant in metadata: {value}")
+
+
+def _validate_bounded_json_safe(value: Any, *, depth: int, budget: list[int]) -> None:
+    budget[0] += 1
+    if (
+        budget[0] > _RECONCILE_METADATA_MAX_NODES
+        or depth > _RECONCILE_METADATA_MAX_DEPTH
+    ):
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata is not bounded JSON-safe data",
+            details={"recovery_action": "manual_review_required"},
+        )
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        if len(value) > _RECONCILE_METADATA_MAX_STRING:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is not bounded JSON-safe data",
+                details={"recovery_action": "manual_review_required"},
+            )
+        return
+    if isinstance(value, int):
+        if abs(value) > _RECONCILE_METADATA_MAX_INT:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is not bounded JSON-safe data",
+                details={"recovery_action": "manual_review_required"},
+            )
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is not bounded JSON-safe data",
+                details={"recovery_action": "manual_review_required"},
+            )
+        return
+    if isinstance(value, list):
+        if len(value) > _RECONCILE_METADATA_MAX_ITEMS:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is not bounded JSON-safe data",
+                details={"recovery_action": "manual_review_required"},
+            )
+        for item in value:
+            _validate_bounded_json_safe(item, depth=depth + 1, budget=budget)
+        return
+    if isinstance(value, dict):
+        if len(value) > _RECONCILE_METADATA_MAX_ITEMS:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is not bounded JSON-safe data",
+                details={"recovery_action": "manual_review_required"},
+            )
+        for key, item in value.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > _RECONCILE_METADATA_MAX_KEY
+            ):
+                raise _fail(
+                    "WORKSPACE_CONTENDED",
+                    "candidate clone metadata is not bounded JSON-safe data",
+                    details={"recovery_action": "manual_review_required"},
+                )
+            _validate_bounded_json_safe(key, depth=depth + 1, budget=budget)
+            _validate_bounded_json_safe(item, depth=depth + 1, budget=budget)
+        return
+    raise _fail(
+        "WORKSPACE_CONTENDED",
+        "candidate clone metadata is not bounded JSON-safe data",
+        details={"recovery_action": "manual_review_required"},
+    )
+
+
+def _read_bounded_reconcile_metadata(metadata_path: Path) -> dict[str, Any]:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+    try:
+        # Pin the .git directory itself, then open the metadata relative to
+        # that descriptor. This rejects both a metadata symlink and a .git
+        # directory swap to a symlink between the caller's path checks.
+        git_dir_fd = os.open(metadata_path.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+    except OSError as exc:
+        raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid") from exc
+    try:
+        descriptor = os.open(metadata_path.name, os.O_RDONLY | nofollow | cloexec, dir_fd=git_dir_fd)
+    except OSError as exc:
+        os.close(git_dir_fd)
+        raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid") from exc
+    try:
+        metadata_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata_stat.st_mode):
+            raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unsafe")
+        if not 0 < metadata_stat.st_size <= _RECONCILE_METADATA_MAX_BYTES:
+            raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid")
+        chunks: list[bytes] = []
+        remaining = _RECONCILE_METADATA_MAX_BYTES + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 8192))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > _RECONCILE_METADATA_MAX_BYTES:
+            raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid")
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_json_constant)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid") from exc
+    finally:
+        os.close(descriptor)
+        os.close(git_dir_fd)
+    if not isinstance(data, dict):
+        raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata is unavailable or invalid")
+    _validate_bounded_json_safe(data, depth=0, budget=[0])
+    return data
+
+
+def _metadata_branch(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return value if _validate_branch(value) == value else None
+    except CandidateCloneError:
+        return None
+
+
+def _metadata_full_sha(value: Any) -> str | None:
+    if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{40}", value) is None:
+        return None
+    return value
+
+
+def _metadata_project(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return None
+    return value
+
+
+def _metadata_root(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.startswith(f"{_CANDIDATE_CLONES_DIRNAME}/"):
+        return None
+    candidate_id = value.removeprefix(f"{_CANDIDATE_CLONES_DIRNAME}/")
+    if not _PROJECT_ID_RE.fullmatch(candidate_id):
+        return None
+    return value
+
+
+def _sanitized_v1_metadata_for_audit(
+    metadata: dict[str, Any], *, expected_project_id: str, expected_root: str,
+) -> dict[str, Any]:
+    """Bounded, validated v1 summary for audit; never raw paths or unknown strings."""
+    source = _metadata_project(metadata.get("source_project"))
+    branch = _metadata_branch(metadata.get("branch"))
+    base_sha = _metadata_full_sha(metadata.get("base_sha"))
+    head = _metadata_full_sha(metadata.get("head"))
+    root = metadata.get("root")
+    project_id = metadata.get("project_id")
+    return {
+        "version": 1,
+        "project_id_matches_expected": project_id == expected_project_id,
+        "source_project": source,
+        "branch": branch,
+        "base_sha": base_sha,
+        "head": head,
+        "root_matches_expected": root == expected_root,
+        "deterministic_id_matches": (
+            isinstance(source, str)
+            and isinstance(branch, str)
+            and isinstance(base_sha, str)
+            and _project_id(source, branch, base_sha) == expected_project_id
+        ),
+    }
+
+
+def summarize_candidate_lineage_for_reconcile(
+    project_id: str,
+    *,
+    config_dir: Path,
+    expected_source_project: str,
+) -> dict[str, Any]:
+    """Return a bounded sanitized metadata summary for audit; no raw paths/secrets."""
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
+        raise _fail("INVALID_INPUT", "project_id has an invalid format")
+    if not isinstance(expected_source_project, str) or not expected_source_project.strip():
+        raise _fail("INVALID_INPUT", "expected_source_project must be non-empty")
+    config_dir = config_dir.resolve()
+    workspace_root = _workspace_root(config_dir)
+    candidate_root = _candidate_clones_root(workspace_root) / project_id
+    expected_registry_root = f".mcp-candidate-clones/{project_id}"
+    _validate_candidate_root(candidate_root, candidate_root.parent)
+    _reject_symlinked_git_dir(candidate_root)
+    metadata_path = _metadata_path(candidate_root)
+    if not (metadata_path.exists() or metadata_path.is_symlink()):
+        return {"metadata_present": False}
+    metadata = _read_bounded_reconcile_metadata(metadata_path)
+    version = metadata.get("version")
+    if type(version) is int and version == 1:
+        summary = _sanitized_v1_metadata_for_audit(
+            metadata, expected_project_id=project_id, expected_root=expected_registry_root,
+        )
+        if summary["source_project"] != expected_source_project:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata conflicts with the requested source project",
+                details={"recovery_action": "manual_review_required"},
+            )
+        summary["metadata_present"] = True
+        summary["metadata_version"] = 1
+        return summary
+    if type(version) is int and version == 2:
+        prior = metadata.get("reconciled_creation_metadata")
+        prior_summary = (
+            _sanitized_v1_metadata_for_audit(prior, expected_project_id=project_id, expected_root=expected_registry_root)
+            if isinstance(prior, dict) and type(prior.get("version")) is int and prior["version"] == 1
+            else None
+        )
+        return {
+            "metadata_present": True,
+            "metadata_version": 2,
+            "lineage_reconstructed": metadata.get("lineage_reconstructed") is True,
+            "has_reconciled_creation_metadata": prior_summary is not None,
+            "reconciled_creation_metadata": prior_summary,
+        }
+    return {
+        "metadata_present": True,
+        "metadata_version": version if type(version) is int else "invalid",
+    }
+
+
+def _reconcile_candidate_metadata_locked(
+    *,
+    metadata_path: Path,
+    project_id: str,
+    expected_source_project: str,
+    expected_branch: str,
+    expected_head_sha: str,
+    expected_registry_root: str,
+) -> tuple[bool, int, tuple[str, ...]]:
+    metadata = _read_bounded_reconcile_metadata(metadata_path)
+    version = metadata.get("version")
+    expected = {
+        "project_id": project_id,
+        "source_project": expected_source_project,
+        "branch": expected_branch,
+        "head": expected_head_sha,
+        "root": expected_registry_root,
+    }
+    if type(version) is int and version == 2:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata version is unsupported for reconciliation",
+            details={"metadata_version": 2, "recovery_action": "manual_review_required"},
+        )
+    if type(version) is not int or version != 1:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata version is unsupported for reconciliation",
+            details={"metadata_version": version if type(version) is int else "invalid", "recovery_action": "manual_review_required"},
+        )
+
+    conflicts = _candidate_metadata_conflicts(metadata, expected=expected)
+    immutable_conflicts = [key for key in conflicts if key in {"project_id", "source_project", "root"}]
+    mutable_conflicts = [key for key in conflicts if key in {"branch", "head"}]
+    if immutable_conflicts or any(key not in {"branch", "head"} for key in conflicts):
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata conflicts with proven identity",
+            details={
+                "metadata_version": 1,
+                "conflicting_metadata_keys": sorted(conflicts),
+                "recovery_action": "manual_review_required",
+            },
+        )
+    if not mutable_conflicts:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata is not a stale v1 lineage record",
+            details={"metadata_version": 1, "conflicting_metadata_keys": [], "recovery_action": "manual_review_required"},
+        )
+
+    source = _metadata_project(metadata.get("source_project"))
+    branch = _metadata_branch(metadata.get("branch"))
+    base_sha = _metadata_full_sha(metadata.get("base_sha"))
+    root = _metadata_root(metadata.get("root"))
+    if source is None or branch is None or base_sha is None or root is None:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata conflicts with proven identity",
+            details={
+                "metadata_version": 1,
+                "conflicting_metadata_keys": sorted(conflicts),
+                "recovery_action": "manual_review_required",
+            },
+        )
+    if _project_id(source, branch, base_sha) != project_id:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata conflicts with proven identity",
+            details={
+                "metadata_version": 1,
+                "conflicting_metadata_keys": sorted(set(conflicts + ["project_id"])),
+                "recovery_action": "manual_review_required",
+            },
+        )
+    # Deterministic lineage id is immutable for the original creation claim.
+    # Reconciliation may only refresh mutable branch/head facts.
+    if source != expected_source_project or root != expected_registry_root:
+        raise _fail(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata conflicts with proven identity",
+            details={
+                "metadata_version": 1,
+                "conflicting_metadata_keys": sorted(set(conflicts + ["source_project", "root"])),
+                "recovery_action": "manual_review_required",
+            },
+        )
+
+    preserved_prior = copy.deepcopy(metadata)
+    _write_metadata(
+        metadata_path,
+        {
+            "version": 2,
+            "project_id": project_id,
+            "source_project": expected_source_project,
+            "branch": expected_branch,
+            "head": expected_head_sha,
+            "root": expected_registry_root,
+            "lineage_reconstructed": True,
+            "historical_provenance": {"kind": "unknown", "base_ref": None, "base_sha": None},
+            "reconciled_from_version": 1,
+            "reconciled_conflicting_keys": sorted(mutable_conflicts),
+            "reconciled_creation_metadata": preserved_prior,
+        },
+    )
+    return False, 1, tuple(sorted(mutable_conflicts))
+
+
 def _prove_candidate_identity_locked(
     *,
     project_id: str,
@@ -3463,6 +3852,7 @@ def _prove_candidate_identity_locked(
     config_dir: Path,
     reference_guard: Callable[[], None],
     bundle_delivery_guard: Callable[[], None] | None = None,
+    allow_stale_v1_reconcile: bool = False,
 ) -> IdentityProof:
     candidates_root = _candidate_clones_root(workspace_root)
     candidate_root = candidates_root / project_id
@@ -3503,17 +3893,32 @@ def _prove_candidate_identity_locked(
         raise _fail("WORKSPACE_CONTENDED", "legacy candidate still has active task or delivery evidence")
     metadata_path = _metadata_path(candidate_root)
     if metadata_path.exists() or metadata_path.is_symlink():
-        metadata = _read_metadata(candidate_root)
+        metadata = _read_bounded_reconcile_metadata(metadata_path)
         expected_registry_root = f".mcp-candidate-clones/{project_id}"
-        for key, value in {
-            "project_id": project_id,
-            "source_project": expected_source_project,
-            "branch": expected_branch,
-            "head": expected_head_sha,
-            "root": expected_registry_root,
-        }.items():
-            if metadata.get(key) != value:
-                raise _fail("WORKSPACE_CONTENDED", "candidate clone metadata conflicts with proven identity")
+        conflicts = _candidate_metadata_conflicts(
+            metadata,
+            expected={
+                "project_id": project_id,
+                "source_project": expected_source_project,
+                "branch": expected_branch,
+                "head": expected_head_sha,
+                "root": expected_registry_root,
+            },
+        )
+        if conflicts and not allow_stale_v1_reconcile:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata conflicts with proven identity",
+                details={
+                    "conflicting_metadata_keys": sorted(conflicts),
+                    "metadata_version": metadata.get("version") if type(metadata.get("version")) is int else "invalid",
+                    "recovery_action": "candidate_reconcile_lineage",
+                },
+            )
+        if conflicts and allow_stale_v1_reconcile:
+            # Reconciliation rechecks the full proof and performs its own
+            # strict v1-only mutation checks under the same lock.
+            pass
     if managed_bundle:
         if not _registry_has_candidate(config_dir, project_id, expected_root=f".mcp-candidate-clones/{project_id}"):
             raise _fail("POLICY_DENIED", "bundle candidate registration is unproven")
@@ -3629,6 +4034,91 @@ def adopt_candidate_lineage(
             head=proof.head_sha,
             already_adopted=False,
             lineage_reconstructed=True,
+        )
+
+
+def reconcile_candidate_lineage(
+    project_id: str,
+    expected_head_sha: str,
+    expected_branch: str,
+    expected_source_project: str,
+    *,
+    config_dir: Path,
+    journal_root: Path,
+    reference_guard: Callable[[], None],
+) -> CandidateReconciliationReceipt:
+    """Reconcile stale mutable v1 lineage facts after proving the current candidate."""
+    if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
+        raise _fail("INVALID_INPUT", "project_id has an invalid format")
+    expected_head_sha = _validate_full_sha(expected_head_sha, field="expected_head_sha")
+    expected_branch = _validate_branch(expected_branch)
+    if not isinstance(expected_source_project, str) or not expected_source_project.strip():
+        raise _fail("INVALID_INPUT", "expected_source_project must be non-empty")
+    expected_source_project = expected_source_project.strip()
+    if not callable(reference_guard):
+        raise _fail("INVALID_INPUT", "reference_guard must be callable and is required")
+    config_dir = config_dir.resolve()
+    journal_root = journal_root.resolve()
+    workspace_root = _workspace_root(config_dir)
+    source_root = _source_root(config_dir, expected_source_project, workspace_root=workspace_root)
+    candidate_root = _candidate_clones_root(workspace_root) / project_id
+    expected_registry_root = f".mcp-candidate-clones/{project_id}"
+    tombstone_path, _tombstone_id = _cleanup_tombstone_path(journal_root, project_id)
+    with (
+        _lineage_lock(workspace_root, expected_source_project, expected_branch),
+        project_registry_mutation_lock(journal_root),
+    ):
+        if _read_cleanup_tombstone(tombstone_path) is not None:
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate cleanup transaction already exists; reconciliation is not allowed",
+                retryable=False,
+                details={"project_id": project_id, "recovery_action": "resume_candidate_cleanup"},
+            )
+        proof = _prove_candidate_identity_locked(
+            project_id=project_id,
+            expected_head_sha=expected_head_sha,
+            expected_branch=expected_branch,
+            expected_source_project=expected_source_project,
+            workspace_root=workspace_root,
+            source_root=source_root,
+            config_dir=config_dir,
+            reference_guard=reference_guard,
+            allow_stale_v1_reconcile=True,
+        )
+        metadata_path = _metadata_path(candidate_root)
+        if not (metadata_path.exists() or metadata_path.is_symlink()):
+            raise _fail(
+                "WORKSPACE_CONTENDED",
+                "candidate clone metadata is missing; adoption is required before reconciliation",
+                retryable=False,
+                details={"recovery_action": "candidate_adopt"},
+            )
+        # Re-prove exact current branch/HEAD immediately before mutation.
+        _validate_candidate_root(candidate_root, _candidate_clones_root(workspace_root))
+        if (
+            _equivalent_git(candidate_root, ["rev-parse", "--abbrev-ref", "HEAD"], "recheck candidate branch") != expected_branch
+            or _equivalent_git(candidate_root, ["rev-parse", "HEAD"], "recheck candidate HEAD") != expected_head_sha
+            or _status_state(candidate_root)[0]
+            or _candidate_has_active_evidence(candidate_root)
+        ):
+            raise _fail("WORKSPACE_CONTENDED", "legacy candidate git state changed during reconciliation")
+        already_reconciled, from_version, conflicts = _reconcile_candidate_metadata_locked(
+            metadata_path=metadata_path,
+            project_id=project_id,
+            expected_source_project=expected_source_project,
+            expected_branch=expected_branch,
+            expected_head_sha=expected_head_sha,
+            expected_registry_root=expected_registry_root,
+        )
+        return CandidateReconciliationReceipt(
+            project_id=project_id,
+            source_project=proof.source_project,
+            branch=proof.branch,
+            head=proof.head_sha,
+            already_reconciled=already_reconciled,
+            reconciled_from_metadata_version=from_version,
+            conflicting_metadata_keys=conflicts,
         )
 
 

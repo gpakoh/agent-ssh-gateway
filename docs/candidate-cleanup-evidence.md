@@ -67,10 +67,56 @@ unreachable Git objects, shallow or grafted/replaced history. Reobserve
 local state after remote delivery proof. This is a conservative
 cooperating-writer check, not an atomic filesystem snapshot.
 
+`candidate_adopt` is metadata-only and idempotent for absent or already
+matching metadata. It still fails closed when existing metadata conflicts
+with the proven current identity; conflicting metadata is never
+overwritten by adoption.
+
+## Guarded reconciliation after legitimate branch reuse (#1265)
+
+`candidate_reconcile_lineage` is a separate admin-only, metadata-only
+operation for a clean same-repository candidate whose existing v1
+creation metadata has stale mutable `branch`/`head` after a legitimate
+branch reuse. It does not delete/move/checkout/reset candidate files or
+Git refs, does not change registry membership, and does not invent
+creation provenance.
+
+Before any mutation it proves, under the existing source/branch lineage
+lock and registry mutation lock: safe candidate root/no symlinked
+`.git`, trusted same-repository identity, exact current branch+HEAD,
+clean worktree, no active task/delivery evidence, and no cleanup
+tombstone. It then rechecks mutable candidate identity immediately
+before writing metadata.
+
+Only a valid v1 metadata record is eligible. The recorded v1
+`project_id` must still match the deterministic
+`_project_id(source_project, original branch, base_sha)` binding and the
+recorded `source_project`/`root` must remain the immutable identity
+keys. Only `branch`/`head` conflicts are reconciled. Malformed metadata,
+v2 records, invalid base SHA, missing metadata, tombstones, dirty/
+detached/mismatched candidates, active evidence, or conflicts in
+`project_id`/`source_project`/`root` fail closed with no mutation.
+
+The exact complete prior v1 creation metadata object, including any
+optional or extension fields, is preserved verbatim as audit-only
+historical evidence in `reconciled_creation_metadata` after bounded
+strict-JSON validation; it is never reconstructed, filtered, treated
+as current identity, or used as cleanup authority. Current metadata
+becomes v2 with `lineage_reconstructed=true` and
+`historical_provenance.kind=unknown` (no `base_ref`/`base_sha` copied
+into current provenance).
+
+The supervisor wrapper requires `mcp:repo` + `mcp:admin`, write mode,
+and appends required `mcp.candidate_lineage_reconcile_intent` audit
+before mutation. Audit includes candidate ID, expected branch/head, and
+a bounded sanitized summary of prior metadata (no raw paths/secrets). If
+audit append fails, no mutation occurs. A best-effort success/failure
+audit is appended after the attempt.
+
 A subsequent ordinary `candidate_cleanup` still needs its own fresh
 delivery, reference, audit, registry, dependency and verifier lease
 checks. For these recovered clones it also repeats the local Git
-history/ignored-file admission before removal. Adoption does not remove
-the clone, bundle, Git refs or verifier cache; no automatic deletion,
-remote branch update or change to the trusted-remote legacy path is
-introduced.
+history/ignored-file admission before removal. Adoption/reconciliation
+does not remove the clone, bundle, Git refs or verifier cache; no
+automatic deletion, remote branch update or change to the trusted-remote
+legacy path is introduced.
