@@ -285,6 +285,11 @@ services:
       # digest under it.
       - MCP_ALLOWED_PROJECT_ROOTS=${MCP_ALLOWED_PROJECT_ROOTS:-}
       - GPT_BRIDGE_IMAGE_REPO=${GPT_BRIDGE_IMAGE_REPO:-}
+      # Bearer-only mcp_client default is read-only: workspace writes are
+      # rejected by app.config's workspace_readonly gate (default true)
+      # and by the :ro mount below. The private-mcp-full overlay flips
+      # this to false and re-mounts the workspace :rw.
+      - WORKSPACE_READONLY=${WORKSPACE_READONLY:-true}
     volumes:
       # Absolute host path via PROJECTS_YAML_PATH (docker/.env) -- a
       # relative "../projects.yaml" resolves inside the CI deploy
@@ -294,6 +299,19 @@ services:
       # registry for every service. Found live by the #6 black-box flow
       # ("Registry path is not a file: /app/projects.yaml").
       - ${PROJECTS_YAML_PATH:-../projects.yaml}:/app/projects.yaml:ro
+      # Workspace source trees, read-only. projects.yaml's registry_root
+      # is host-absolute under WORKSPACE_HOST_PATH (default: the parent
+      # of this repo), so the mount must land at the same absolute path
+      # inside the container -- a different container-side path would
+      # require translating every configured project root. Without this
+      # mount WorkspaceRegistry resolves config but every project's
+      # root.is_dir() check fails with root_missing, so project_list
+      # returns only coordination-only entries and run_tests/run_ruff
+      # answer PROJECT_NOT_FOUND for every registered project. The
+      # private-mcp-full overlay re-mounts the same root :rw for the
+      # full-access profile; :ro here keeps the safe default genuinely
+      # read-only (the container rootfs is already read_only: true).
+      - ${WORKSPACE_HOST_PATH:-..}:${WORKSPACE_CONTAINER_PATH:-/workspace}:ro
       - mcp_server_tokens:/app/data
     restart: unless-stopped
     security_opt:
