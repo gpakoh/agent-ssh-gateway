@@ -91,7 +91,7 @@ def test_source_repo_mapping_preserves_registered_case(mapping, expected, monkey
     assert browser._source_project("nod-gateway") == expected
 
 
-def test_android_catalog_pins_both_existing_ids_to_same_repo(tmp_path, monkeypatch):
+def test_android_catalog_pins_canonical_id_to_repo(tmp_path, monkeypatch):
     from pathlib import Path
 
     import yaml
@@ -99,10 +99,13 @@ def test_android_catalog_pins_both_existing_ids_to_same_repo(tmp_path, monkeypat
     from app.routers import coordination as browser
     from app.workspace.registry import WorkspaceRegistry
 
-    # Load the actual reviewed catalog entries, not a fabricated repo mapping.
+    # Load the actual reviewed catalog entry, not a fabricated repo mapping.
     catalog = yaml.safe_load((Path(__file__).resolve().parents[1] / "projects.yaml").read_text())
-    ids = ("nod-android", "nod_android")
-    rows = {project: catalog["projects"][project] for project in ids}
+    assert "nod-android" not in catalog["projects"], (
+        "nod-android must stay retired: nod_android is the single "
+        "canonical ID for the NOD_android checkout"
+    )
+    rows = {"nod_android": catalog["projects"]["nod_android"]}
     checkout = tmp_path / "NOD_android"
     checkout.mkdir()
     source = tmp_path / "projects.yaml"
@@ -111,7 +114,7 @@ def test_android_catalog_pins_both_existing_ids_to_same_repo(tmp_path, monkeypat
     }))
     overlay = tmp_path / "overlay.yaml"
     overlay.write_text(yaml.safe_dump({
-        "projects": {"nod-android": {
+        "projects": {"nod_android": {
             "root": "NOD_android", "type": "android-monorepo",
             "gitea_repo": "gpakoh/wrong-repository",
         }},
@@ -123,12 +126,11 @@ def test_android_catalog_pins_both_existing_ids_to_same_repo(tmp_path, monkeypat
     monkeypatch.setattr(adapter, "server_attr", lambda _: lambda: registry)
     monkeypatch.setattr(browser, "get_registry", lambda: registry)
 
-    for project in ids:
-        metadata = registry.project_info(project)
-        assert Path(metadata["root"]) == checkout
-        assert metadata["gitea_repo"] == "gpakoh/NOD_android"
-        assert adapter._registered(project) == "NOD_android"
-        assert browser._source_project(project) == "NOD_android"
+    metadata = registry.project_info("nod_android")
+    assert Path(metadata["root"]) == checkout
+    assert metadata["gitea_repo"] == "gpakoh/NOD_android"
+    assert adapter._registered("nod_android") == "NOD_android"
+    assert browser._source_project("nod_android") == "NOD_android"
 
 
 @pytest.mark.parametrize(

@@ -504,21 +504,17 @@ projects:
     description: "Kojo release hardening father rollup staging worktree"
     tags: ["kojo", "temporary", "release-hardening"]
 
-  # Preserve both deployed project IDs on the same existing checkout.
-  # The case-sensitive provider slug belongs to trusted source metadata.
-  nod-android:
+  # Single canonical ID for the NOD_android checkout. The case-sensitive
+  # provider slug belongs to trusted source metadata. The former
+  # "nod-android" duplicate pointed at the same checkout and repo; its
+  # metadata is merged here. Callers using the hyphenated spelling still
+  # resolve via _canonical_project's separator normalization.
+  nod_android:
     root: NOD_android
     gitea_repo: gpakoh/NOD_android
     type: android-monorepo
     description: "NOD Android clients: Legacy Android 5+ and Modern Android 9+ with shared application core"
     tags: [nod, android, legacy, modern]
-
-  nod_android:
-    root: NOD_android
-    gitea_repo: gpakoh/NOD_android
-    type: unknown
-    description: "NOD Android client"
-    tags: []
 
   wififiles:
     root: WiFiFiles
