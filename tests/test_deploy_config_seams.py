@@ -994,6 +994,55 @@ class TestMcpOauthServiceCoherence:
         assert "MCP_HEALTHCHECK_BEARER_TOKEN" in env
 
 
+class TestMcpServerWorkspaceMount:
+    """The base mcp-server service mounted only projects.yaml, never the
+    project source trees. WorkspaceRegistry therefore reported every
+    non-coordination-only project as root_missing (project_list showed
+    only coordination-only entries) and run_tests/run_ruff answered
+    PROJECT_NOT_FOUND for every registered project -- including
+    deep-researcher, whose glibc-executor routing (#882) was otherwise
+    ready. mcp-oauth got the mount earlier; the private-mcp-full
+    overlay also mounts it :rw, but a plain base-stack deploy / rollback
+    to the safe profile lost it again. The base service now mounts the
+    workspace :ro at the same absolute path projects.yaml's
+    registry_root expects, keeping the safe default genuinely read-only.
+    """
+
+    def test_workspace_mount_exists(self):
+        service = _load_compose()["services"]["mcp-server"]
+        bind_mounts = [v for v in service["volumes"] if isinstance(v, str) and ":" in v]
+        assert any(
+            "WORKSPACE_HOST_PATH" in v and "WORKSPACE_CONTAINER_PATH" in v
+            for v in bind_mounts
+        ), (
+            "mcp-server must bind-mount the workspace root "
+            "(WORKSPACE_HOST_PATH:WORKSPACE_CONTAINER_PATH) -- without it "
+            "WorkspaceRegistry can resolve project config but never find "
+            "any project's actual files on disk"
+        )
+
+    def test_workspace_mount_is_read_only(self):
+        service = _load_compose()["services"]["mcp-server"]
+        mount = next(
+            v
+            for v in service["volumes"]
+            if isinstance(v, str) and "WORKSPACE_HOST_PATH" in v
+        )
+        assert mount.endswith(":ro"), (
+            "base mcp-server workspace mount must be :ro -- the safe "
+            "mcp_client default is read-only; only the private-mcp-full "
+            "overlay re-mounts it :rw"
+        )
+
+    def test_workspace_readonly_defaults_true(self):
+        service = _load_compose()["services"]["mcp-server"]
+        env = _env_dict(service["environment"])
+        assert env.get("WORKSPACE_READONLY") == "${WORKSPACE_READONLY:-true}", (
+            "base mcp-server must default WORKSPACE_READONLY=true so the "
+            ":ro mount and the app.config write gate agree"
+        )
+
+
 class TestMcpOauthWorkspaceMount:
     """projects.yaml (registry_root: /media/1TB/Python) and
     MCP_GATEWAY_PROJECT_ROOT were all correctly configured, but
