@@ -446,7 +446,7 @@ def test_catalog_supports_guarded_merge_event_release():
 def test_project_alias_resolution_is_unique_and_preserves_registered_identity(monkeypatch):
     class Registry:
         def list_projects(self):
-            return [{"project_id": name} for name in ("nod-gateway", "nod-android", "nod_android")]
+            return [{"project_id": name} for name in ("nod-gateway", "nod_android")]
 
         def list_unavailable_projects(self):
             return [{"project_id": "proxy-parser"}]
@@ -454,7 +454,10 @@ def test_project_alias_resolution_is_unique_and_preserves_registered_identity(mo
     monkeypatch.setattr(guide.coordination_adapter, "server_attr", lambda _: lambda: Registry())
     assert guide._canonical_project("NOD_gateway") == "nod-gateway"
     assert guide._canonical_project("NOD_android") == "nod_android"
-    assert guide._canonical_project("NOD-ANDROID") == "nod-android"
+    # The retired "nod-android" duplicate is gone from the registry, so
+    # the hyphenated spelling now resolves uniquely to the canonical ID.
+    assert guide._canonical_project("NOD-ANDROID") == "nod_android"
+    assert guide._canonical_project("nod-android") == "nod_android"
     assert guide._canonical_project("PROXY_PARSER") == "proxy-parser"
 
 
