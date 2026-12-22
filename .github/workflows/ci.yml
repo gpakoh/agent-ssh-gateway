@@ -1506,7 +1506,7 @@ jobs:
           bash scripts/ci-docker-build-retry.sh -f docker/Dockerfile \
             --iidfile "$iidfile" \
             --build-arg BUILD_SHA=${{ github.sha }} \
-            --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+            --build-arg BUILD_TIME=${{ github.event.pull_request.head.sha || github.sha }} \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
             --build-arg https_proxy="$DOCKER_HTTPS_PROXY" \
             --build-arg no_proxy="$DOCKER_NO_PROXY" \
@@ -1526,7 +1526,7 @@ jobs:
           bash scripts/ci-docker-build-retry.sh -f docker/Dockerfile.mcp-server \
             --iidfile "$iidfile" \
             --build-arg BUILD_SHA=${{ github.sha }} \
-            --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+            --build-arg BUILD_TIME=${{ github.event.pull_request.head.sha || github.sha }} \
             --build-arg http_proxy="$DOCKER_HTTP_PROXY" \
             --build-arg https_proxy="$DOCKER_HTTPS_PROXY" \
             --build-arg no_proxy="$DOCKER_NO_PROXY" \
