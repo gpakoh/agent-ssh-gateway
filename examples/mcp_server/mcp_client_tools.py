@@ -4384,6 +4384,276 @@ def git_create_branch(
         )
 
 
+def git_sync_source_checkout(
+    client: GatewayClient,
+    project: str,
+    *,
+    remote: str = "origin",
+    branch: str = "main",
+    expected_remote_head: str,
+    expected_current_branch: str,
+    expected_current_head: str,
+    expected_status_sha256: str,
+    expected_index_sha256: str,
+) -> dict[str, Any]:
+    """Guarded sync of a registered source checkout to an exact remote head.
+
+    Restores a missing ``refs/heads/<branch>`` at the fetched remote head,
+    preserves the current branch ref, and switches only under the same
+    exact-state leases as ``git_switch_existing_branch``. Never creates a
+    clone, never fast-forwards or rewrites an existing local branch, and
+    never touches a dirty/detached workspace. See issue #1254.
+    """
+    tool_name = "git_sync_source_checkout"
+    project = _validate_project(project)
+    remote = _validate_git_name(remote, "remote")
+    branch = _validate_git_name(branch, "branch")
+    expected_current_branch = _validate_git_name(
+        expected_current_branch, "expected_current_branch"
+    )
+    if any(
+        name in {"HEAD", ".", ".."} or name.startswith("refs/")
+        or ".." in name or "//" in name or name.endswith(".lock")
+        for name in (branch, expected_current_branch)
+    ):
+        raise ValueError(
+            "INVALID_INPUT: expected and target branches must be literal local branch names"
+        )
+    target = _validate_expected_git_head(expected_remote_head)
+    current = _validate_expected_git_head(expected_current_head)
+    if target is None or current is None:
+        raise ValueError(
+            "INVALID_INPUT: both full expected_remote_head and expected_current_head are required"
+        )
+    for field, value in (
+        ("expected_status_sha256", expected_status_sha256),
+        ("expected_index_sha256", expected_index_sha256),
+    ):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise ValueError(f"INVALID_INPUT: {field} must be a lowercase SHA-256")
+
+    root = _resolve_project(project)
+    state = _project_git_state(root)
+    if not state.get("available"):
+        return tool_error(
+            tool=tool_name, code="CHECK_FAILED",
+            message="Current Git state unavailable; no sync attempted",
+            retryable=True,
+            details={"project": project, "mutation_occurred": False},
+            source="gateway",
+        )
+    mismatches = _workspace_guard_mismatches(
+        state,
+        expected_branch=expected_current_branch,
+        expected_head=current,
+        expected_status_sha256=expected_status_sha256,
+        expected_index_sha256=expected_index_sha256,
+    )
+    if state.get("dirty") or state.get("detached") or mismatches:
+        return tool_error(
+            tool=tool_name, code="WORKSPACE_CONTENDED",
+            message="Workspace is dirty, detached, or no longer matches its Git lease",
+            retryable=False,
+            hint="Review info(project) and tracked changes; never force-sync a contended workspace",
+            details={
+                "project": project, "dirty": state.get("dirty"),
+                "detached": state.get("detached"), "mismatches": mismatches,
+                "mutation_occurred": False,
+            }, source="gateway",
+        )
+
+    # Fetch through the existing trusted control-plane path; it updates only
+    # refs/remotes/<remote>/<branch> and verifies the exact remote head.
+    fetched = git_fetch_ref(
+        client, project, remote=remote, branch=branch,
+        expected_remote_head=target,
+    )
+    if fetched.get("ok") is False:
+        return tool_error(
+            tool=tool_name,
+            code=fetched.get("error", {}).get("code", "GIT_OPERATION_FAILED"),
+            message="Remote fetch did not verify the exact expected head; no local ref or branch was changed",
+            retryable=fetched.get("error", {}).get("retryable", False),
+            details={
+                "project": project, "remote": remote, "branch": branch,
+                "expected_remote_head": target,
+                "mutation_occurred": False,
+                "fetch_error": fetched.get("error", {}).get("code"),
+            }, source="gateway",
+        )
+
+    tracking_ref = f"refs/remotes/{remote}/{branch}"
+    if _local_git_output(root, ["symbolic-ref", "--quiet", tracking_ref]) is not None:
+        return tool_error(
+            tool=tool_name, code="WORKSPACE_CONTENDED",
+            message="Remote-tracking ref is symbolic; no sync attempted",
+            retryable=False, details={"project": project, "mutation_occurred": False},
+            source="gateway",
+        )
+    resolved_tracking = _local_git_output(
+        root, ["rev-parse", "--verify", f"{tracking_ref}^{{commit}}"]
+    )
+    if resolved_tracking is None or resolved_tracking.strip().lower() != target:
+        return tool_error(
+            tool=tool_name, code="HEAD_MISMATCH",
+            message="Fetched remote-tracking ref does not match the exact expected head",
+            retryable=True,
+            details={
+                "project": project, "remote": remote, "branch": branch,
+                "expected_remote_head": target,
+                "actual_tracking_head": (
+                    resolved_tracking.strip().lower() if resolved_tracking else None
+                ),
+                "mutation_occurred": False,
+            }, source="gateway",
+        )
+
+    local_ref = f"refs/heads/{branch}"
+    existing_local = _local_git_output(
+        root, ["rev-parse", "--verify", f"{local_ref}^{{commit}}"]
+    )
+    if existing_local is not None and existing_local.strip().lower() != target:
+        return tool_error(
+            tool=tool_name, code="GIT_NON_FAST_FORWARD",
+            message="Local branch exists at a different commit; refusing to rewrite it",
+            retryable=False,
+            hint="Preserve the local branch and reconcile it explicitly; do not reset or force-sync",
+            details={
+                "project": project, "branch": branch,
+                "expected_remote_head": target,
+                "actual_local_head": existing_local.strip().lower(),
+                "mutation_occurred": False,
+            }, source="gateway",
+        )
+    if branch == expected_current_branch and existing_local is not None:
+        return {
+            "outcome": "passed", "exit_code": 0, "project": project,
+            "previous_branch": branch, "branch": branch,
+            "previous_head": current, "new_head": target,
+            "remote": remote, "clean": True,
+            "already_current": True, "local_ref_restored": False,
+            "mutation_occurred": False,
+        }
+
+    error, _probe = _git_write_preflight(
+        client, project, tool_name=tool_name,
+        action="sync_source_checkout_to_remote_head",
+        required_components=("index", "refs", "head"),
+        branch=branch,
+    )
+    if error is not None:
+        return error
+    worktree = probe_git_refresh_worktree_paths(
+        client, project, current_head=current, target_head=target
+    )
+    if not worktree["available"] or worktree["blocked_count"]:
+        return tool_error(
+            tool=tool_name,
+            code=(_git_write_plane_block_code(project) if worktree["blocked_count"]
+                  else "GIT_WRITE_PREFLIGHT_UNAVAILABLE"),
+            message="Destination worktree path safety could not be proven; no sync attempted",
+            retryable=False, hint=_git_write_plane_recovery_hint(project),
+            details={
+                "project": project, "checked_count": worktree.get("checked_count"),
+                "blocked_count": worktree.get("blocked_count"),
+                "blocked_paths": worktree.get("blocked_paths"),
+                "mutation_occurred": False,
+            }, source="gateway",
+        )
+
+    restore_local = existing_local is None
+    quoted = shlex.quote
+    script = "\n".join([
+        "set -eu",
+        f"EXPECTED_BRANCH={quoted(expected_current_branch)}",
+        f"EXPECTED_HEAD={quoted(current)}",
+        f"TARGET_BRANCH={quoted(branch)}",
+        f"TARGET_HEAD={quoted(target)}",
+        f"TRACKING_REF={quoted(tracking_ref)}",
+        f"LOCAL_REF={quoted(local_ref)}",
+        f"EXPECTED_INDEX={quoted(expected_index_sha256)}",
+        f"EXPECTED_STATUS={quoted(expected_status_sha256)}",
+        f"RESTORE_LOCAL={'1' if restore_local else '0'}",
+        'GIT_DIR="$(git rev-parse --absolute-git-dir)" || exit 98',
+        'exec 9< "$GIT_DIR" || exit 98',
+        'flock -n 9 || exit 96',
+        'test "$(git symbolic-ref --quiet --short HEAD)" = "$EXPECTED_BRANCH" || exit 97',
+        'test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD" || exit 97',
+        'test "$(git rev-parse --verify "${TRACKING_REF}^{commit}")" = "$TARGET_HEAD" || exit 97',
+        'if git symbolic-ref --quiet "$TRACKING_REF" >/dev/null; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+        'if [ "$RESTORE_LOCAL" = "1" ]; then',
+        '  if git symbolic-ref --quiet "$LOCAL_REF" >/dev/null; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+        '  if git show-ref --verify --quiet "$LOCAL_REF"; then exit 97; else test "$?" -eq 1 || exit 98; fi',
+        '  git update-ref "$LOCAL_REF" "$TARGET_HEAD" || exit 98',
+        'else',
+        '  test "$(git rev-parse --verify "${LOCAL_REF}^{commit}")" = "$TARGET_HEAD" || exit 97',
+        'fi',
+        'STATUS="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=all)" || exit 98',
+        'test -z "$STATUS" || exit 97',
+        'test "$EXPECTED_STATUS" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" || exit 97',
+        'INDEX_FILE="$(mktemp "${TMPDIR:-/tmp}/mcp-sync-index.XXXXXX")" || exit 98',
+        'trap \'rm -f "$INDEX_FILE"\' EXIT',
+        'git ls-files --stage -z > "$INDEX_FILE" || exit 98',
+        'INDEX_SHA="$(sha256sum "$INDEX_FILE" | awk \'{print $1}\')" || exit 98',
+        'test "$INDEX_SHA" = "$EXPECTED_INDEX" || exit 97',
+        'git switch --no-guess --no-overwrite-ignore -- "$TARGET_BRANCH"',
+        'test "$(git rev-parse --verify "refs/heads/${EXPECTED_BRANCH}^{commit}")" = "$EXPECTED_HEAD" || exit 99',
+        'test "$(git symbolic-ref --quiet --short HEAD)" = "$TARGET_BRANCH" || exit 99',
+        'test "$(git rev-parse HEAD)" = "$TARGET_HEAD" || exit 99',
+        'FINAL_STATUS="$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=all)" || exit 99',
+        'test -z "$FINAL_STATUS" || exit 99',
+    ])
+    raw = client.execute_project_script(project, script, timeout_s=90)
+    code = int(raw.get("exit_code", -1))
+    if code != 0:
+        failure = {
+            96: ("WORKSPACE_CONTENDED", False),
+            97: ("WORKSPACE_CONTENDED", False),
+            98: ("GIT_WRITE_PREFLIGHT_UNAVAILABLE", False),
+            99: ("WORKSPACE_VERIFICATION_FAILED", "unknown"),
+        }
+        kind, mutation = failure.get(code, ("GIT_OPERATION_FAILED", "unknown"))
+        return tool_error(
+            tool=tool_name, code=kind,
+            message="Guarded source-checkout sync failed; no automatic rollback or retry",
+            retryable=False,
+            hint="Recheck info(project) and its diff before taking another action",
+            details={
+                "project": project, "branch": branch, "remote": remote,
+                "expected_remote_head": target, "local_ref_restored": restore_local,
+                "mutation_occurred": mutation,
+            }, source="gateway",
+        )
+
+    final = _project_git_state(root)
+    preserved = _local_git_output(
+        root, ["rev-parse", "--verify", f"refs/heads/{expected_current_branch}^{{commit}}"]
+    )
+    if not final.get("available") or final.get("dirty") or (
+        final.get("branch") != branch or final.get("head") != target
+        or preserved is None or preserved.strip().lower() != current
+    ):
+        return tool_error(
+            tool=tool_name, code="WORKSPACE_VERIFICATION_FAILED",
+            message="Sync reported success, but exact final Git state is not verified",
+            retryable=False,
+            details={
+                "project": project, "branch": branch, "remote": remote,
+                "expected_remote_head": target, "local_ref_restored": restore_local,
+                "mutation_occurred": "unknown",
+            }, source="gateway",
+        )
+    return {
+        "outcome": "passed", "exit_code": 0, "project": project,
+        "previous_branch": expected_current_branch, "branch": branch,
+        "previous_head": current, "new_head": target,
+        "remote": remote, "clean": True,
+        "already_current": False, "local_ref_restored": restore_local,
+        "mutation_occurred": True,
+        "execution_duration_ms": _execution_duration_ms(raw),
+    }
+
+
 def _validate_expected_git_head(value: str | None) -> str | None:
     if value is None or value == "":
         return None
