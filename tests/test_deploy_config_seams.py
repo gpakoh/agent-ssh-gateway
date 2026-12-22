@@ -2170,6 +2170,12 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         steps = _load_workflow(CI_WORKFLOW_PATH)["jobs"]["build-and-push"]["steps"]
         run = next(step["run"] for step in steps if step.get("name") == step_name)
         run = run.replace("${{ github.sha }}", "a" * 40)
+        # BUILD_TIME is now the deterministic commit SHA, not a wall-clock
+        # timestamp; substitute the same placeholder the workflow would
+        # render so the shell snippet stays executable.
+        run = run.replace(
+            "${{ github.event.pull_request.head.sha || github.sha }}", "a" * 40
+        )
         scripts = tmp_path / "scripts"
         scripts.mkdir()
         (scripts / "ci-docker-build-retry.sh").write_bytes(
@@ -2839,6 +2845,12 @@ class TestSshdVersionedArtifact:
             run = next(s for s in steps if s.get("name") == name)["run"]
             assert "--build-arg BUILD_SHA" in run
             assert "--build-arg BUILD_TIME" in run
+            # BUILD_TIME must be a deterministic function of the commit:
+            # a wall-clock `date -u` makes every rerun of the same SHA
+            # produce a different image ID, which the immutable SHA-tag
+            # guard in scripts/ci-docker-push-pinned.sh then refuses.
+            assert "date -u" not in run
+            assert "github.sha" in run.split("--build-arg BUILD_TIME=", 1)[1].splitlines()[0]
 
     def test_ci_builds_and_smoke_tests_sshd_executor_image(self):
         wf = _load_workflow(CI_WORKFLOW_PATH)

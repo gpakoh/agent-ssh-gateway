@@ -69,6 +69,10 @@ RUN python -c "import fastapi, tempfile; [tempfile.TemporaryFile(dir=d).close() 
 
 # Volatile provenance belongs after every RUN/COPY, including build smoke.
 # ARG values also affect subsequent RUN cache keys, even before ENV.
+# BUILD_TIME is a deterministic function of the commit (the CI passes
+# github.sha), not a wall-clock timestamp: a rerun of the same SHA must
+# reproduce the identical image ID, or the immutable SHA-tag guard in
+# scripts/ci-docker-push-pinned.sh refuses publication.
 ARG BUILD_SHA
 ARG BUILD_TIME
 ENV BUILD_SHA=${BUILD_SHA}
