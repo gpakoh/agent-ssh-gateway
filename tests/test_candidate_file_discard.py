@@ -146,6 +146,35 @@ def test_delivery_plan_preservation_fails_closed_after_archive(registry_fixture,
     assert not list(plan.parent.glob(".mcp-discard-*"))
 
 
+@pytest.mark.parametrize("fault", ["none", "ack", "unknown-head", "same-base"])
+def test_single_discard_delivery_pr_binds_ancestry(registry_fixture, monkeypatch, fault):
+    from tests.test_candidate_clone import _git
+
+    root, path, params = _setup(registry_fixture, monkeypatch)
+    remote_head = params["expected_head_sha"]
+    _git(root, "commit", "--allow-empty", "-m", "unpublished delivery commit")
+    params["expected_head_sha"] = _git(root, "rev-parse", "HEAD")
+    contract = {
+        "acknowledge": fault != "ack",
+        "pull_number": 311,
+        "head_sha": "f" * 40 if fault == "unknown-head" else remote_head,
+        "base_sha": remote_head,
+        "base_branch": params["expected_branch"] if fault == "same-base" else "master",
+    }
+    params["delivery_pr"] = contract
+    if fault == "none":
+        receipt = discard_untracked_candidate_file(**params)
+        assert receipt["discarded"] is True
+        assert receipt["delivery_pr"] == contract
+        assert not path.exists()
+        assert _git(root, "rev-parse", "HEAD") == params["expected_head_sha"]
+    else:
+        with pytest.raises(CandidateCloneError):
+            discard_untracked_candidate_file(**params)
+        assert path.read_bytes() == b"abandoned scratch\n"
+        assert not list((params["journal_root"] / "candidate-file-archive").glob("*.blob"))
+
+
 def test_discard_single_exact_untracked_file_preserves_durable_archive(registry_fixture, monkeypatch):
     root, path, params = _setup(registry_fixture, monkeypatch)
     before = (root / ".git" / "mcp-candidate-clone.json").read_bytes()

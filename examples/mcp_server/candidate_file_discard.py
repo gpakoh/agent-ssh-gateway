@@ -332,12 +332,20 @@ def discard_untracked_candidate_file(
     config_dir: Path,
     journal_root: Path,
     reference_guard: Callable[[], None],
+    delivery_pr: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Archive then atomically quarantine and remove exactly one untracked file."""
+    """Archive then atomically quarantine and remove exactly one untracked file.
+
+    With delivery_pr, preserve one exact open same-repo PR (validated here and
+    proved by the adapter's reference guard); without it, the ordinary
+    open-PR prohibition applies. The PR head must be a local ancestor of the
+    candidate HEAD; this operation cannot change any tracked bytes or refs.
+    """
     parts = _checked_path(relative_path)
     if not isinstance(project_id, str) or not clone._PROJECT_ID_RE.fullmatch(project_id):
         _deny("invalid managed candidate project_id", code="INVALID_INPUT")
     expected_branch = clone._validate_branch(expected_branch)
+    delivery_pr = validate_batch_delivery_pr(delivery_pr, expected_branch)
     if not isinstance(expected_source_project, str) or not expected_source_project.strip():
         _deny("expected_source_project must be supplied", code="INVALID_INPUT")
     if not isinstance(expected_head_sha, str) or not _FULL_HEAD.fullmatch(expected_head_sha):
@@ -398,6 +406,8 @@ def discard_untracked_candidate_file(
                 clone._require_no_inbound_candidate_dependencies(candidate_root.parent, candidate_root)
                 _exact_status(candidate_root, relative_path)
                 clone._require_tracked_files_match_head(candidate_root)
+                if delivery_pr is not None:
+                    _git_bytes(candidate_root, ["merge-base", "--is-ancestor", delivery_pr["head_sha"], expected_head_sha])
 
             verify_state()
             reference_guard()  # Must verify external active PR/agent refs and durable audit.
@@ -461,7 +471,7 @@ def discard_untracked_candidate_file(
                 raise clone.CandidateCloneError("WORKSPACE_CONTENDED", "guarded untracked file discard failed", retryable=True) from exc
             finally:
                 os.close(parent_fd)
-    return {
+    receipt: dict[str, Any] = {
         "project_id": project_id,
         "head": expected_head_sha,
         "relative_path": relative_path,
@@ -470,6 +480,9 @@ def discard_untracked_candidate_file(
         "archived_sha256": expected_sha256,
         "archived_size": expected_size,
     }
+    if delivery_pr is not None:
+        receipt["delivery_pr"] = delivery_pr
+    return receipt
 
 
 # The single-file API retains its original limit and semantics. A batch is a

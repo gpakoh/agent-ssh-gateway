@@ -1805,10 +1805,24 @@ async def candidate_discard_untracked_file(
     relative_path: str,
     expected_sha256: str,
     expected_size: int,
+    delivery_pr: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Archive and remove exactly one untracked file from an idle managed clone."""
+    """Archive and remove exactly one untracked file from an idle managed clone.
+
+    With delivery_pr, preserve one exact open same-repo PR. Required keys:
+    acknowledge=true (external writers quiescent), pull_number, head_sha,
+    base_sha and base_branch. All original file/lease/audit fences apply.
+    Without delivery_pr, the ordinary open-PR prohibition is unchanged.
+    """
 
     async def _run() -> dict[str, Any]:
+        try:
+            active_pr = validate_batch_delivery_pr(delivery_pr, expected_branch)
+        except CandidateCloneError as exc:
+            return tool_error(
+                tool="candidate_discard_untracked_file", code=exc.code,
+                message=exc.message, retryable=exc.retryable, details=exc.details,
+            )
         try:
             source_project, source_root = _resolve_project(expected_source_project)
             config_dir = _resolve_registry_config_dir()
@@ -1836,6 +1850,8 @@ async def candidate_discard_untracked_file(
             "expected_size": expected_size,
             "correlation_id": uuid.uuid4().hex,
         }
+        if active_pr is not None:
+            audit_metadata["delivery_pr"] = active_pr
         audit_written = False
         owner_loop = asyncio.get_running_loop()
 
@@ -1850,13 +1866,42 @@ async def candidate_discard_untracked_file(
                     retryable=True,
                 ) from exc
 
-            await _assert_no_open_candidate_pr_reference(
-                token=token,
-                owner=owner,
-                repo=repo,
-                expected_branch=expected_branch,
-                expected_head_sha=expected_head_sha,
-            )
+            if active_pr is None:
+                await _assert_no_open_candidate_pr_reference(
+                    token=token,
+                    owner=owner,
+                    repo=repo,
+                    expected_branch=expected_branch,
+                    expected_head_sha=expected_head_sha,
+                )
+            else:
+                remote_identity = {"remote_host": _host, "remote_owner": owner, "remote_repo": repo}
+                if audit_written and any(audit_metadata.get(k) != v for k, v in remote_identity.items()):
+                    raise CandidateCloneError("CHECK_FAILED", "trusted source Git identity changed during single-file discard")
+                audit_metadata.update(remote_identity)
+                await _prove_active_delivery_pr(
+                    token=token, owner=owner, repo=repo, branch=expected_branch,
+                    local_head=expected_head_sha, pull_number=active_pr["pull_number"],
+                    pull_head=active_pr["head_sha"], base_branch=active_pr["base_branch"],
+                    base_sha=active_pr["base_sha"],
+                )
+                fleet = await get_fleet_runtime()
+                if fleet is None:
+                    raise CandidateCloneError("CHECK_FAILED", "fleet state unavailable; single-file preservation refused")
+                snapshot = await fleet.fleet_status(
+                    job_status_fn=lambda job: server_attr("get_gateway_client")().job_status(job)
+                )
+                counts, leases = snapshot.get("counts"), snapshot.get("leases")
+                if (
+                    not isinstance(counts, dict)
+                    or not counts
+                    or any(type(v) is not int or v != 0 for v in counts.values())
+                    or not isinstance(leases, list)
+                    or leases
+                ):
+                    raise CandidateCloneError(
+                        "WORKSPACE_CONTENDED", "active or unverified fleet task/lease prevents single-file preservation",
+                    )
             if relative_path == ".ai-bridge/current-plan.md":
                 # A legacy plan alone does not prove a terminal task. Require
                 # the same authoritative zero-fleet proof as terminal archival,
@@ -1933,6 +1978,7 @@ async def candidate_discard_untracked_file(
                     config_dir=config_dir,
                     journal_root=journal_root,
                     reference_guard=_reference_guard,
+                    **({"delivery_pr": active_pr} if active_pr is not None else {}),
                 )
         except CandidateCloneError as exc:
             return tool_error(
