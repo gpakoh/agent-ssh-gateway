@@ -39,6 +39,7 @@ from mcp_client_tools import (
     git_set_gitlink,
     git_status,
     git_switch_existing_branch,
+    git_sync_source_checkout,
     git_update_branch_by_merge,
     git_write_capabilities,
     info,
@@ -1373,6 +1374,35 @@ def gateway_git_refresh_branch_to_head(
     )
 
 
+def gateway_git_sync_source_checkout(
+    project: str,
+    expected_remote_head: str,
+    expected_current_branch: str,
+    expected_current_head: str,
+    expected_status_sha256: str,
+    expected_index_sha256: str,
+    remote: str = "origin",
+    branch: str = "main",
+) -> dict[str, Any]:
+    """Guarded sync of a registered source checkout to an exact remote head."""
+    return run_tool(
+        tool="git_sync_source_checkout",
+        title="git sync source checkout",
+        fn=lambda: git_sync_source_checkout(
+            _server_client(),
+            project,
+            remote=remote,
+            branch=branch,
+            expected_remote_head=expected_remote_head,
+            expected_current_branch=expected_current_branch,
+            expected_current_head=expected_current_head,
+            expected_status_sha256=expected_status_sha256,
+            expected_index_sha256=expected_index_sha256,
+        ),
+        success_text="Synced source checkout to exact remote head under Git leases.",
+    )
+
+
 def gateway_git_switch_existing_branch(
     project: str,
     branch: str,
@@ -1782,6 +1812,7 @@ def register_all() -> None:
     register_tool("git_fetch_ref")(gateway_git_fetch_ref)
     register_tool("git_refresh_branch_to_head")(gateway_git_refresh_branch_to_head)
     register_tool("git_switch_existing_branch")(gateway_git_switch_existing_branch)
+    register_tool("git_sync_source_checkout")(gateway_git_sync_source_checkout)
     register_tool("git_update_branch_by_merge")(gateway_git_update_branch_by_merge)
     register_tool("git_push")(gateway_git_push)
     register_tool("run_tests")(gateway_run_tests)

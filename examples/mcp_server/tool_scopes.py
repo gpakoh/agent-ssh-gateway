@@ -98,6 +98,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "git_fetch_ref": ["mcp:project"],
     "git_refresh_branch_to_head": ["mcp:project"],
     "git_switch_existing_branch": ["mcp:project"],
+    "git_sync_source_checkout": ["mcp:project"],
     "git_update_branch_by_merge": ["mcp:project"],
     "git_push": ["mcp:project"],
     "recent_commits": ["mcp:project"],

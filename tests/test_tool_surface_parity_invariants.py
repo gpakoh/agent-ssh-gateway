@@ -178,6 +178,10 @@ class TestLiveServerToolSurface:
             "expected_current_head", "expected_target_head",
             "expected_status_sha256", "expected_index_sha256",
         ],
+        "git_sync_source_checkout": [
+            "project", "expected_remote_head", "expected_current_branch",
+            "expected_current_head", "expected_status_sha256", "expected_index_sha256",
+        ],
     }
 
     @pytest.fixture()
