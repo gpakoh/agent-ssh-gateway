@@ -92,6 +92,29 @@ acceptance remain separate operator gates. Do not enable private mail
 until all those steps are accepted. Role preparation alone changes no
 running service and does not permit a login.
 
+## Operator grant provisioning (before any pilot message)
+
+Role preparation alone grants nobody access. The reviewed operator-only
+script `scripts/provision_agent_mail_grant.py --provision --project <project>
+--principal <principal> [--can-read] [--can-send]` uses the same dedicated
+locally supplied `MCP_MAIL_PROVISION_ADMIN_DSN`, never an MCP argument or a
+runtime owner fallback. In one transaction it creates the mailbox when
+absent and inserts the grant when absent; an identical grant is a
+deterministic no-op, while a grant with different capabilities is refused
+without mutation. At least one capability is required. It never creates a
+credential, changes a role/DSN, enables the mail route, or exposes a
+runtime/MCP write path: a caller must never grant itself a mailbox. The
+principal must be derived from the mail credential's durable record (see
+`docs/py-agent-mail-stage2b.md`), not chosen from message input. Run only
+through the approved database administration channel; a lost result or
+conflicting grant requires read-only reconciliation, not replay or SQL
+edits by hand. The native Fleet PostgreSQL test provisions a fresh mailbox
+and grant through this script's function, proves idempotent replay and
+conflict refusal, and exercises the resulting grant through the real
+`MailStore`. Production grants remain an operator gate: provision only
+approved registered projects, after the SQL-isolation and credential
+gates below.
+
 ## Bounded mail runtime composition
 
 The opt-in `examples/mcp_server/mail_runtime.py::mail_runtime` context
