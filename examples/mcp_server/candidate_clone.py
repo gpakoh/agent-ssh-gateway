@@ -2522,6 +2522,22 @@ def _find_lineage_claimant(
                 requested_prefix = _project_id(source_project, branch, "0" * 40).rsplit("-", 2)[0]
                 if suffix is not None and suffix.group(1) != requested_prefix:
                     continue
+                # A name that carries the requested lineage prefix but a
+                # non-hash tail (e.g. a manually suffixed "-wt-<issue>"
+                # clone) is not a managed id and not a legacy clone either:
+                # it is an unregistered foreign directory that happens to
+                # shadow this lineage. Never silently skip it -- that would
+                # let a fresh clone be created beside an unadopted one and
+                # leave the store permanently inconsistent (physical
+                # candidate with no registry entry and no metadata). Fail
+                # closed with the same repair path as other unproven
+                # lineage entries. Check this before the foreign-repository
+                # skip below: a suffixed clone of the same repository is
+                # exactly the case that skip must not excuse.
+                if suffix is None and entry.name.startswith(requested_prefix + "-"):
+                    raise _lineage_scan_failure(
+                        "candidate lineage entry has a non-managed id suffix"
+                    )
                 try:
                     if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                         raise _lineage_scan_failure("candidate lineage entry is unsafe")
