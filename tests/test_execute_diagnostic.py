@@ -81,6 +81,10 @@ ALLOW_CASES = [
         "-c",
         "import json; data = json.load(open('data/config.json')); print(data['key'])",
     ],
+    # Aliased module import: the json.load(open(...)) pattern must work
+    # through an `as` alias too (the SSOT resolves aliases, not spellings).
+    ["python", "-c", "import json as j; print(j.load(open('pyproject.json'))['name'])"],
+    ["python", "-c", "import importlib.metadata as md; print(md.version('pytest'))"],
     ["test", "-x", "scripts/run.sh"],
     ["test", "-e", "pyproject.toml"],
     ["test", "-f", "pyproject.toml"],
@@ -166,6 +170,17 @@ DENY_CASES = [
     (["python", "-c", "import json; print(json.load(open('/etc/passwd')))"], {}),
     (["python", "-c", "import json; print(json.load(open('../x.json')))"], {}),
     (["python", "-c", "import json; print(json.load(open('x.json', 'w')))"], {}),
+    # `open` is only the sole argument of json.load: every other use is denied.
+    (["python", "-c", "open('x.json')"], {}),
+    (["python", "-c", "import json; f = open('x.json'); print(json.load(f))"], {}),
+    (["python", "-c", "import json; print(json.load(open('x.json', mode='r')))"], {}),
+    # ImportFrom / alias spellings of the json.load pattern are not the
+    # sanctioned form: only a module attribute rooted at an imported name.
+    (["python", "-c", "from json import load; print(load(open('x.json')))"], {}),
+    (["python", "-c", "from json import load as L; print(L(open('x.json')))"], {}),
+    (["python", "-c", "from importlib import metadata; print(metadata.version('pytest'))"], {}),
+    # Version attribute access must root at an imported name, not a call.
+    (["python", "-c", "print(__import__('sys').version_info)"], {}),
     (["python", "--version", "|", "cat"], {}),
     (["python", "--version; rm -rf /"], {}),
     (["python", "--version > /tmp/out"], {}),

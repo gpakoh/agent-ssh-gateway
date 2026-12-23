@@ -824,8 +824,15 @@ _DIAGNOSTIC_METACHARS = frozenset("|&;`$<>()*?~#\n\r")
 _DIAGNOSTIC_VERSION_TOOLS = frozenset({"uv", "ruff", "mypy", "pytest"})
 _DIAGNOSTIC_PYTHON_NAMES = frozenset({"python", "python3"})
 _DIAGNOSTIC_SAFE_IMPORTS = frozenset({"sys", "pkgutil", "importlib.metadata", "json", "os.path"})
+# SSOT for diagnostic python -c validation. The validator resolves import
+# aliases (``import json as j``) to their real module before checking any
+# name, attribute or call, so these sets are the only place the allow/deny
+# rules live. ``open`` is deliberately in NEITHER set: it is not a general
+# call, it is permitted only as the sole positional argument of a
+# ``json.load`` call (see _validate_diagnostic_python_code), and the
+# ``_DIAGNOSTIC_DENIED_NAMES`` check below rejects it everywhere else.
 _DIAGNOSTIC_ALLOWED_CALLS = frozenset(
-    {"print", "open", "len", "str", "int", "float", "bool", "isinstance", "repr"}
+    {"print", "len", "str", "int", "float", "bool", "isinstance", "repr"}
 )
 _DIAGNOSTIC_DENIED_NAMES = frozenset(
     {
@@ -881,7 +888,12 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
         return "python -c code is not valid Python"
     if not tree.body:
         return "python -c code must contain at least one statement"
+    # Resolve every import spelling to its real module once: ``import json
+    # as j`` binds ``j`` to ``json``; ``from json import load`` binds
+    # ``load`` to ``json.load``. All later checks use the resolved module,
+    # never the spelling the caller chose.
     imported_names: set[str] = set()
+    imported_modules: dict[str, str] = {}
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -889,6 +901,7 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                 if not root.isidentifier() or root.startswith("_"):
                     return f"import {alias.name!r} is not allowed"
                 imported_names.add(alias.asname or root)
+                imported_modules[alias.asname or root] = alias.name
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if module not in _DIAGNOSTIC_SAFE_IMPORTS:
@@ -897,6 +910,7 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                 return "star imports are not allowed"
             for alias in node.names:
                 imported_names.add(alias.asname or alias.name)
+                imported_modules[alias.asname or alias.name] = f"{module}.{alias.name}"
         elif isinstance(node, ast.Expr):
             if not isinstance(node.value, (ast.Call, ast.Constant, ast.Attribute)):
                 return "only print/call, constant or attribute expressions are allowed"
@@ -944,6 +958,17 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                     return "dunder/private attribute access is not allowed"
                 if func.attr not in {"load", "version", "version_info", "get", "keys"}:
                     return f"attribute call {func.attr!r} is not allowed"
+                # Attribute calls must root at an imported name and resolve
+                # (through aliases) to a sanctioned module: ``j.load`` with
+                # ``import json as j`` is json.load; a bare ``load`` from a
+                # from-import is not an attribute call at all and is denied
+                # by the Name branch above.
+                root: ast.expr = func
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if not isinstance(root, ast.Name) or root.id not in imported_modules:
+                    return "attribute call must root at an imported name"
+                resolved_module = imported_modules[root.id]
                 # json.load(open(...)) is the only file-reading pattern.
                 if func.attr == "load":
                     if len(node.args) != 1 or node.keywords:
@@ -965,9 +990,7 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                     if path_reason:
                         return f"open() path denied: {path_reason}"
                     return None
-                if func.attr == "version" and not (
-                    isinstance(func.value, ast.Attribute) and func.value.attr == "metadata"
-                ):
+                if func.attr == "version" and resolved_module != "importlib.metadata":
                     return "only importlib.metadata.version() is allowed"
             else:
                 return "unsupported call target"
