@@ -77,9 +77,16 @@ from examples.mcp_server.managed_git import (
 from examples.mcp_server.mcp_audit import AuditWriteError, McpAuditEvent
 from examples.mcp_server.mcp_infra._server_ref import server_attr
 from examples.mcp_server.mcp_infra.tool_registry import register_tool
-from examples.mcp_server.secret_sources import SecretSourceError, read_approved_secret_source
+from examples.mcp_server.secret_sources import (
+    _SECRET_SOURCE_FILES,
+    SecretSourceError,
+    read_approved_secret_source,
+)
 from examples.mcp_server.task_candidate import (
     CandidateError,
+    _validate_branch,
+    _validate_sha1,
+    _validate_sha256,
     materialize_task_candidate,
     record_task_delivery_contract,
     validate_task_candidate_for_push,
@@ -3901,20 +3908,25 @@ async def gitea_close_pull_request(
     emitted with the same correlation id. After mutation the PR is re-read and
     state=closed, merged=false, head SHA and base ref are verified.
     """
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="gitea_close_pull_request",
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
-
-    if pull_number < 1:
+    # Reject malformed arguments before token lookup or remote I/O. In
+    # particular, non-int pull_number / non-string SHA values must not raise
+    # a raw TypeError/AttributeError on the comparisons below.
+    if type(pull_number) is not int or pull_number < 1:
         return tool_error(
             tool="gitea_close_pull_request",
             code="INVALID_INPUT",
-            message="pull_number must be >= 1",
+            message="pull_number must be a positive integer",
+            retryable=False,
+            details={"field": "pull_number", "min_value": 1},
+            source="gitea",
+        )
+    if not isinstance(expected_head_sha, str):
+        return tool_error(
+            tool="gitea_close_pull_request",
+            code="INVALID_INPUT",
+            message="expected_head_sha must be a 40-character SHA-1",
+            retryable=False,
+            details={"field": "expected_head_sha"},
             source="gitea",
         )
     expected_head_sha = expected_head_sha.strip().lower()
@@ -3966,6 +3978,15 @@ async def gitea_close_pull_request(
                 message="superseding_ref must not contain control characters",
                 source="gitea",
             )
+
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool="gitea_close_pull_request",
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
 
     already_closed = False
     audit_metadata: dict[str, Any] | None = None
@@ -4457,6 +4478,29 @@ async def gitea_delete_branch(
     branch, head-SHA lease, push permission, identity or audit guards fail. A
     malformed reason is rejected as INVALID_INPUT before any remote call.
     """
+    # Reject malformed arguments before token lookup or remote I/O.
+    try:
+        branch = validate_feature_branch(branch)
+    except ValueError as exc:
+        return tool_error(
+            tool="gitea_delete_branch",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "branch"},
+            source="gitea",
+        )
+    try:
+        expected_head_sha = validate_expected_sha(expected_head_sha)
+    except (ValueError, AttributeError, TypeError) as exc:
+        return tool_error(
+            tool="gitea_delete_branch",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_head_sha"},
+            source="gitea",
+        )
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return tool_error(
@@ -4465,12 +4509,6 @@ async def gitea_delete_branch(
             message="GITEA_TOKEN not configured",
             source="gitea",
         )
-
-    try:
-        branch = validate_feature_branch(branch)
-        expected_head_sha = validate_expected_sha(expected_head_sha)
-    except ValueError as exc:
-        return _remote_api_error("gitea_delete_branch", "gitea", exc)
 
     cleanup_reason, cleanup_reason_error = _validated_closed_unmerged_cleanup_reason(
         closed_unmerged_cleanup_reason
@@ -4982,6 +5020,15 @@ async def gitea_get_branch_protection(
     tool = "gitea_get_branch_protection"
     if error := _gitea_read_repo_identity_error(tool, owner, repo):
         return error
+    if not isinstance(name, str) or not name.strip():
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message="name is required",
+            retryable=False,
+            details={"field": "name"},
+            source="gitea",
+        )
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return tool_error(
@@ -5024,12 +5071,14 @@ async def gitea_set_branch_protection(
 ) -> dict[str, Any]:
     """Create or update one protection rule under an exact state fingerprint lease."""
     tool = "gitea_set_branch_protection"
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
+    # Reject malformed arguments before token lookup or remote I/O.
+    if not isinstance(name, str) or not name.strip():
         return tool_error(
             tool=tool,
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
+            code="INVALID_INPUT",
+            message="name is required",
+            retryable=False,
+            details={"field": "name"},
             source="gitea",
         )
     expected_state_sha256 = _valid_branch_protection_state_sha256(
@@ -5040,6 +5089,8 @@ async def gitea_set_branch_protection(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_state_sha256 must be an exact lowercase 64-hex SHA-256",
+            retryable=False,
+            details={"field": "expected_state_sha256"},
             source="gitea",
         )
     try:
@@ -5053,7 +5104,29 @@ async def gitea_set_branch_protection(
         )
         reason = _validate_branch_protection_reason(reason)
     except ValueError as exc:
-        return _remote_api_error(tool, "gitea", exc)
+        field = next(
+            (f for f in ("enable_status_check", "required_approvals",
+                         "block_on_outdated_branch", "block_on_rejected_reviews",
+                         "block_admin_merge_override", "status_check_contexts",
+                         "reason") if f in str(exc)),
+            "expected_state_sha256",
+        )
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": field},
+            source="gitea",
+        )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
 
     audit_metadata: dict[str, Any] | None = None
     mutation_error: BaseException | None = None
@@ -5292,12 +5365,14 @@ async def gitea_delete_branch_protection(
 ) -> dict[str, Any]:
     """Delete one existing protection rule under an exact state fingerprint lease."""
     tool = "gitea_delete_branch_protection"
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
+    # Reject malformed arguments before token lookup or remote I/O.
+    if not isinstance(name, str) or not name.strip():
         return tool_error(
             tool=tool,
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
+            code="INVALID_INPUT",
+            message="name is required",
+            retryable=False,
+            details={"field": "name"},
             source="gitea",
         )
     expected_state_sha256 = _valid_branch_protection_state_sha256(
@@ -5308,12 +5383,29 @@ async def gitea_delete_branch_protection(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_state_sha256 must be an exact lowercase 64-hex SHA-256",
+            retryable=False,
+            details={"field": "expected_state_sha256"},
             source="gitea",
         )
     try:
         reason = _validate_branch_protection_reason(reason)
     except ValueError as exc:
-        return _remote_api_error(tool, "gitea", exc)
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "reason"},
+            source="gitea",
+        )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
 
     audit_metadata: dict[str, Any] | None = None
     mutation_error: BaseException | None = None
@@ -5526,24 +5618,34 @@ async def gitea_create_branch_at_sha(
     expected_head_sha: str,
 ) -> dict[str, Any]:
     """Create one repository branch at an exact existing commit SHA."""
+    # Reject malformed arguments before token lookup or remote I/O.
+    if not isinstance(branch, str) or not branch.strip():
+        return tool_error(
+            tool="gitea_create_branch_at_sha",
+            code="INVALID_INPUT",
+            message="branch is required",
+            retryable=False,
+            details={"field": "branch"},
+            source="gitea",
+        )
+    branch = branch.strip()
+    try:
+        expected_head_sha = validate_expected_sha(expected_head_sha)
+    except (ValueError, AttributeError, TypeError) as exc:
+        return tool_error(
+            tool="gitea_create_branch_at_sha",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_head_sha"},
+            source="gitea",
+        )
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return tool_error(
             tool="gitea_create_branch_at_sha",
             code="DEPENDENCY_MISSING",
             message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
-    branch = str(branch or "").strip()
-    try:
-        expected_head_sha = validate_expected_sha(expected_head_sha)
-    except ValueError as exc:
-        return _remote_api_error("gitea_create_branch_at_sha", "gitea", exc)
-    if not branch:
-        return tool_error(
-            tool="gitea_create_branch_at_sha",
-            code="INVALID_INPUT",
-            message="branch is required",
             source="gitea",
         )
 
@@ -5800,6 +5902,51 @@ async def gitea_set_default_branch(
     expected_current_default_sha: str,
 ) -> dict[str, Any]:
     """Switch repository default branch with target and current-default leases."""
+    # Reject malformed arguments before token lookup or remote I/O.
+    if not isinstance(branch, str) or not branch.strip():
+        return tool_error(
+            tool="gitea_set_default_branch",
+            code="INVALID_INPUT",
+            message="branch is required",
+            retryable=False,
+            details={"field": "branch"},
+            source="gitea",
+        )
+    if not isinstance(expected_current_default_branch, str) or not expected_current_default_branch.strip():
+        return tool_error(
+            tool="gitea_set_default_branch",
+            code="INVALID_INPUT",
+            message="expected_current_default_branch is required",
+            retryable=False,
+            details={"field": "expected_current_default_branch"},
+            source="gitea",
+        )
+    branch = branch.strip()
+    expected_current_default_branch = expected_current_default_branch.strip()
+    try:
+        expected_head_sha = validate_expected_sha(expected_head_sha)
+    except (ValueError, AttributeError, TypeError) as exc:
+        return tool_error(
+            tool="gitea_set_default_branch",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_head_sha"},
+            source="gitea",
+        )
+    try:
+        expected_current_default_sha = validate_expected_sha(
+            expected_current_default_sha
+        )
+    except (ValueError, AttributeError, TypeError) as exc:
+        return tool_error(
+            tool="gitea_set_default_branch",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_current_default_sha"},
+            source="gitea",
+        )
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return tool_error(
@@ -5808,24 +5955,6 @@ async def gitea_set_default_branch(
             message="GITEA_TOKEN not configured",
             source="gitea",
         )
-    branch = str(branch or "").strip()
-    expected_current_default_branch = str(
-        expected_current_default_branch or ""
-    ).strip()
-    if not branch or not expected_current_default_branch:
-        return tool_error(
-            tool="gitea_set_default_branch",
-            code="INVALID_INPUT",
-            message="branch and expected_current_default_branch are required",
-            source="gitea",
-        )
-    try:
-        expected_head_sha = validate_expected_sha(expected_head_sha)
-        expected_current_default_sha = validate_expected_sha(
-            expected_current_default_sha
-        )
-    except ValueError as exc:
-        return _remote_api_error("gitea_set_default_branch", "gitea", exc)
 
     audit_metadata: dict[str, Any] | None = None
     mutation_error: BaseException | None = None
@@ -6175,6 +6304,15 @@ async def gitea_actions_secret_source_status(source_id: str) -> dict[str, Any]:
     """Return opaque fingerprint evidence for one approved secret source."""
     tool = "gitea_actions_secret_source_status"
     source_id = str(source_id or "").strip()
+    if source_id not in _SECRET_SOURCE_FILES:
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message="source_id must be one of the approved secret sources",
+            retryable=False,
+            details={"field": "source_id", "allowed_values": sorted(_SECRET_SOURCE_FILES)},
+            source="gitea",
+        )
     try:
         source = read_approved_secret_source(source_id)
     except SecretSourceError as exc:
@@ -6216,15 +6354,7 @@ async def gitea_provision_actions_secret(
     marker carrying that fingerprint.
     """
     tool = "gitea_provision_actions_secret"
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool=tool,
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
-
+    # Reject malformed arguments before token lookup or remote I/O.
     owner = str(owner or "").strip()
     repo = str(repo or "").strip()
     secret_name = str(secret_name or "").strip()
@@ -6236,6 +6366,8 @@ async def gitea_provision_actions_secret(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_source_sha256 must be a lowercase 64-hex SHA-256",
+            retryable=False,
+            details={"field": "expected_source_sha256"},
             source="gitea",
         )
     if not reason or len(reason) > 500 or _contains_ascii_control(reason):
@@ -6243,6 +6375,25 @@ async def gitea_provision_actions_secret(
             tool=tool,
             code="INVALID_INPUT",
             message="reason must be 1..500 characters and contain no control characters",
+            retryable=False,
+            details={"field": "reason"},
+            source="gitea",
+        )
+    if not owner or not repo or not secret_name or not source_id:
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message="owner, repo, secret_name and source_id are required",
+            retryable=False,
+            details={"field": "owner" if not owner else "repo" if not repo else "secret_name" if not secret_name else "source_id"},
+            source="gitea",
+        )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
             source="gitea",
         )
     policy_key = (source_id, owner, repo, secret_name)
@@ -7081,19 +7232,14 @@ async def gitea_rerun_action_run(
     ambiguous transport/5xx response is reconciled by reads and is never blindly
     replayed.
     """
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="gitea_rerun_action_run",
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
+    # Reject malformed arguments before token lookup or remote I/O.
     if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
         return tool_error(
             tool="gitea_rerun_action_run",
             code="INVALID_INPUT",
             message="run_id must be a positive integer",
+            retryable=False,
+            details={"field": "run_id", "min_value": 1},
             source="gitea",
         )
     normalized_expected_head = _valid_commit_sha(expected_head_sha)
@@ -7102,9 +7248,19 @@ async def gitea_rerun_action_run(
             tool="gitea_rerun_action_run",
             code="INVALID_INPUT",
             message="expected_head_sha must be a 40-character SHA-1",
+            retryable=False,
+            details={"field": "expected_head_sha"},
             source="gitea",
         )
     expected_head_sha = normalized_expected_head
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool="gitea_rerun_action_run",
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
 
     try:
         async with _server_gitea_client()(token) as client:
@@ -7306,19 +7462,14 @@ async def gitea_rerun_action_job(
     blindly replayed.
     """
     tool = "gitea_rerun_action_job"
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool=tool,
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
+    # Reject malformed arguments before token lookup or remote I/O.
     if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
         return tool_error(
             tool=tool,
             code="INVALID_INPUT",
             message="run_id must be a positive integer",
+            retryable=False,
+            details={"field": "run_id", "min_value": 1},
             source="gitea",
         )
     if isinstance(job_id, bool) or not isinstance(job_id, int) or job_id < 1:
@@ -7326,6 +7477,8 @@ async def gitea_rerun_action_job(
             tool=tool,
             code="INVALID_INPUT",
             message="job_id must be a positive integer",
+            retryable=False,
+            details={"field": "job_id", "min_value": 1},
             source="gitea",
         )
     normalized_expected_head = _valid_commit_sha(expected_head_sha)
@@ -7334,9 +7487,19 @@ async def gitea_rerun_action_job(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_head_sha must be a 40-character SHA-1",
+            retryable=False,
+            details={"field": "expected_head_sha"},
             source="gitea",
         )
     expected_head_sha = normalized_expected_head
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
+            source="gitea",
+        )
 
     try:
         async with _server_gitea_client()(token) as client:
@@ -7693,19 +7856,14 @@ async def gitea_cancel_action_run(
 ) -> dict[str, Any]:
     """Cancel one exact non-terminal Actions run and reconcile its terminal state."""
     tool = "gitea_cancel_action_run"
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool=tool,
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
+    # Reject malformed arguments before token lookup or remote I/O.
     if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
         return tool_error(
             tool=tool,
             code="INVALID_INPUT",
             message="run_id must be a positive integer",
+            retryable=False,
+            details={"field": "run_id", "min_value": 1},
             source="gitea",
         )
     if (
@@ -7717,6 +7875,8 @@ async def gitea_cancel_action_run(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_run_attempt must be a positive integer",
+            retryable=False,
+            details={"field": "expected_run_attempt", "min_value": 1},
             source="gitea",
         )
     if (
@@ -7728,6 +7888,16 @@ async def gitea_cancel_action_run(
             tool=tool,
             code="INVALID_INPUT",
             message="expected_head_sha must be an exact lowercase 40-hex SHA-1",
+            retryable=False,
+            details={"field": "expected_head_sha"},
+            source="gitea",
+        )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool=tool,
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
             source="gitea",
         )
 
@@ -8378,12 +8548,48 @@ async def gitea_materialize_task_candidate(
 ) -> dict[str, Any]:
     """Materialize BASE_HEAD + supervisor diff and atomically record its receipt.
 
-    When a legacy/external task has trusted evidence but is missing the
-    control-plane delivery contract, callers may provide the exact base_ref
-    and immutable scope/check contract here.  The contract is then persisted
-    by the same control-plane primitive used during normal task creation
-    before materialization proceeds.
-    """
+        When a legacy/external task has trusted evidence but is missing the
+        control-plane delivery contract, callers may provide the exact base_ref
+        and immutable scope/check contract here.  The contract is then persisted
+        by the same control-plane primitive used during normal task creation
+        before materialization proceeds.
+        """
+    # Reject malformed arguments before registry lookup or remote I/O.
+    for field, value in (("project", project), ("task_id", task_id),
+                         ("owner", owner), ("repo", repo)):
+        if not isinstance(value, str) or not value.strip():
+            return tool_error(
+                tool="gitea_materialize_task_candidate",
+                code="INVALID_INPUT",
+                message=f"{field} is required",
+                retryable=False,
+                details={"field": field},
+                source="gitea",
+            )
+    try:
+        expected_diff_sha256 = _validate_sha256(
+            expected_diff_sha256, label="expected_diff_sha256"
+        )
+    except CandidateError as exc:
+        return tool_error(
+            tool="gitea_materialize_task_candidate",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_diff_sha256"},
+            source="gitea",
+        )
+    try:
+        _validate_branch(destination_branch)
+    except CandidateError as exc:
+        return tool_error(
+            tool="gitea_materialize_task_candidate",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "destination_branch"},
+            source="gitea",
+        )
     try:
         info = _server_workspace_registry().project_info(project)
         agent_client = _server_agent_client()
@@ -8482,6 +8688,40 @@ async def gitea_push_local_ref(
     expected_sha: str,
 ) -> dict[str, Any]:
     """Push only the exact receipt-bound task candidate from trusted staging."""
+    # Reject malformed arguments before token lookup or registry access.
+    try:
+        expected_sha = _validate_sha1(expected_sha, label="expected_sha")
+    except CandidateError as exc:
+        return tool_error(
+            tool="gitea_push_local_ref",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "expected_sha"},
+            source="gitea",
+        )
+    try:
+        destination_branch = _validate_branch(destination_branch)
+    except CandidateError as exc:
+        return tool_error(
+            tool="gitea_push_local_ref",
+            code="INVALID_INPUT",
+            message=str(exc),
+            retryable=False,
+            details={"field": "destination_branch"},
+            source="gitea",
+        )
+    for field, value in (("project", project), ("task_id", task_id),
+                         ("owner", owner), ("repo", repo)):
+        if not isinstance(value, str) or not value.strip():
+            return tool_error(
+                tool="gitea_push_local_ref",
+                code="INVALID_INPUT",
+                message=f"{field} is required",
+                retryable=False,
+                details={"field": field},
+                source="gitea",
+            )
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
         return tool_error(
