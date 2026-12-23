@@ -21,6 +21,8 @@ from examples.mcp_server.surface_parity import (
     build_catalog_refresh_contract,
     evaluate_required_guards,
     normalize_client_toolset_hash,
+    normalize_client_visible_schemas,
+    schema_parity_report,
 )
 
 
@@ -53,6 +55,8 @@ def _operator_surface_contract(
     client_observation_status: str,
     required_guard_tools: tuple[str, ...],
     client_catalog_toolset_hash: str | None = None,
+    server_schemas: dict[str, dict[str, Any]] | None = None,
+    client_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render authoritative server state beside an unverified client report."""
 
@@ -67,9 +71,7 @@ def _operator_surface_contract(
     )
     mismatch = bool(missing_from_client or unexpected_in_client)
     diagnostic_code = (
-        "EXTERNAL_RESOURCE_CATALOG_MISMATCH"
-        if mismatch
-        else "EXTERNAL_RESOURCE_CATALOG_UNVERIFIED"
+        "EXTERNAL_RESOURCE_CATALOG_MISMATCH" if mismatch else "EXTERNAL_RESOURCE_CATALOG_UNVERIFIED"
     )
     if client_observation_status == "supplied_bound":
         binding_status = "session_bound"
@@ -104,6 +106,7 @@ def _operator_surface_contract(
         },
         "missing_from_client": missing_from_client,
         "unexpected_in_client": unexpected_in_client,
+        "schema_parity": schema_parity_report(server_schemas or {}, client_schemas),
         "catalog_refresh": build_catalog_refresh_contract(
             server_toolset_hash=server_toolset_hash,
             client_catalog_toolset_hash=client_catalog_toolset_hash,
@@ -112,6 +115,11 @@ def _operator_surface_contract(
                 and client_attestation is not None
                 and complete
                 and mismatch
+            ),
+            session_bound_reported_schema_mismatch=(
+                client_observation_status == "supplied_bound"
+                and client_schemas is not None
+                and schema_parity_report(server_schemas or {}, client_schemas)["status"] == "drift"
             ),
         ),
         "guard_coverage": evaluate_required_guards(client_attestation, required_guard_tools),
@@ -136,6 +144,8 @@ def build_manifest(
     client_observation_status: str | None = None,
     required_guard_tools: tuple[str, ...] = (),
     client_catalog_toolset_hash: str | None = None,
+    include_schemas: bool = False,
+    client_visible_schemas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the tools manifest from registries.
 
@@ -206,6 +216,8 @@ def build_manifest(
             entry["unavailable_reason"] = reason
         if include_descriptions:
             entry["description"] = tool.description if tool else ""
+        if include_schemas:
+            entry["input_schema"] = getattr(tool, "parameters", None) or {}
         all_tools_list.append(entry)
 
     # Apply scope/mode/name_prefix filters (all optional, all AND-combined).
@@ -278,6 +290,10 @@ def build_manifest(
         raise ValueError("invalid client_observation_status")
     if client_catalog_toolset_hash is not None:
         client_catalog_toolset_hash = normalize_client_toolset_hash(client_catalog_toolset_hash)
+    client_visible_schemas = normalize_client_visible_schemas(client_visible_schemas)
+    server_schemas = {
+        name: (getattr(tool, "parameters", None) or {}) for name, tool in name_to_tool.items()
+    }
 
     # Build access profiles (scope lists only — no token values)
     profiles_dict: dict[str, list[str]] = {
@@ -305,6 +321,8 @@ def build_manifest(
             client_observation_status=client_observation_status,
             required_guard_tools=required_guard_tools,
             client_catalog_toolset_hash=client_catalog_toolset_hash,
+            server_schemas=server_schemas,
+            client_schemas=client_visible_schemas,
         ),
         "catalog_consistency": catalog_consistency,
     }

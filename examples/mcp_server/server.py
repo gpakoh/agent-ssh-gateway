@@ -68,6 +68,7 @@ from examples.mcp_server.surface_parity import (
     clear_session_attestation,
     load_session_attestation,
     normalize_client_toolset_hash,
+    normalize_client_visible_schemas,
     normalize_client_visible_tool_names,
     normalize_required_guard_tool_names,
     record_session_attestation,
@@ -484,6 +485,8 @@ def gateway_tools_manifest(
     client_visible_tool_names_complete: bool = False,
     required_guard_tool_names: list[str] | None = None,
     client_catalog_toolset_hash: str | None = None,
+    include_schemas: bool = False,
+    client_visible_schemas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the server tool manifest plus optional client-reported diagnostics.
 
@@ -505,12 +508,9 @@ def gateway_tools_manifest(
         auth_identity = _current_auth_reuse_key()
 
         # Validate every caller-controlled value before any state write.
-        validated_client_catalog_hash = normalize_client_toolset_hash(
-            client_catalog_toolset_hash
-        )
-        required_guard_tools = normalize_required_guard_tool_names(
-            required_guard_tool_names or []
-        )
+        validated_client_catalog_hash = normalize_client_toolset_hash(client_catalog_toolset_hash)
+        validated_client_visible_schemas = normalize_client_visible_schemas(client_visible_schemas)
+        required_guard_tools = normalize_required_guard_tool_names(required_guard_tool_names or [])
 
         attestation: ClientSurfaceAttestation | None = None
         observation_status = "not_supplied"
@@ -557,6 +557,8 @@ def gateway_tools_manifest(
             client_observation_status=observation_status,
             required_guard_tools=required_guard_tools,
             client_catalog_toolset_hash=validated_client_catalog_hash,
+            include_schemas=include_schemas,
+            client_visible_schemas=validated_client_visible_schemas,
         )
 
     return _run_gateway(tool="tools_manifest", fn=_manifest)
@@ -582,9 +584,7 @@ async def _signal_tool_list_refresh(response: dict[str, Any]) -> None:
     if not isinstance(contract, dict):
         return
     server_surface = contract.get("server_surface")
-    toolset_hash = (
-        server_surface.get("toolset_hash") if isinstance(server_surface, dict) else None
-    )
+    toolset_hash = server_surface.get("toolset_hash") if isinstance(server_surface, dict) else None
     lifecycle_owner = _current_mcp_lifecycle_owner()
     session = _current_mcp_session()
 
@@ -629,6 +629,8 @@ async def _gateway_tools_manifest_protocol(
     client_visible_tool_names: list[str] | None = None,
     client_visible_tool_names_complete: bool = False,
     required_guard_tool_names: list[str] | None = None,
+    include_schemas: bool = False,
+    client_visible_schemas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the server manifest and cue stale MCP clients to relist tools."""
 
@@ -642,6 +644,8 @@ async def _gateway_tools_manifest_protocol(
         client_visible_tool_names=client_visible_tool_names,
         client_visible_tool_names_complete=client_visible_tool_names_complete,
         required_guard_tool_names=required_guard_tool_names,
+        include_schemas=include_schemas,
+        client_visible_schemas=client_visible_schemas,
     )
     await _signal_tool_list_refresh(response)
     return response
