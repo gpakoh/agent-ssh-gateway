@@ -8655,12 +8655,27 @@ async def gitea_push_local_ref(
 
 
 def _contract_lines(value: str) -> list[str]:
+    """Split a contract string on newlines and/or commas.
+
+    Used for path patterns, where a comma can never appear in a pattern.
+    Commands must not use this: a comma inside a command is data.
+    """
     lines: list[str] = []
     for raw in str(value or "").replace(",", "\n").splitlines():
         item = raw.strip()
         if item:
             lines.append(item)
     return lines
+
+
+def _contract_commands(value: str) -> list[str]:
+    """Split a contract string on newlines only.
+
+    Used for verification commands: a comma inside a command (e.g.
+    ``pytest -q tests/a.py,tests/b.py``) is part of the command, so
+    comma-splitting would corrupt it.
+    """
+    return [line.strip() for line in str(value or "").splitlines() if line.strip()]
 
 
 _GITEA_VERIFIED_PUSH_RECONCILE_ATTEMPTS = 3
@@ -8823,6 +8838,11 @@ async def gitea_push_verified_commit(
     recorded observation without running verification or Git. Missing or
     unfinished receipts never authorize replay. Ordinary unkeyed reconciliation
     still uses reconcile_only=True and requires two exact remote HEAD reads.
+
+    Separators: ``allowed_files`` accepts one path pattern per line and also
+    splits on commas (``"app/**,tests/**"``); ``required_checks`` accepts one
+    command per line only -- commas inside a command are preserved, so a
+    comma-separated list of checks is not split.
     """
     tool = "gitea_push_verified_commit"
     args = (
@@ -8864,7 +8884,7 @@ async def gitea_push_verified_commit(
             contract=[
                 project, owner, repo, destination_branch, expected_base_sha, expected_head_sha,
                 _contract_lines(allowed_files),
-                [line.strip() for line in str(required_checks or "").splitlines() if line.strip()],
+                _contract_commands(required_checks),
             ],
             expected_head_sha=expected_head_sha,
             receipt_only=receipt_only,
@@ -8958,7 +8978,7 @@ async def _gitea_push_verified_commit_impl(
             source="gitea",
         )
     allowed = _contract_lines(allowed_files)
-    checks = [line.strip() for line in str(required_checks or "").splitlines() if line.strip()]
+    checks = _contract_commands(required_checks)
     if not allowed:
         return tool_error(
             tool="gitea_push_verified_commit",

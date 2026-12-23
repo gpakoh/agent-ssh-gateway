@@ -824,6 +824,77 @@ async def test_verified_workspace_adapter_requires_checks_before_workspace_acces
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allowed_files,required_checks,expected_checks",
+    [
+        # required_checks is newline-separated only: a comma-separated
+        # string stays a single command (commas are data in commands).
+        ("app/**,tests/**", "pytest -q,ruff check .", ["pytest -q,ruff check ."]),
+        # A comma inside a command must survive: newline is the only
+        # separator for required_checks.
+        ("app/**", "pytest -q tests/test_a.py,tests/test_b.py\nruff check .", ["pytest -q tests/test_a.py,tests/test_b.py", "ruff check ."]),
+        # Mixed separators for allowed_files.
+        ("app/**\ntests/**,docs/**", "pytest -q", ["pytest -q"]),
+    ],
+)
+async def test_verified_push_splits_contract_fields_consistently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    allowed_files: str, required_checks: str, expected_checks: list[str],
+) -> None:
+    captured: dict[str, Any] = {}
+    proof = {
+        "base_sha": "0" * 40,
+        "head_sha": SHA,
+        "clean": True,
+        "status_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "changed_files": ["app/a.py"],
+        "allowed_files": ["app/**"],
+        "scope_verified": True,
+    }
+
+    def verify_workspace(**kwargs: Any) -> dict[str, Any]:
+        captured["allowed_files"] = kwargs["allowed_files"]
+        return dict(proof)
+
+    def verify_checks(**kwargs: Any) -> None:
+        captured["checks"] = kwargs
+
+    def push(**kwargs: Any) -> None:
+        captured["push"] = kwargs
+
+    class NewlyPublishedClient(_FakeGiteaClient):
+        async def get_branch(self, owner: str, repo: str, branch: str) -> dict[str, Any]:
+            if "push" not in captured:
+                return {"name": branch, "protected": False, "commit": {"id": "1" * 40}}
+            return await super().get_branch(owner, repo, branch)
+
+    monkeypatch.setenv("GITEA_TOKEN", "managed-token")
+    monkeypatch.setenv("GITEA_GIT_BASE", "https://git.example.test")
+    monkeypatch.setattr(remote, "_server_workspace_registry", lambda: _Registry(tmp_path))
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: NewlyPublishedClient)
+    monkeypatch.setattr(remote, "verify_registered_delivery_workspace", verify_workspace)
+    monkeypatch.setattr(remote, "verify_workspace_via_docker", verify_checks)
+    monkeypatch.setattr(remote, "push_exact_sha", push)
+
+    result = await remote.gitea_push_verified_commit(
+        project="gpt-browser-bridge-hardening",
+        owner="gpakoh",
+        repo="gpt-browser-bridge",
+        destination_branch="hardening/runtime-deploy",
+        expected_base_sha="0" * 40,
+        expected_head_sha=SHA,
+        allowed_files=allowed_files,
+        required_checks=required_checks,
+    )
+
+    assert result["ok"] is True
+    assert captured["checks"]["required_checks"] == expected_checks
+    assert captured["allowed_files"] == [
+        part.strip() for part in allowed_files.replace(",", "\n").splitlines() if part.strip()
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["load", "lookup"])
 async def test_verified_push_registry_policy_denial_is_distinct_and_redacted(
     monkeypatch: pytest.MonkeyPatch, stage: str
