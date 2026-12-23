@@ -768,6 +768,9 @@ remote.register_all()
 workflow_dispatch.register_all()
 release_guide.register_all()
 service_probes.register_all()
+from examples.mcp_server import probes  # noqa: E402
+
+probes.register_all()
 postgres.register_all()
 supervisor.register_all()
 
