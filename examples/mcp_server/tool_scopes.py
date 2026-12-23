@@ -75,6 +75,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "session_health": ["mcp:read"],
     "execute_restricted": ["mcp:execute"],
     "execute_argv": ["mcp:execute"],
+    "execute_diagnostic": ["mcp:execute"],
     "list_ssh_targets": ["mcp:read"],
     "execute_target_argv": ["mcp:execute", "mcp:admin"],
     "job_status": ["mcp:read"],

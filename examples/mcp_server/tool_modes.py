@@ -35,6 +35,7 @@ TOOL_NAMES_BY_MODE: dict[ToolMode, set[str]] = {
         "session_health",
         "execute_restricted",
         "execute_argv",
+        "execute_diagnostic",
         "list_ssh_targets",
         "execute_target_argv",
         "job_status",
@@ -67,6 +68,7 @@ TOOL_NAMES_BY_MODE: dict[ToolMode, set[str]] = {
         "session_health",
         "execute_restricted",
         "execute_argv",
+        "execute_diagnostic",
         "list_ssh_targets",
         "execute_target_argv",
         "job_status",
@@ -351,6 +353,7 @@ TOOL_NAMES_BY_MODE["mcp_client_write"] = (
 ) | {
     "coord_close",
     "execute_argv",
+    "execute_diagnostic",
     "execute_target_argv",
     "job_cancel",
     "cancel_agent_task",

@@ -780,6 +780,7 @@ gateway_list_sessions = gateway.gateway_list_sessions
 gateway_session_health = gateway.gateway_session_health
 gateway_execute_restricted = gateway.gateway_execute_restricted
 gateway_execute_argv = gateway.gateway_execute_argv
+gateway_execute_diagnostic = gateway.gateway_execute_diagnostic
 gateway_apply_patch = gateway.gateway_apply_patch
 gateway_job_status = gateway.gateway_job_status
 gateway_job_result = gateway.gateway_job_result
