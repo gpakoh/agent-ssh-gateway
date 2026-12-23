@@ -32,10 +32,10 @@ HTTP_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
 def _get_client() -> GitHubClient:
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        raise RuntimeError("GITHUB_TOKEN env var is required")
-    return GitHubClient(token)
+    # Token is optional: GitHubClient falls back to unauthenticated public
+    # reads when it is absent or rejected with 401 (#1060). Private repos
+    # still fail closed with a typed AUTH_ERROR.
+    return GitHubClient(os.environ.get("GITHUB_TOKEN") or None)
 
 
 # ── FastMCP with tools ────────────────────────────────────────────────
