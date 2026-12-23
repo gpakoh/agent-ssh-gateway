@@ -94,6 +94,7 @@ class GitHubClient:
             base_url=API_BASE,
             headers=headers,
             timeout=REQUEST_TIMEOUT,
+            transport=httpx.AsyncHTTPTransport(),
         )
 
     async def _get(

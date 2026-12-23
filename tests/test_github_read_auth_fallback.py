@@ -31,10 +31,20 @@ BAD_TOKEN = "ghp_BAD-TOKEN-should-never-leak"
 
 
 def _client(handler, token: str | None = BAD_TOKEN) -> GitHubClient:
+    # Build the client with the mock transport from the start: assigning
+    # ``client._client._transport`` after construction does not take effect
+    # because httpx binds the transport in ``__init__``. Rebuild the
+    # AsyncClient with the same headers/timeout as GitHubClient.__init__ so
+    # the Authorization header (or its absence) is exercised as in production.
     client = GitHubClient(token)
-    # Replace only the transport: keep the client's own headers so the
-    # Authorization header (or its absence) is exercised as in production.
-    client._client._transport = httpx.MockTransport(handler)
+    headers = dict(client._client.headers)
+    timeout = client._client.timeout
+    client._client = httpx.AsyncClient(
+        base_url="https://api.github.com",
+        headers=headers,
+        timeout=timeout,
+        transport=httpx.MockTransport(handler),
+    )
     return client
 
 
