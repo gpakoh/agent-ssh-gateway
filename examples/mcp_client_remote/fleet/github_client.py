@@ -64,20 +64,37 @@ ALLOWED_ENDPOINTS = frozenset(
 API_BASE = "https://api.github.com"
 
 
-class GitHubClient:
-    """Stateless async HTTP client for GitHub REST API (read-only)."""
+class GitHubAuthError(PermissionError):
+    """GitHub rejected the credentials (401/403), or an anonymous retry
+    after a 401 also failed. Kept distinct from httpx.HTTPStatusError so
+    callers can map it to a typed AUTH_ERROR instead of a generic
+    REMOTE_API_ERROR. The message never contains the token."""
 
-    def __init__(self, token: str) -> None:
-        if not token:
-            raise ValueError("GITHUB_TOKEN is required")
+
+class GitHubClient:
+    """Stateless async HTTP client for GitHub REST API (read-only).
+
+    ``token=None`` (or empty) means unauthenticated public reads only --
+    GitHub serves public repos without credentials, rate-limited. With a
+    token, a 401 is retried exactly once without the Authorization header
+    so a bad/expired token degrades gracefully for public repos instead
+    of blocking them; a 403 or a failed anonymous retry raises
+    GitHubAuthError (private repos stay fail-closed).
+    """
+
+    def __init__(self, token: str | None = None) -> None:
+        self._token = token or None
+        headers: dict[str, str] = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agent-ssh-gateway-mcp/1.0",
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
         self._client = httpx.AsyncClient(
             base_url=API_BASE,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "agent-ssh-gateway-mcp/1.0",
-            },
+            headers=headers,
             timeout=REQUEST_TIMEOUT,
+            transport=httpx.AsyncHTTPTransport(),
         )
 
     async def _get(
@@ -104,9 +121,16 @@ class GitHubClient:
         path = endpoint.format(**path_params)
         resp = await self._client.get(path, params=params)
 
+        if resp.status_code == 401 and self._token:
+            # A bad/expired token must not block public reads: retry once
+            # without the Authorization header (httpx merges client headers
+            # into every request, so the retry needs an explicit empty
+            # header to suppress it -- None is rejected by httpx).
+            resp = await self._client.get(path, params=params, headers={"Authorization": ""})
+
         if resp.status_code in (401, 403):
-            detail = resp.json().get("message", "unauthorized")
-            raise PermissionError(f"github api {path}: {detail}")
+            detail = _safe_detail(resp)
+            raise GitHubAuthError(f"github api {path}: {detail}")
 
         try:
             resp.raise_for_status()
@@ -260,3 +284,12 @@ class GitHubClient:
 
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
+
+
+def _safe_detail(resp: httpx.Response) -> str:
+    """Best-effort upstream error message, never the token or raw body."""
+    try:
+        message = resp.json().get("message")
+    except ValueError:
+        return "unauthorized"
+    return str(message) if isinstance(message, str) and message else "unauthorized"
