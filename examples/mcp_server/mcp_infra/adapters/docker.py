@@ -1133,7 +1133,20 @@ async def _docker_compose_down_impl(
 async def _docker_prune_impl(type: str = "container") -> RunResult:
     return await _docker_client().prune(type)
 
-async def _docker_exec_impl(container: str, command: list[str], timeout: int = 30) -> RunResult:
+async def _docker_exec_impl(
+    container: str,
+    command: list[str] | None = None,
+    timeout: int = 30,
+    mode: str | None = None,
+    prompt: str | None = None,
+    candidate_sha: str | None = None,
+) -> RunResult:
+    if mode == "classifier":
+        return await _docker_client().exec_classifier(
+            container, prompt=prompt, candidate_sha=candidate_sha, timeout=timeout
+        )
+    if command is None:
+        raise ValueError("command is required outside classifier mode")
     return await _docker_client().exec(container, command, timeout=timeout)
 
 def _docker_run_image_policy() -> tuple[set[str], set[str], bool]:
@@ -7212,10 +7225,39 @@ async def docker_prune(type: str = "container") -> dict[str, Any]:
     action = _confirm_store().create_action("docker_prune", {"type": type}, summary)
     return _confirmation_response(action)
 
+def _classifier_input_denied(reason: str, **details: Any) -> dict[str, Any]:
+    try:
+        audit_logger = _get_audit_logger()
+        audit_logger.append(McpAuditEvent(
+            event_type="mcp.tool_denied",
+            tool="docker_exec",
+            action="validate_classifier_input",
+            decision="deny",
+            reason=reason,
+            error_code="CLASSIFIER_INPUT_DENIED",
+            metadata=details,
+        ))
+    except Exception:
+        pass  # audit failure must not change tool behavior
+    return tool_error(
+        tool="docker_exec",
+        code="CLASSIFIER_INPUT_DENIED",
+        message=f"Classifier input denied: {reason}",
+        retryable=False,
+        hint="Use mode='classifier' with a UTF-8 prompt (<=4096 bytes) and an exact 40-hex candidate_sha; the executable and model are fixed.",
+        details={"reason": reason, **details},
+        source="docker",
+    )
+
+
 async def docker_exec(
     container: str,
-    command: list[str],
+    command: list[str] | None = None,
     timeout: int = 30,
+    mode: str | None = None,
+    prompt: str | None = None,
+    candidate_sha: str | None = None,
+    **extra: Any,
 ) -> dict[str, Any]:
     """Execute a command inside an existing container. ADMIN: requires mcp:docker:admin scope + confirmation.
 
@@ -7223,8 +7265,59 @@ async def docker_exec(
     This denylist is a safety guardrail, not a security boundary. docker_exec remains
     an admin-only dangerous operation and requires both mcp:docker:admin and confirmation.
     The system does not guarantee prevention of all data exfiltration through docker_exec.
+
+    ``mode="classifier"`` (#672) is the only non-ASCII path: the executable
+    and model are pinned server-side, the prompt travels on stdin only, and
+    an exact 40-hex ``candidate_sha`` plus the caps in
+    ``DockerClient.exec_classifier`` are validated before any confirmation
+    action is created. Any other ``mode`` is denied.
     """
+    if extra:
+        # e.g. a caller-supplied model/executable override: never accepted.
+        return _classifier_input_denied(
+            f"unexpected parameter(s): {', '.join(sorted(extra))}"
+        )
+    if mode is not None and mode != "classifier":
+        return _classifier_input_denied(f"unsupported mode: {mode!r}")
     dc = _docker_client()
+    if mode == "classifier":
+        if command is not None:
+            return _classifier_input_denied(
+                "classifier mode forbids a caller-supplied command; "
+                "the invocation is fixed"
+            )
+        try:
+            dc._validate_container_name(container)
+            dc._validate_classifier_sha(candidate_sha)
+            dc._validate_classifier_prompt(prompt)
+            timeout = dc._validate_classifier_timeout(timeout)
+        except ValueError as e:
+            return _classifier_input_denied(str(e))
+        summary = (
+            f"Classifier in {container}: ollama run "
+            f"{dc._classifier_build_argv(container)[-1]} "
+            f"(candidate_sha={candidate_sha}, timeout={timeout}s)"
+        )
+        action = _confirm_store().create_action(
+            "docker_exec",
+            {
+                "container": container,
+                "mode": "classifier",
+                "prompt": prompt,
+                "candidate_sha": candidate_sha,
+                "timeout": timeout,
+            },
+            summary,
+            required_scope="mcp:docker:admin",
+        )
+        return _confirmation_response(action)
+    if command is None:
+        return tool_error(
+            tool="docker_exec",
+            code="INVALID_INPUT",
+            message="command is required",
+            source="docker",
+        )
     try:
         dc._validate_container_name(container)
     except ValueError as e:
