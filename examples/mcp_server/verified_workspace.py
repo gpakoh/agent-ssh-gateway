@@ -145,9 +145,7 @@ def verify_registered_delivery_workspace(
     if changed.returncode != 0:
         raise _fail("WORKSPACE_VERIFICATION_FAILED", "could not inspect delivery commit scope")
     changed_files = [
-        part.decode("utf-8", "surrogateescape")
-        for part in changed.stdout.split(b"\0")
-        if part
+        part.decode("utf-8", "surrogateescape") for part in changed.stdout.split(b"\0") if part
     ]
     if not changed_files:
         raise _fail("CHECK_FAILED", "delivery commit contains no changes from expected_base_sha")
