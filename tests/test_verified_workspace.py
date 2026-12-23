@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -53,6 +54,129 @@ def test_verified_workspace_accepts_exact_clean_scoped_commit(tmp_path: Path) ->
     assert proof["clean"] is True
     assert proof["changed_files"] == ["allowed.txt"]
     assert proof["scope_verified"] is True
+
+
+def test_verified_workspace_digest_stable_across_calls(tmp_path: Path) -> None:
+    root, base, head = _repo(tmp_path)
+    first = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt"],
+    )
+    second = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt"],
+    )
+    assert first == second
+    digest = first["worktree_sha256"]
+    assert isinstance(digest, str) and len(digest) == 64
+    int(digest, 16)
+
+
+def test_verified_workspace_digest_changes_after_unstaged_edit(tmp_path: Path) -> None:
+    root, base, head = _repo(tmp_path)
+    clean = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt"],
+    )
+    (root / "allowed.txt").write_text("unstaged drift\n", encoding="utf-8")
+    with pytest.raises(VerifiedWorkspaceError) as exc_info:
+        verify_registered_delivery_workspace(
+            project_root=root,
+            expected_base_sha=base,
+            expected_head_sha=head,
+            allowed_files=["allowed.txt"],
+        )
+    assert exc_info.value.code == "WORKSPACE_DIRTY"
+    assert "worktree_sha256" not in exc_info.value.details
+    assert clean["worktree_sha256"]
+
+
+def test_verified_workspace_staged_drift_detected_via_digest(tmp_path: Path) -> None:
+    """Edit + ``git add`` keeps HEAD and shows in porcelain; the digest must
+    still bind the content so a proof taken after staging cannot match a
+    proof taken before the edit. The staged state is dirty for git, so the
+    staged proof must fail closed rather than return a clean proof."""
+    root, base, head = _repo(tmp_path)
+    clean = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt"],
+    )
+    (root / "allowed.txt").write_text("staged drift\n", encoding="utf-8")
+    _git(root, "add", "allowed.txt")
+    assert _git(root, "rev-parse", "HEAD") == head
+    with pytest.raises(VerifiedWorkspaceError) as exc_info:
+        verify_registered_delivery_workspace(
+            project_root=root,
+            expected_base_sha=base,
+            expected_head_sha=head,
+            allowed_files=["allowed.txt"],
+        )
+    assert exc_info.value.code == "WORKSPACE_DIRTY"
+    assert clean["worktree_sha256"]
+
+
+def test_verified_workspace_digest_catches_stat_cache_drift(tmp_path: Path) -> None:
+    """A tracked file edited with preserved mtime/size can evade git's stat
+    cache. The content digest must still differ from the clean proof."""
+    root, base, head = _repo(tmp_path)
+    clean = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt"],
+    )
+    target = root / "allowed.txt"
+    stat = target.stat()
+    target.write_text("candidatX\n", encoding="utf-8")
+    assert target.stat().st_size == stat.st_size
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    # Git may still report clean via the stat cache; if it does, the digest
+    # must differ. If git catches it, WORKSPACE_DIRTY is also fail-closed.
+    try:
+        proof = verify_registered_delivery_workspace(
+            project_root=root,
+            expected_base_sha=base,
+            expected_head_sha=head,
+            allowed_files=["allowed.txt"],
+        )
+    except VerifiedWorkspaceError as exc:
+        assert exc.code == "WORKSPACE_DIRTY"
+    else:
+        assert proof["worktree_sha256"] != clean["worktree_sha256"]
+
+
+def test_verified_workspace_symlink_digests_link_target(tmp_path: Path) -> None:
+    root, base, head = _repo(tmp_path)
+    (root / "link.txt").symlink_to("allowed.txt")
+    _git(root, "add", "link.txt")
+    _git(root, "commit", "-q", "-m", "add link")
+    head = _git(root, "rev-parse", "HEAD")
+    proof = verify_registered_delivery_workspace(
+        project_root=root,
+        expected_base_sha=base,
+        expected_head_sha=head,
+        allowed_files=["allowed.txt", "link.txt"],
+    )
+    assert proof["worktree_sha256"]
+    assert proof["changed_files"] == ["allowed.txt", "link.txt"]
+    (root / "link.txt").unlink()
+    (root / "link.txt").symlink_to("other.txt")
+    with pytest.raises(VerifiedWorkspaceError) as exc_info:
+        verify_registered_delivery_workspace(
+            project_root=root,
+            expected_base_sha=base,
+            expected_head_sha=head,
+            allowed_files=["allowed.txt", "link.txt"],
+        )
+    assert exc_info.value.code == "WORKSPACE_DIRTY"
 
 
 def test_verified_workspace_rejects_dirty_tree(tmp_path: Path) -> None:

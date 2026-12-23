@@ -979,6 +979,7 @@ def _delivery_proof() -> dict[str, Any]:
         "head_sha": SHA,
         "clean": True,
         "status_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "worktree_sha256": "a" * 64,
         "changed_files": ["app/a.py", "tests/test_a.py"],
         "allowed_files": ["app/**"],
         "scope_verified": True,
@@ -1053,6 +1054,7 @@ async def test_verified_push_reports_candidate_drift_after_remote_publication(
         "mutation_started": True,
         "mutation_occurred": True,
         "expected_head_sha": SHA,
+        "published_sha": SHA,
         "remote_observed_sha": SHA,
         "branch": "hardening/runtime-deploy",
         "workspace_check_code": check_code,
@@ -1652,7 +1654,65 @@ async def test_verified_push_existing_head_workspace_drift_is_not_replayed(
     assert result["error"]["code"] == "WORKSPACE_CONTENDED"
     assert result["error"]["retryable"] is False
     assert result["error"]["details"]["mutation_started"] is False
+    assert result["error"]["details"]["published_sha"] == SHA
     assert calls["count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_verified_push_post_push_digest_drift_is_contended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only ``worktree_sha256`` changes after the push (same HEAD, clean
+    status, identical scope): the content digest must fail the post-push
+    recheck closed with ``mutation_occurred=True``."""
+    state = {"checks": 0, "pushes": 0}
+
+    def verify_workspace(**_kwargs: Any) -> dict[str, Any]:
+        state["checks"] += 1
+        if state["checks"] == 3:
+            return {**_delivery_proof(), "worktree_sha256": "b" * 64}
+        return _delivery_proof()
+
+    def push(**_kwargs: Any) -> None:
+        state["pushes"] += 1
+
+    class NewlyPublishedClient(_FakeGiteaClient):
+        async def get_branch(self, owner: str, repo: str, branch: str) -> dict[str, Any]:
+            if state["pushes"] == 0:
+                return {"name": branch, "protected": False, "commit": {"id": "1" * 40}}
+            return await super().get_branch(owner, repo, branch)
+
+    monkeypatch.setenv("GITEA_TOKEN", "managed-token")
+    monkeypatch.setenv("GITEA_GIT_BASE", "https://git.example.test")
+    monkeypatch.setattr(remote, "_server_workspace_registry", lambda: _Registry(tmp_path))
+    monkeypatch.setattr(remote, "_server_gitea_client", lambda: NewlyPublishedClient)
+    monkeypatch.setattr(remote, "verify_registered_delivery_workspace", verify_workspace)
+    monkeypatch.setattr(remote, "verify_workspace_via_docker", lambda **_kwargs: None)
+    monkeypatch.setattr(remote, "push_exact_sha", push)
+
+    result = await remote.gitea_push_verified_commit(
+        project="gpt-browser-bridge-hardening",
+        owner="gpakoh",
+        repo="gpt-browser-bridge",
+        destination_branch="hardening/runtime-deploy",
+        expected_base_sha="0" * 40,
+        expected_head_sha=SHA,
+        allowed_files="app/**",
+        required_checks="pytest -q",
+    )
+    assert state == {"checks": 3, "pushes": 1}
+    assert result["ok"] is False
+    assert result["error"]["code"] == "WORKSPACE_CONTENDED"
+    assert result["error"]["retryable"] is False
+    assert "Do not repeat the push" in result["error"]["hint"]
+    details = result["error"]["details"]
+    assert details["phase"] == "candidate_post_push"
+    assert details["mutation_started"] is True
+    assert details["mutation_occurred"] is True
+    assert details["expected_head_sha"] == SHA
+    assert details["published_sha"] == SHA
+    assert details["remote_observed_sha"] == SHA
+    assert details["workspace_check_code"] == "WORKSPACE_PROOF_CHANGED"
 
 
 @pytest.mark.asyncio
