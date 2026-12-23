@@ -94,7 +94,30 @@ def test_verified_workspace_rejects_out_of_scope_commit(tmp_path: Path) -> None:
             allowed_files=["allowed.txt"],
         )
     assert exc_info.value.code == "CANDIDATE_SCOPE_VIOLATION"
-    assert exc_info.value.details == {"path": "other.txt"}
+    assert exc_info.value.details == {"path": "other.txt", "disallowed_paths": ["other.txt"]}
+
+
+def test_verified_workspace_reports_all_disallowed_paths(tmp_path: Path) -> None:
+    root, base, _head = _repo(tmp_path)
+    (root / "other1.txt").write_text("one\n", encoding="utf-8")
+    (root / "other2.txt").write_text("two\n", encoding="utf-8")
+    (root / "sub").mkdir()
+    (root / "sub" / "other3.txt").write_text("three\n", encoding="utf-8")
+    _git(root, "add", "other1.txt", "other2.txt", "sub/other3.txt")
+    _git(root, "commit", "-q", "-m", "out of scope")
+    head = _git(root, "rev-parse", "HEAD")
+    with pytest.raises(VerifiedWorkspaceError) as exc_info:
+        verify_registered_delivery_workspace(
+            project_root=root,
+            expected_base_sha=base,
+            expected_head_sha=head,
+            allowed_files=["allowed.txt"],
+        )
+    assert exc_info.value.code == "CANDIDATE_SCOPE_VIOLATION"
+    assert exc_info.value.details == {
+        "path": "other1.txt",
+        "disallowed_paths": ["other1.txt", "other2.txt", "sub/other3.txt"],
+    }
 
 
 def test_verified_workspace_rejects_unrelated_base(tmp_path: Path) -> None:

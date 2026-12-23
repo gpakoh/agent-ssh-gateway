@@ -151,13 +151,17 @@ def verify_registered_delivery_workspace(
     ]
     if not changed_files:
         raise _fail("CHECK_FAILED", "delivery commit contains no changes from expected_base_sha")
-    for path in changed_files:
-        if not any(regex.fullmatch(path) for _pattern, regex in allowed):
-            raise _fail(
-                "CANDIDATE_SCOPE_VIOLATION",
-                "delivery commit changes a file outside allowed_files",
-                details={"path": path},
-            )
+    disallowed_paths = [
+        path
+        for path in changed_files
+        if not any(regex.fullmatch(path) for _pattern, regex in allowed)
+    ]
+    if disallowed_paths:
+        raise _fail(
+            "CANDIDATE_SCOPE_VIOLATION",
+            "delivery commit changes a file outside allowed_files",
+            details={"path": disallowed_paths[0], "disallowed_paths": disallowed_paths},
+        )
 
     return {
         "base_sha": base,
