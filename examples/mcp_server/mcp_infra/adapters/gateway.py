@@ -963,12 +963,12 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                 # ``import json as j`` is json.load; a bare ``load`` from a
                 # from-import is not an attribute call at all and is denied
                 # by the Name branch above.
-                root: ast.expr = func
-                while isinstance(root, ast.Attribute):
-                    root = root.value
-                if not isinstance(root, ast.Name) or root.id not in imported_modules:
+                call_root: ast.expr = func
+                while isinstance(call_root, ast.Attribute):
+                    call_root = call_root.value
+                if not isinstance(call_root, ast.Name) or call_root.id not in imported_modules:
                     return "attribute call must root at an imported name"
-                resolved_module = imported_modules[root.id]
+                resolved_module = imported_modules[call_root.id]
                 # json.load(open(...)) is the only file-reading pattern.
                 if func.attr == "load":
                     if len(node.args) != 1 or node.keywords:
