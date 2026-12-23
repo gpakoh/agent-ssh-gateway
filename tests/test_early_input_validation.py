@@ -221,6 +221,38 @@ async def test_materialize_task_candidate_rejects_bad_destination_before_registr
 
 
 @pytest.mark.asyncio
+async def test_push_local_ref_rejects_non_string_destination_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    _forbid_registry(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_push_local_ref(
+        "project",
+        "task-1",
+        "owner",
+        "repo",
+        None,
+        SHA,  # type: ignore[arg-type]
+    )
+    _assert_invalid(result, "destination_branch")
+
+
+@pytest.mark.asyncio
+async def test_materialize_task_candidate_rejects_non_string_destination_before_registry(
+    monkeypatch,
+):
+    _forbid_registry(monkeypatch)
+    result = await remote.gitea_materialize_task_candidate(
+        "project",
+        "task-1",
+        "owner",
+        "repo",
+        123,
+        SHA256,  # type: ignore[arg-type]
+    )
+    _assert_invalid(result, "destination_branch")
+
+
+@pytest.mark.asyncio
 async def test_get_branch_protection_rejects_empty_name_before_token(monkeypatch):
     _forbid_client(monkeypatch)
     monkeypatch.delenv("GITEA_TOKEN", raising=False)

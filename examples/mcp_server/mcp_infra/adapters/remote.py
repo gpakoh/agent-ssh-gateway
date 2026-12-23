@@ -8570,7 +8570,7 @@ async def gitea_materialize_task_candidate(
         expected_diff_sha256 = _validate_sha256(
             expected_diff_sha256, label="expected_diff_sha256"
         )
-    except CandidateError as exc:
+    except (CandidateError, AttributeError, TypeError) as exc:
         return tool_error(
             tool="gitea_materialize_task_candidate",
             code="INVALID_INPUT",
@@ -8579,9 +8579,18 @@ async def gitea_materialize_task_candidate(
             details={"field": "expected_diff_sha256"},
             source="gitea",
         )
+    if not isinstance(destination_branch, str):
+        return tool_error(
+            tool="gitea_materialize_task_candidate",
+            code="INVALID_INPUT",
+            message="destination_branch must be a string",
+            retryable=False,
+            details={"field": "destination_branch"},
+            source="gitea",
+        )
     try:
         _validate_branch(destination_branch)
-    except CandidateError as exc:
+    except (CandidateError, AttributeError, TypeError) as exc:
         return tool_error(
             tool="gitea_materialize_task_candidate",
             code="INVALID_INPUT",
@@ -8691,7 +8700,7 @@ async def gitea_push_local_ref(
     # Reject malformed arguments before token lookup or registry access.
     try:
         expected_sha = _validate_sha1(expected_sha, label="expected_sha")
-    except CandidateError as exc:
+    except (CandidateError, AttributeError, TypeError) as exc:
         return tool_error(
             tool="gitea_push_local_ref",
             code="INVALID_INPUT",
@@ -8700,9 +8709,18 @@ async def gitea_push_local_ref(
             details={"field": "expected_sha"},
             source="gitea",
         )
+    if not isinstance(destination_branch, str):
+        return tool_error(
+            tool="gitea_push_local_ref",
+            code="INVALID_INPUT",
+            message="destination_branch must be a string",
+            retryable=False,
+            details={"field": "destination_branch"},
+            source="gitea",
+        )
     try:
         destination_branch = _validate_branch(destination_branch)
-    except CandidateError as exc:
+    except (CandidateError, AttributeError, TypeError) as exc:
         return tool_error(
             tool="gitea_push_local_ref",
             code="INVALID_INPUT",
