@@ -187,6 +187,14 @@ projects:
     description: "ollama"
     tags: []
 
+  ollama-manager:
+    root: quart-platform/ollama-manager
+    parent: quart-platform
+    type: python-service
+    gitea_repo: gpakoh/ollama-manager
+    description: "Centralized KV-cache lifecycle manager for Ollama / llama.cpp runners (GPU 0/1, /kv-cache tmpfs)"
+    tags: [ollama, kv-cache, gpu, quart]
+
   opencode-adapter:
     root: quart-platform/opencode-adapter
     parent: quart-platform
