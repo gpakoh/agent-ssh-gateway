@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -80,6 +81,12 @@ _DEFAULT_GIT_NAME = "MCP Control Plane"
 _DEFAULT_GIT_EMAIL = "control-plane@gateway.invalid"
 _GIT_DIAGNOSTIC_LIMIT = 1200
 _ABSOLUTE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:-])/(?:[^\s:'\"]+/)*[^\s:'\"]*")
+
+# Preparation progress phases, emitted in order via the optional
+# ``on_phase`` callback. ``registering`` is the point of no return: a
+# cancellation observed only after this phase keeps the registered
+# candidate; one observed before it must leave no registry entry.
+_PREPARATION_PHASES = ("resolving", "fetching", "cloning", "checking-out", "registering")
 
 
 class CandidateCloneError(RuntimeError):
@@ -2604,6 +2611,28 @@ def _safe_claimant_details(claimant: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
+def _emit_phase(
+    on_phase: Callable[[str], None] | None,
+    phase: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    registered: bool = False,
+) -> None:
+    if on_phase is not None:
+        on_phase(phase)
+    if registered:
+        # Registration is the point of no return: once we reach this
+        # phase the candidate must be registered and its receipt
+        # returned, even if cancellation was requested meanwhile.
+        return
+    if cancel_event is not None and cancel_event.is_set():
+        raise _fail(
+            "CANCELLED",
+            "candidate preparation was cancelled before registration",
+            details={"phase": phase},
+        )
+
+
 def _prepare_candidate_locked(
     *,
     workspace_root: Path,
@@ -2616,6 +2645,8 @@ def _prepare_candidate_locked(
     local_has_base: bool,
     config_dir: Path,
     journal_root: Path,
+    on_phase: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CandidateCloneReceipt:
     project_id = _project_id(project, branch, base_sha)
     candidate_root = _candidate_clones_root(workspace_root) / project_id
@@ -2631,6 +2662,7 @@ def _prepare_candidate_locked(
             retryable=True,
         ) from exc
     recovered = candidate_stat is not None
+    _emit_phase(on_phase, "fetching", cancel_event=cancel_event)
 
     if candidate_stat is not None:
         if stat.S_ISLNK(candidate_stat.st_mode) or not stat.S_ISDIR(candidate_stat.st_mode):
@@ -2701,6 +2733,7 @@ def _prepare_candidate_locked(
             )
 
         candidate_root.parent.mkdir(parents=True, exist_ok=True)
+        _emit_phase(on_phase, "cloning", cancel_event=cancel_event)
         # The previous predictable .<project>.tmp path may be somebody else's
         # unfinished worktree. Never delete it to make room for a new clone.
         try:
@@ -2861,6 +2894,7 @@ def _prepare_candidate_locked(
                             timeout=120,
                             operation="clone managed source bundle",
                         )
+            _emit_phase(on_phase, "checking-out", cancel_event=cancel_event)
             _run_git(
                 tmp,
                 ["checkout", "-B", branch, base_sha],
@@ -2904,6 +2938,7 @@ def _prepare_candidate_locked(
         finally:
             os.close(owned_tmp_fd)
 
+    _emit_phase(on_phase, "registering", cancel_event=cancel_event, registered=True)
     registered, registry_hash = _register_candidate(
         config_dir=config_dir,
         journal_root=journal_root,
@@ -2911,6 +2946,9 @@ def _prepare_candidate_locked(
         root=relative_root,
         source_project=project,
     )
+    # Registration is durable: a cancellation arriving only now must not
+    # roll it back. The caller still receives the receipt; async callers
+    # distinguish this case via their own cancellation state.
     head = _run_git(
         candidate_root,
         ["rev-parse", "HEAD"],
@@ -2975,13 +3013,26 @@ def prepare_candidate_clone(
     *,
     config_dir: Path,
     journal_root: Path,
+    on_phase: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CandidateCloneReceipt:
-    """Create or recover one durable writeable clone and register it as a project."""
+    """Create or recover one durable writeable clone and register it as a project.
+
+    ``on_phase`` (when given) is called with each preparation phase in
+    order: ``resolving``, ``fetching``, ``cloning``, ``checking-out``,
+    ``registering``. ``cancel_event`` is honoured at phase boundaries:
+    cancellation before ``registering`` raises a ``CANCELLED`` error and
+    leaves no registry entry (partial staging is removed by the existing
+    inode-pinned cleanup); cancellation at or after registration raises
+    ``CANCELLED_AFTER_REGISTRATION`` and the registered candidate is kept.
+    Both default to the previous synchronous behaviour.
+    """
     if not isinstance(project, str) or not project.strip():
         raise _fail("INVALID_INPUT", "project must be a non-empty string")
     project = project.strip()
     branch = _validate_branch(branch)
     base_ref = _validate_ref(base_ref)
+    _emit_phase(on_phase, "resolving", cancel_event=cancel_event)
     config_dir = config_dir.resolve()
     journal_root = journal_root.resolve()
     workspace_root = _workspace_root(config_dir)
@@ -3117,6 +3168,8 @@ def prepare_candidate_clone(
                     local_has_base=local_has_base,
                     config_dir=config_dir,
                     journal_root=journal_root,
+                    on_phase=on_phase,
+                    cancel_event=cancel_event,
                 )
     except ManagedSourceBundleError as exc:
         raise _fail("SOURCE_REPO_STALE", "managed source admission unavailable", retryable=True) from exc

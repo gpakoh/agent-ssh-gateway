@@ -410,6 +410,8 @@ TOOL_NAMES_BY_MODE["mcp_client_write"] = (
     "supervisor_reconcile_candidate_registry",
     "supervisor_unregister_project",
     "prepare_candidate_clone",
+    "candidate_preparation_status",
+    "candidate_preparation_cancel",
     "candidate_adopt",
     "candidate_reconcile_lineage",
     "candidate_cleanup",

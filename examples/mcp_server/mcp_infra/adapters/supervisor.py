@@ -14,6 +14,7 @@ import hashlib
 import logging
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,191 @@ def _resolve_registry_config_dir() -> Path:
     if not (config_dir / "projects.yaml").is_file():
         raise ValueError("workspace registry is unavailable")
     return config_dir
+
+
+# In-process preparation jobs for ``prepare_candidate_clone(async_submit=True)``.
+# Mirrors the ``{"job_id", "status": "running", "outcome": "started"}`` shape
+# returned by the gateway-backed async tools (e.g. ``_run_uv_tool``), but
+# runs locally because candidate preparation is a server-side filesystem
+# operation, not a gateway command. Keyed by a stable dedup key so a
+# re-submit of the same (project, branch, base_ref) returns the existing
+# job instead of starting a duplicate clone; the core's lineage lock and
+# registry check remain the second line of defence.
+_PREPARATION_JOBS: dict[str, dict[str, Any]] = {}
+_PREPARATION_JOBS_LOCK = threading.Lock()
+
+
+def _preparation_job_key(project: str, branch: str, base_ref: str | None) -> str:
+    digest = hashlib.sha256(f"{project}\0{branch}\0{base_ref or ''}".encode()).hexdigest()[:16]
+    return f"{project}\0{branch}\0{base_ref or ''}\0{digest}"
+
+
+def _reset_candidate_preparation_jobs() -> None:
+    """Test-only helper: drop all tracked preparation jobs."""
+    with _PREPARATION_JOBS_LOCK:
+        _PREPARATION_JOBS.clear()
+
+
+def _preparation_job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    snapshot = {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "project": job["project"],
+        "branch": job["branch"],
+        "base_ref": job["base_ref"],
+        "phase": job.get("phase"),
+        "phases": list(job.get("phases", [])),
+    }
+    if job.get("result") is not None:
+        snapshot["result"] = job["result"]
+    if job.get("error") is not None:
+        snapshot["error"] = job["error"]
+    if "project_id" in job:
+        snapshot["project_id"] = job["project_id"]
+    if "cancelled_before_registration" in job:
+        snapshot["cancelled_before_registration"] = job["cancelled_before_registration"]
+    return snapshot
+
+
+def _run_candidate_preparation_job(job: dict[str, Any]) -> None:
+    cancel_event = job["cancel_event"]
+    with _PREPARATION_JOBS_LOCK:
+        job["status"] = "running"
+        job["phase"] = "resolving"
+        job["phases"] = ["resolving"]
+
+    def _on_phase(phase: str) -> None:
+        with _PREPARATION_JOBS_LOCK:
+            if phase not in job["phases"]:
+                job["phases"].append(phase)
+            job["phase"] = phase
+
+    try:
+        config_dir = _resolve_registry_config_dir()
+        journal_root = _journal_root_for_project("workspace-registry", config_dir)
+        receipt = _prepare_candidate_clone(
+            job["project"],
+            job["branch"],
+            job["base_ref"],
+            config_dir=config_dir,
+            journal_root=journal_root,
+            on_phase=_on_phase,
+            cancel_event=cancel_event,
+        )
+    except CandidateCloneError as exc:
+        with _PREPARATION_JOBS_LOCK:
+            if cancel_event.is_set() and job["status"] in {
+                "cancelled",
+                "cancelled_after_registration",
+            }:
+                # Cancellation already settled the job; do not overwrite
+                # the cancellation outcome with the worker's error.
+                return
+            if exc.code == "CANCELLED_AFTER_REGISTRATION":
+                job["status"] = "cancelled_after_registration"
+                job["cancelled_before_registration"] = False
+                job["error"] = {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                    "details": exc.details,
+                }
+            elif exc.code == "CANCELLED":
+                job["status"] = "cancelled"
+                job["cancelled_before_registration"] = True
+                job["project_id"] = None
+                job["error"] = {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                    "details": exc.details,
+                }
+            else:
+                job["status"] = "failed"
+                job["error"] = {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                    "details": exc.details,
+                }
+        return
+    except Exception as exc:  # pragma: no cover - defensive terminal state
+        with _PREPARATION_JOBS_LOCK:
+            if cancel_event.is_set() and job["status"] in {
+                "cancelled",
+                "cancelled_after_registration",
+            }:
+                return
+            job["status"] = "failed"
+            job["error"] = {
+                "code": "TOOL_EXECUTION_FAILED",
+                "message": str(exc),
+                "retryable": True,
+                "details": None,
+            }
+        return
+
+    _reset_project_registry_caches()
+    result = receipt.as_dict()
+    with _PREPARATION_JOBS_LOCK:
+        if job["status"] == "cancelled_after_registration":
+            # Cancellation arrived while the receipt was being built;
+            # keep the candidate and surface its receipt.
+            job["result"] = result
+            job["project_id"] = result["project_id"]
+            return
+        if cancel_event.is_set():
+            # Cancelled at/after registration: keep the candidate, but
+            # report the cancellation rather than a plain completion.
+            job["status"] = "cancelled_after_registration"
+            job["cancelled_before_registration"] = False
+            job["result"] = result
+            job["project_id"] = result["project_id"]
+            return
+        job["status"] = "completed"
+        job["result"] = result
+        job["project_id"] = result["project_id"]
+
+
+def _submit_candidate_preparation_job(
+    project: str, branch: str, base_ref: str | None
+) -> dict[str, Any]:
+    """Submit (or dedup-return) one async preparation job."""
+    key = _preparation_job_key(project, branch, base_ref)
+    with _PREPARATION_JOBS_LOCK:
+        existing = _PREPARATION_JOBS.get(key)
+        if existing is not None:
+            return existing
+        job: dict[str, Any] = {
+            "job_id": f"candidate-prep-{uuid.uuid4().hex[:16]}",
+            "status": "running",
+            "project": project,
+            "branch": branch,
+            "base_ref": base_ref,
+            "phase": "resolving",
+            "phases": ["resolving"],
+            "cancel_event": threading.Event(),
+            "result": None,
+            "error": None,
+            "project_id": None,
+        }
+        _PREPARATION_JOBS[key] = job
+    thread = threading.Thread(
+        target=_run_candidate_preparation_job,
+        args=(job,),
+        name=f"candidate-prep-{job['job_id']}",
+        daemon=True,
+    )
+    thread.start()
+    return job
+
+
+def _find_candidate_preparation_job(job_id: str) -> dict[str, Any] | None:
+    with _PREPARATION_JOBS_LOCK:
+        for job in _PREPARATION_JOBS.values():
+            if job["job_id"] == job_id:
+                return job
+    return None
 
 
 def _reset_project_registry_caches() -> bool:
@@ -628,10 +814,69 @@ def prepare_candidate_clone(
     project: str,
     branch: str,
     base_ref: str | None = None,
+    *,
+    async_submit: bool = False,
 ) -> dict[str, Any]:
-    """Create/recover a durable writeable candidate clone and register it."""
+    """Create/recover a durable writeable candidate clone and register it.
+
+    With ``async_submit=True`` the preparation runs on a background thread
+    and this call returns immediately with ``{"job_id", "status":
+    "running", "outcome": "started"}``; poll
+    ``candidate_preparation_status`` for phase progress and
+    ``candidate_preparation_cancel`` to request cancellation. Re-submitting
+    the same (project, branch, base_ref) returns the existing job.
+    """
 
     def _fn() -> dict[str, Any]:
+        if async_submit:
+            # Validate the branch up front so a bad request fails fast
+            # instead of producing a doomed background job.
+            try:
+                _validate_candidate_branch(branch)
+            except CandidateCloneError as exc:
+                return tool_error(
+                    tool="prepare_candidate_clone",
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                    details=exc.details,
+                )
+            with _PREPARATION_JOBS_LOCK:
+                lineage_existing = next(
+                    (
+                        job
+                        for job in _PREPARATION_JOBS.values()
+                        if job["project"] == project and job["branch"] == branch
+                    ),
+                    None,
+                )
+            if lineage_existing is not None and lineage_existing["base_ref"] != base_ref:
+                return tool_error(
+                    tool="prepare_candidate_clone",
+                    code="CANDIDATE_PREPARATION_CONFLICT",
+                    message=(
+                        "a candidate preparation for this project and branch "
+                        "already exists with a different base_ref"
+                    ),
+                    retryable=False,
+                    details={
+                        "job_id": lineage_existing["job_id"],
+                        "status": lineage_existing["status"],
+                    },
+                )
+            job = _submit_candidate_preparation_job(project, branch, base_ref)
+            if job["status"] == "completed" and job.get("result") is not None:
+                return _preparation_job_snapshot(job)
+            return {
+                "job_id": job["job_id"],
+                "status": "running",
+                "outcome": "started",
+                "project": project,
+                "branch": branch,
+                "base_ref": base_ref,
+                "phase": "resolving",
+                "phases": ["resolving"],
+            }
         config_dir = _resolve_registry_config_dir()
         journal_root = _journal_root_for_project("workspace-registry", config_dir)
         try:
@@ -660,6 +905,72 @@ def prepare_candidate_clone(
         title="Prepare candidate clone",
         fn=_fn,
         success_text="Prepared candidate clone.",
+    )
+
+
+def candidate_preparation_status(job_id: str) -> dict[str, Any]:
+    """Return phase progress and terminal result for one preparation job."""
+
+    def _fn() -> dict[str, Any]:
+        job = _find_candidate_preparation_job(job_id)
+        if job is None:
+            return tool_error(
+                tool="candidate_preparation_status",
+                code="JOB_NOT_FOUND",
+                message=f"candidate preparation job {job_id!r} is not tracked",
+                retryable=False,
+                details={"job_id": job_id},
+            )
+        return _preparation_job_snapshot(job)
+
+    return run_tool(
+        tool="candidate_preparation_status",
+        title="Candidate preparation status",
+        fn=_fn,
+        success_text="Candidate preparation status.",
+    )
+
+
+def candidate_preparation_cancel(job_id: str) -> dict[str, Any]:
+    """Request cancellation of one preparation job.
+
+    Cancellation before the registration phase leaves no registry entry
+    and cleans up any partial clone. Cancellation at or after registration
+    keeps the registered candidate and reports
+    ``cancelled_after_registration``. Cancelling a finished job is a
+    no-op returning its terminal status.
+    """
+
+    def _fn() -> dict[str, Any]:
+        job = _find_candidate_preparation_job(job_id)
+        if job is None:
+            return tool_error(
+                tool="candidate_preparation_cancel",
+                code="JOB_NOT_FOUND",
+                message=f"candidate preparation job {job_id!r} is not tracked",
+                retryable=False,
+                details={"job_id": job_id},
+            )
+        with _PREPARATION_JOBS_LOCK:
+            if job["status"] in {"completed", "failed", "cancelled"}:
+                return _preparation_job_snapshot(job)
+            if job["status"] == "cancelled_after_registration":
+                return _preparation_job_snapshot(job)
+            job["cancel_event"].set()
+            if job.get("phase") == "registering":
+                job["status"] = "cancelled_after_registration"
+                job["cancelled_before_registration"] = False
+            else:
+                job["status"] = "cancelled"
+                job["cancelled_before_registration"] = True
+                job["project_id"] = None
+            return _preparation_job_snapshot(job)
+
+    return run_tool(
+        tool="candidate_preparation_cancel",
+        title="Cancel candidate preparation",
+        fn=_fn,
+        success_text="Candidate preparation cancellation requested.",
     )
 
 
@@ -3081,6 +3392,12 @@ def register_all() -> None:
     register_tool("prepare_candidate_clone")(
         instrumented("prepare_candidate_clone")(prepare_candidate_clone)
     )
+    register_tool("candidate_preparation_status")(
+        instrumented("candidate_preparation_status")(candidate_preparation_status)
+    )
+    register_tool("candidate_preparation_cancel")(
+        instrumented("candidate_preparation_cancel")(candidate_preparation_cancel)
+    )
     register_tool("candidate_adopt")(
         instrumented("candidate_adopt")(candidate_adopt)
     )
@@ -3126,6 +3443,8 @@ __all__ = [
     "supervisor_reconcile_candidate_registry",
     "supervisor_unregister_project",
     "prepare_candidate_clone",
+    "candidate_preparation_status",
+    "candidate_preparation_cancel",
     "candidate_adopt",
     "candidate_reconcile_lineage",
     "candidate_archive_terminal_legacy_handoff",

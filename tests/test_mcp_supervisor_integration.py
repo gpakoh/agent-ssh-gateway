@@ -1662,6 +1662,8 @@ def test_register_all_registers_exactly_expected_tools(monkeypatch):
         "supervisor_reconcile_candidate_registry",
         "supervisor_unregister_project",
         "prepare_candidate_clone",
+        "candidate_preparation_status",
+        "candidate_preparation_cancel",
         "candidate_adopt",
         "candidate_reconcile_lineage",
         "candidate_archive_terminal_legacy_handoff",
