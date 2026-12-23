@@ -1358,6 +1358,45 @@ def test_prepare_candidate_clone_allows_distinct_branches(registry_fixture) -> N
     assert second.project_id in registry
 
 
+def test_prepare_candidate_clone_fails_closed_on_suffixed_lineage_shadow(registry_fixture) -> None:
+    """A manually suffixed clone shadowing the requested lineage must not
+    be silently skipped: it has no managed metadata and no registry
+    entry, so preparing beside it would leave a permanent physical /
+    registered drift (the -wt-1254 incident). Fail closed instead."""
+    from examples.mcp_server import candidate_clone as candidate_clone_module
+
+    workspace, source, config_dir, journal_root, base = registry_fixture
+    project_id = candidate_clone_module._project_id(
+        "source-project", "candidate/shadowed", base
+    )
+    clones_root = workspace / ".mcp-candidate-clones"
+    shadow = clones_root / f"{project_id}-wt-9999"
+    shutil.copytree(source, shadow)
+    _git(shadow, "checkout", "-q", "-B", "candidate/shadowed", base)
+    registry_before = (config_dir / "projects.yaml").read_text(encoding="utf-8")
+    # A new base for the same lineage forces the claimant scan.
+    new_base = _commit(source, "shadowed-new-base")
+
+    with pytest.raises(CandidateCloneError) as exc_info:
+        prepare_candidate_clone(
+            "source-project",
+            "candidate/shadowed",
+            new_base,
+            config_dir=config_dir,
+            journal_root=journal_root,
+        )
+
+    err = exc_info.value
+    # The shadow is not skipped: the scan fails closed on its
+    # non-managed id suffix instead of preparing a second clone beside
+    # the unregistered shadow.
+    assert err.code == "CANDIDATE_LINEAGE_SCAN_FAILED"
+    assert err.retryable is True
+    assert err.message == "candidate lineage entry has a non-managed id suffix"
+    assert (config_dir / "projects.yaml").read_text(encoding="utf-8") == registry_before
+    assert shadow.is_dir()
+
+
 def test_prepare_candidate_clone_denies_candidate_sources(registry_fixture) -> None:
     workspace, _source, config_dir, journal_root, base = registry_fixture
     first = prepare_candidate_clone(
