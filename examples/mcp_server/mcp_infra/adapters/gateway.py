@@ -920,7 +920,7 @@ def _validate_diagnostic_python_code(code: str) -> str | None:
                 # Version probes must root at an imported name, not a bare
                 # expression, so `import os; os.__version__`-style tricks
                 # cannot escape the import allowlist.
-                root = node
+                root: ast.expr = node
                 while isinstance(root, ast.Attribute):
                     root = root.value
                 if not isinstance(root, ast.Name) or root.id not in imported_names:
