@@ -17,9 +17,12 @@ MAX_CLIENT_VISIBLE_TOOL_NAME_BYTES = 128
 MAX_CLIENT_VISIBLE_TOOL_NAMES_BYTES = 16 * 1024
 MAX_REQUIRED_GUARD_TOOL_NAMES = 32
 MAX_CLIENT_TOOLSET_HASH_BYTES = 128
+MAX_CLIENT_VISIBLE_SCHEMAS = 256
+MAX_CLIENT_VISIBLE_SCHEMA_BYTES = 64 * 1024
 
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _TOOLSET_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_NON_CANONICAL_KEYS = {"description", "title", "examples"}
 
 
 @dataclass(frozen=True)
@@ -51,9 +54,7 @@ def _normalize_tool_names(names: list[str], *, max_names: int) -> tuple[str, ...
         if not encoded:
             raise ValueError("tool name must not be empty")
         if len(encoded) > MAX_CLIENT_VISIBLE_TOOL_NAME_BYTES:
-            raise ValueError(
-                f"tool name exceeds {MAX_CLIENT_VISIBLE_TOOL_NAME_BYTES} UTF-8 bytes"
-            )
+            raise ValueError(f"tool name exceeds {MAX_CLIENT_VISIBLE_TOOL_NAME_BYTES} UTF-8 bytes")
         total_bytes += len(encoded)
         if total_bytes > MAX_CLIENT_VISIBLE_TOOL_NAMES_BYTES:
             raise ValueError(
@@ -78,6 +79,254 @@ def normalize_required_guard_tool_names(names: list[str]) -> tuple[str, ...]:
     return _normalize_tool_names(names, max_names=MAX_REQUIRED_GUARD_TOOL_NAMES)
 
 
+def normalize_client_visible_schemas(
+    schemas: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Validate bounded client-reported callable schemas.
+
+    ``None`` means the client reported no schemas (parity stays
+    ``not_supplied``).  Every entry must be a JSON object under a valid tool
+    name, within count/aggregate-size bounds, mirroring the tool-name rules.
+    """
+
+    if schemas is None:
+        return None
+    if not isinstance(schemas, dict):
+        raise ValueError("client_visible_schemas must be an object")
+    if len(schemas) > MAX_CLIENT_VISIBLE_SCHEMAS:
+        raise ValueError(
+            f"client_visible_schemas exceed maximum count {MAX_CLIENT_VISIBLE_SCHEMAS}"
+        )
+    total_bytes = 0
+    normalized: dict[str, dict[str, Any]] = {}
+    for name, schema in schemas.items():
+        if not isinstance(name, str) or _TOOL_NAME_RE.fullmatch(name) is None:
+            raise ValueError(f"invalid tool name: {name!r}")
+        if not isinstance(schema, dict):
+            raise ValueError(f"client_visible_schemas[{name!r}] must be an object")
+        encoded = repr(schema).encode("utf-8")
+        total_bytes += len(encoded)
+        if total_bytes > MAX_CLIENT_VISIBLE_SCHEMA_BYTES:
+            raise ValueError(
+                f"client_visible_schemas exceed {MAX_CLIENT_VISIBLE_SCHEMA_BYTES} aggregate bytes"
+            )
+        normalized[name] = schema
+    return normalized
+
+
+def _canonical_type(spec: Any) -> Any:
+    """Normalize JSON Schema type spellings: ``anyOf``/``oneOf`` of a type
+    plus ``null`` and list-form types all collapse to the same type set."""
+
+    if isinstance(spec, dict):
+        for keyword in ("anyOf", "oneOf"):
+            variants = spec.get(keyword)
+            if isinstance(variants, list) and variants:
+                types: set[str] = set()
+                for variant in variants:
+                    if isinstance(variant, dict) and isinstance(variant.get("type"), str):
+                        types.add(variant["type"])
+                if types:
+                    return sorted(types)
+        if isinstance(spec.get("type"), list):
+            return sorted({t for t in spec["type"] if isinstance(t, str)})
+        if isinstance(spec.get("type"), str):
+            return [spec["type"]]
+    return None
+
+
+def canonical_schema(schema: Any) -> Any:
+    """Reduce a JSON Schema to the parts that define callable behavior.
+
+    Descriptions, titles and examples are prose, not contract: a client
+    rewording a description is not drift.  Property order, ``required``
+    order, enum order and nullable spellings are normalized; property
+    names, types, requiredness, enums and defaults are preserved.
+    """
+
+    if isinstance(schema, dict):
+        if "properties" in schema and isinstance(schema["properties"], dict):
+            return {
+                "type": _canonical_type(schema) or schema.get("type"),
+                "properties": {
+                    name: canonical_schema(spec)
+                    for name, spec in sorted(schema["properties"].items())
+                },
+                "required": sorted({r for r in schema.get("required", []) if isinstance(r, str)}),
+            }
+        # A nullable/union spelling made only of bare type variants is
+        # exactly its type set; keep the remaining keys (default, enum, ...).
+        union_key = next(
+            (k for k in ("anyOf", "oneOf") if isinstance(schema.get(k), list) and schema[k]),
+            None,
+        )
+        if union_key is not None and all(
+            isinstance(v, dict) and set(v) <= {"type", "description", "title"}
+            for v in schema[union_key]
+        ):
+            result = {"type": _canonical_type(schema)}
+            for key in sorted(schema):
+                if key in _NON_CANONICAL_KEYS or key in ("anyOf", "oneOf", "type"):
+                    continue
+                if key == "enum" and isinstance(schema[key], list):
+                    result[key] = sorted(schema[key], key=repr)
+                else:
+                    result[key] = canonical_schema(schema[key])
+            return result
+        result = {}
+        for key in sorted(schema):
+            if key in _NON_CANONICAL_KEYS:
+                continue
+            if key == "enum" and isinstance(schema[key], list):
+                result[key] = sorted(schema[key], key=repr)
+            elif key == "type":
+                result[key] = _canonical_type(schema)
+            else:
+                result[key] = canonical_schema(schema[key])
+        return result
+    if isinstance(schema, list):
+        return [canonical_schema(item) for item in schema]
+    return schema
+
+
+def _schema_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    properties = schema.get("properties")
+    return properties if isinstance(properties, dict) else {}
+
+
+def _schema_required(schema: dict[str, Any]) -> set[str]:
+    required = schema.get("required")
+    return {r for r in required if isinstance(r, str)} if isinstance(required, list) else set()
+
+
+def _spec_enum(spec: Any) -> list[Any] | None:
+    if isinstance(spec, dict) and isinstance(spec.get("enum"), list):
+        return sorted(spec["enum"], key=repr)
+    return None
+
+
+def _drift_entry(
+    tool: str, parameter: str | None, field: str, server: Any, client: Any
+) -> dict[str, Any]:
+    return {
+        "tool": tool,
+        "parameter": parameter,
+        "field": field,
+        "server": server,
+        "client": client,
+    }
+
+
+def diff_client_schemas(
+    server_schemas: dict[str, dict[str, Any]],
+    client_schemas: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Parameter-level diff of server vs client-reported callable schemas.
+
+    Reports, per tool: missing/extra parameters, type, requiredness, enum
+    and default drift.  Purely descriptive: callers render it as diagnostics
+    and never gate registration or mutation on it.
+    """
+
+    drift: list[dict[str, Any]] = []
+    for tool in sorted(server_schemas):
+        server = server_schemas[tool]
+        if tool not in client_schemas:
+            drift.append(_drift_entry(tool, None, "missing_in_client", server, None))
+            continue
+        client = client_schemas[tool]
+        server_props = _schema_properties(server)
+        client_props = _schema_properties(client)
+        for name in sorted(set(server_props) | set(client_props)):
+            if name not in client_props:
+                drift.append(
+                    _drift_entry(tool, name, "missing_in_client", server_props[name], None)
+                )
+                continue
+            if name not in server_props:
+                drift.append(_drift_entry(tool, name, "extra_in_client", None, client_props[name]))
+                continue
+            server_spec = server_props[name]
+            client_spec = client_props[name]
+            if _canonical_type(server_spec) != _canonical_type(client_spec):
+                drift.append(
+                    _drift_entry(
+                        tool,
+                        name,
+                        "type",
+                        _canonical_type(server_spec),
+                        _canonical_type(client_spec),
+                    )
+                )
+            server_required = name in _schema_required(server)
+            client_required = name in _schema_required(client)
+            if server_required != client_required:
+                drift.append(_drift_entry(tool, name, "required", server_required, client_required))
+            if _spec_enum(server_spec) != _spec_enum(client_spec):
+                drift.append(
+                    _drift_entry(
+                        tool, name, "enum", _spec_enum(server_spec), _spec_enum(client_spec)
+                    )
+                )
+            if isinstance(server_spec, dict) and isinstance(client_spec, dict):
+                server_default = server_spec.get("default", _MISSING)
+                client_default = client_spec.get("default", _MISSING)
+                if server_default is _MISSING or client_default is _MISSING:
+                    if server_default is not client_default:
+                        drift.append(
+                            _drift_entry(
+                                tool,
+                                name,
+                                "default",
+                                None if server_default is _MISSING else server_default,
+                                None if client_default is _MISSING else client_default,
+                            )
+                        )
+                elif server_default != client_default:
+                    drift.append(
+                        _drift_entry(tool, name, "default", server_default, client_default)
+                    )
+    return drift
+
+
+class _Missing:
+    pass
+
+
+_MISSING = _Missing()
+
+
+def schema_parity_report(
+    server_schemas: dict[str, dict[str, Any]],
+    client_schemas: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Summarize schema parity for tools the client actually reported.
+
+    ``not_supplied`` when the client sent no schemas at all; ``unknown``
+    when it reported only some tools (omission proves nothing about the
+    rest); ``ok``/``drift`` when every server tool has a client schema.
+    """
+
+    if client_schemas is None:
+        return {"status": "not_supplied", "checked_tools": [], "drift": []}
+    checked = sorted(set(server_schemas) & set(client_schemas))
+    unknown = sorted(set(server_schemas) - set(client_schemas))
+    drift = diff_client_schemas(
+        {name: server_schemas[name] for name in checked},
+        {name: client_schemas[name] for name in checked},
+    )
+    report: dict[str, Any] = {
+        # Drift on a checked tool is already actionable evidence; unknown
+        # only describes the tools not reported at all.
+        "status": "drift" if drift else ("unknown" if unknown else "ok"),
+        "checked_tools": checked,
+        "drift": drift,
+    }
+    if unknown:
+        report["unknown_tools"] = unknown
+    return report
+
+
 def normalize_client_toolset_hash(value: str | None) -> str | None:
     """Bound and validate a client-reported toolset hash.
 
@@ -95,9 +344,7 @@ def normalize_client_toolset_hash(value: str | None) -> str | None:
     if len(value.encode("utf-8")) > MAX_CLIENT_TOOLSET_HASH_BYTES:
         raise ValueError("client catalog toolset hash exceeds size limit")
     if _TOOLSET_HASH_RE.fullmatch(value) is None:
-        raise ValueError(
-            "client catalog toolset hash must match sha256:<64 lowercase hex>"
-        )
+        raise ValueError("client catalog toolset hash must match sha256:<64 lowercase hex>")
     return value
 
 
@@ -106,6 +353,7 @@ def build_catalog_refresh_contract(
     server_toolset_hash: str | None,
     client_catalog_toolset_hash: str | None,
     session_bound_reported_mismatch: bool = False,
+    session_bound_reported_schema_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Type a client catalog against the live server surface.
 
@@ -133,10 +381,18 @@ def build_catalog_refresh_contract(
     # supply its own catalog's historical hash.  That is a reason to request
     # a client tools/list refresh, never proof of stale auth or a server-side
     # mutation precondition.  Preserve "unproven" hash state in that case.
-    refresh_required = stale or bool(session_bound_reported_mismatch)
+    refresh_required = (
+        stale
+        or bool(session_bound_reported_mismatch)
+        or bool(session_bound_reported_schema_mismatch)
+    )
     refresh_reason = (
-        "toolset_hash_mismatch" if stale
-        else "session_bound_reported_name_mismatch" if session_bound_reported_mismatch
+        "toolset_hash_mismatch"
+        if stale
+        else "session_bound_reported_name_mismatch"
+        if session_bound_reported_mismatch
+        else "session_bound_reported_schema_mismatch"
+        if session_bound_reported_schema_mismatch
         else None
     )
 
