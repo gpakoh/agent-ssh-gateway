@@ -1,9 +1,9 @@
 {
   "mode": "mcp_client",
   "safe_mode": true,
-  "expected_safe_count": 101,
+  "expected_safe_count": 103,
   "expected_blocked_count": 41,
-  "expected_mcp_client_full_count": 140,
+  "expected_mcp_client_full_count": 142,
   "must_include": [
     "docker_network_ls",
     "docker_network_inspect",
@@ -29,7 +29,9 @@
     "list_ssh_targets",
     "project_release_guide",
     "service_http_probe",
-    "service_tcp_probe"
+    "service_tcp_probe",
+    "probe_http",
+    "probe_tcp"
   ],
   "must_exclude": [
     "docker_compose_up",

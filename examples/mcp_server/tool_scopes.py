@@ -64,6 +64,8 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "health": ["mcp:read"],
     "service_http_probe": ["mcp:read"],
     "service_tcp_probe": ["mcp:read"],
+    "probe_http": ["mcp:read"],
+    "probe_tcp": ["mcp:read"],
     "tools_manifest": ["mcp:read"],
     "gateway_catalog": ["mcp:read"],
     "gateway_skill": ["mcp:read"],
