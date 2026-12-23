@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -12,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from fleet.docker_client import (
+    CLASSIFIER_MAX_PROMPT_BYTES,
+    CLASSIFIER_MAX_TIMEOUT_S,
+    CLASSIFIER_MODEL,
     COMPOSE_FILE_RE,
     CONTAINER_NAME_RE,
     MAX_OUTPUT_BYTES,
@@ -1236,3 +1240,191 @@ def test_direct_compose_does_not_change_host_buildx_environment(tmp_path, monkey
     assert _client()._compose_base_argv(str(tmp_path)) == [
         "/usr/bin/docker", "compose", "--project-directory", str(tmp_path)
     ]
+
+
+# ── Bounded UTF-8 classifier exec (#672) ──
+
+GOOD_SHA = "0123456789abcdef0123456789abcdef01234567"
+CYRILLIC_PROMPT = "Классифицируй: исправление бага\nстрока два"
+
+
+def test_classifier_constants():
+    assert CLASSIFIER_MODEL == "ollama-gen/gemma4:26b"
+    assert CLASSIFIER_MAX_PROMPT_BYTES == 4096
+    assert CLASSIFIER_MAX_TIMEOUT_S == 30
+
+
+def test_classifier_build_argv_is_fixed():
+    c = _client()
+    assert c._classifier_build_argv("ollama-host") == [
+        "/usr/bin/docker", "exec", "-i", "ollama-host",
+        "ollama", "run", "ollama-gen/gemma4:26b",
+    ]
+
+
+@pytest.mark.parametrize("sha", ["", "abc", "0" * 39, "0" * 41, "g" * 40, "A" * 40, None, 123])
+def test_classifier_validate_sha_rejects(sha):
+    c = _client()
+    with pytest.raises(ValueError, match="candidate SHA"):
+        c._validate_classifier_sha(sha)
+
+
+def test_classifier_validate_sha_accepts_exact_40_hex():
+    c = _client()
+    assert c._validate_classifier_sha(GOOD_SHA) == GOOD_SHA
+
+
+@pytest.mark.asyncio
+async def test_classifier_exec_passes_cyrillic_prompt_via_stdin(monkeypatch):
+    c = _client()
+    captured = {}
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        captured["argv"] = argv
+        captured["timeout"] = timeout
+        captured["stdin"] = stdin
+        return RunResult(stdout="label: bug\n", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    result = await c.exec_classifier(
+        "ollama-host", prompt=CYRILLIC_PROMPT, candidate_sha=GOOD_SHA, timeout=10
+    )
+    assert result.stdout == "label: bug\n"
+    assert captured["argv"] == [
+        "/usr/bin/docker", "exec", "-i", "ollama-host",
+        "ollama", "run", "ollama-gen/gemma4:26b",
+    ]
+    assert captured["stdin"] == CYRILLIC_PROMPT.encode("utf-8")
+    assert captured["timeout"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_classifier_exec_prompt_at_byte_cap_allowed(monkeypatch):
+    c = _client()
+    captured = {}
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        captured["stdin"] = stdin
+        return RunResult(stdout="", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    await c.exec_classifier(
+        "ollama-host", prompt="Ж" * 2048, candidate_sha=GOOD_SHA
+    )
+    assert len(captured["stdin"]) == 4096
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "",
+        "Ж" * 2049,  # 4098 bytes
+        "x" * 4097,
+        None,
+        123,
+        "prompt\x00with-nul",
+        "prompt\x01with-control",
+        "prompt\x7fwith-del",
+    ],
+)
+@pytest.mark.asyncio
+async def test_classifier_exec_rejects_bad_prompt(monkeypatch, prompt):
+    c = _client()
+    dispatched = []
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        dispatched.append(argv)
+        return RunResult(stdout="", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    with pytest.raises(ValueError):
+        await c.exec_classifier("ollama-host", prompt=prompt, candidate_sha=GOOD_SHA)
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 31, 300, 10.5, "10", True, None])
+@pytest.mark.asyncio
+async def test_classifier_exec_rejects_bad_timeout(monkeypatch, timeout):
+    c = _client()
+    dispatched = []
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        dispatched.append(argv)
+        return RunResult(stdout="", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    with pytest.raises(ValueError, match="timeout"):
+        await c.exec_classifier(
+            "ollama-host", prompt="ok", candidate_sha=GOOD_SHA, timeout=timeout
+        )
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("sha", ["", "abc", "0" * 39, "g" * 40, "A" * 40, None])
+@pytest.mark.asyncio
+async def test_classifier_exec_rejects_bad_sha_before_dispatch(monkeypatch, sha):
+    c = _client()
+    dispatched = []
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        dispatched.append(argv)
+        return RunResult(stdout="", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    with pytest.raises(ValueError, match="candidate SHA"):
+        await c.exec_classifier("ollama-host", prompt="ok", candidate_sha=sha)
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_classifier_exec_rejects_bad_container_before_dispatch(monkeypatch):
+    c = _client()
+    dispatched = []
+
+    async def fake_run(argv, timeout=30.0, env=None, stdin=None):
+        dispatched.append(argv)
+        return RunResult(stdout="", stderr="", exit_code=0)
+
+    monkeypatch.setattr(c, "_run_with_result", fake_run)
+    with pytest.raises(ValueError, match="Invalid container name"):
+        await c.exec_classifier("bad;name", prompt="ok", candidate_sha=GOOD_SHA)
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_classifier_exec_rejects_arbitrary_model_kwarg(monkeypatch):
+    c = _client()
+    with pytest.raises(TypeError):
+        await c.exec_classifier(
+            "ollama-host", prompt="ok", candidate_sha=GOOD_SHA, model="evil:latest"
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_with_result_writes_stdin(monkeypatch):
+    """_run_with_result must feed stdin bytes to the child process."""
+    c = _client()
+    captured = {}
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self, input=None):
+            captured["input"] = input
+            return b"done", b""
+
+        async def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    async def fake_create(*argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
+    result = await c._run_with_result(["/bin/true"], stdin=b"hello\xc2\xab")
+    assert captured["kwargs"]["stdin"] is asyncio.subprocess.PIPE
+    assert captured["input"] == b"hello\xc2\xab"
+    assert result.stdout == "done"

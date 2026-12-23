@@ -14,11 +14,26 @@ import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 DOCKER_BIN = "/usr/bin/docker"
 SUBPROCESS_TIMEOUT = 30.0
 MAX_OUTPUT_BYTES = 50 * 1024
+
+# Bounded UTF-8 classifier (#672): the only non-ASCII input path. The
+# executable and model are pinned constants -- callers supply only a prompt
+# (UTF-8, byte-capped, delivered via stdin, never argv) and an exact
+# candidate SHA. Provider policy is local Ollama only; no URL, secret, or
+# write flag can be smuggled through the prompt.
+CLASSIFIER_MODEL = "ollama-gen/gemma4:26b"
+CLASSIFIER_MAX_PROMPT_BYTES = 4096
+CLASSIFIER_MAX_TIMEOUT_S = 30
+CLASSIFIER_MIN_TIMEOUT_S = 1
+CLASSIFIER_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_CLASSIFIER_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_CLASSIFIER_WRITE_FLAGS = frozenset(
+    {"--save", "--store", "--output", "--out", "--file", "--format"}
+)
 
 
 class DockerCommandTimeout(RuntimeError):
@@ -277,16 +292,18 @@ class DockerClient:
         argv: list[str],
         timeout: float = SUBPROCESS_TIMEOUT,
         env: dict[str, str] | None = None,
+        stdin: bytes | None = None,
     ) -> RunResult:
         proc = await asyncio.create_subprocess_exec(
             *argv,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
         try:
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(),
+                proc.communicate(input=stdin),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -2208,6 +2225,83 @@ exec(compile(raw, path, "exec"), {"__name__": "__main__", "__file__": path, "__p
         timeout = max(1, min(timeout, 300))
         argv = [DOCKER_BIN, "exec", container] + command
         return await self._run_with_result(argv, timeout=float(timeout))
+
+    # ── Bounded UTF-8 classifier (#672) ────────────────────────────
+
+    @staticmethod
+    def _classifier_build_argv(container: str) -> list[str]:
+        """Fixed classifier argv: prompt never appears here (stdin only)."""
+        return [
+            DOCKER_BIN, "exec", "-i", container,
+            "ollama", "run", CLASSIFIER_MODEL,
+        ]
+
+    @staticmethod
+    def _validate_classifier_sha(candidate_sha: Any) -> str:
+        if not isinstance(candidate_sha, str) or not CLASSIFIER_SHA_RE.fullmatch(
+            candidate_sha
+        ):
+            raise ValueError("candidate SHA must be an exact 40-hex commit SHA")
+        return candidate_sha
+
+    @staticmethod
+    def _validate_classifier_prompt(prompt: Any) -> bytes:
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError("prompt must be a non-empty string")
+        # Newlines/tabs are legitimate prompt text (delivered on stdin, not
+        # argv); only other control characters and DEL are denied.
+        if any((ord(ch) < 0x20 and ch not in "\n\t") or ord(ch) == 0x7F for ch in prompt):
+            raise ValueError("prompt contains control characters")
+        if _CLASSIFIER_URL_RE.search(prompt):
+            raise ValueError("prompt must not contain a URL")
+        tokens = prompt.replace("\n", " ").split()
+        if any(tok in _CLASSIFIER_WRITE_FLAGS for tok in tokens):
+            raise ValueError("prompt must not contain a write flag")
+        encoded = prompt.encode("utf-8")
+        if len(encoded) > CLASSIFIER_MAX_PROMPT_BYTES:
+            raise ValueError(
+                f"prompt exceeds {CLASSIFIER_MAX_PROMPT_BYTES} UTF-8 bytes"
+            )
+        return encoded
+
+    @staticmethod
+    def _validate_classifier_timeout(timeout: Any) -> int:
+        if isinstance(timeout, bool) or not isinstance(timeout, int):
+            raise ValueError(
+                f"classifier timeout must be an integer between "
+                f"{CLASSIFIER_MIN_TIMEOUT_S} and {CLASSIFIER_MAX_TIMEOUT_S}"
+            )
+        if not CLASSIFIER_MIN_TIMEOUT_S <= timeout <= CLASSIFIER_MAX_TIMEOUT_S:
+            raise ValueError(
+                f"classifier timeout must be between "
+                f"{CLASSIFIER_MIN_TIMEOUT_S} and {CLASSIFIER_MAX_TIMEOUT_S}"
+            )
+        return timeout
+
+    async def exec_classifier(
+        self,
+        container: str,
+        *,
+        prompt: Any,
+        candidate_sha: Any,
+        timeout: int = CLASSIFIER_MAX_TIMEOUT_S,
+    ) -> RunResult:
+        """Run the pinned Ollama classifier with a UTF-8 prompt on stdin.
+
+        Fail-closed: container, exact candidate SHA, prompt bytes and timeout
+        are all validated before any subprocess is spawned. The prompt is
+        never placed in argv, so the non-ASCII/non-printable argv rejection
+        in ``_validate_exec_argv`` is neither weakened nor bypassed.
+        """
+        self._validate_container_name(container)
+        self._validate_classifier_sha(candidate_sha)
+        prompt_bytes = self._validate_classifier_prompt(prompt)
+        timeout = self._validate_classifier_timeout(timeout)
+        return await self._run_with_result(
+            self._classifier_build_argv(container),
+            timeout=float(timeout),
+            stdin=prompt_bytes,
+        )
 
     async def run(
         self,
