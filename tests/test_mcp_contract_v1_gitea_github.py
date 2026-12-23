@@ -384,12 +384,18 @@ class TestGitHubToolsContractV1:
         assert "email" not in json.dumps(result)
 
     @pytest.mark.asyncio
-    async def test_github_get_repo_missing_token_is_contract_v1_error(self, monkeypatch):
+    async def test_github_get_repo_missing_token_uses_anonymous_client(self, monkeypatch):
+        # #1060: public GitHub reads work unauthenticated, so a missing
+        # GITHUB_TOKEN must no longer fail closed with DEPENDENCY_MISSING.
+        methods = {"get_repo": AsyncMock(return_value=dict(GITHUB_REPO_PAYLOAD))}
+        monkeypatch.setattr(
+            mcp_server_mod, "GitHubClient", lambda token: _FakeRemoteClient(methods)
+        )
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
 
         result = await mcp_server_mod.github_get_repo("gpakoh", "web-ssh-gateway")
-        _assert_envelope(result, ok=False)
-        assert result["error"]["code"] == "DEPENDENCY_MISSING"
+        _assert_envelope(result)
+        assert result["result"]["owner"] == {"login": "gpakoh"}
 
     @pytest.mark.asyncio
     async def test_github_list_pull_requests_returns_structured_result(self, monkeypatch):

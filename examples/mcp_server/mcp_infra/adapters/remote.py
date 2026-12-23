@@ -44,6 +44,7 @@ from examples.mcp_client_remote.fleet.gitea_client import (
     validate_artifact_expires_at,
 )
 from examples.mcp_client_remote.fleet.github_client import (
+    GitHubAuthError,
     normalize_list_response,
 )
 from examples.mcp_client_remote.fleet.shared import (
@@ -186,9 +187,20 @@ def _remote_api_error(tool: str, source: str, exc: Exception) -> dict[str, Any]:
     """
     if isinstance(exc, ValueError):
         return tool_error(tool=tool, code="INVALID_INPUT", message=str(exc), source=source)
+    if isinstance(exc, GitHubAuthError):
+        # Bad/expired token (or a private repo after the anonymous retry
+        # failed). Not retryable: retrying with the same token loops.
+        return tool_error(tool=tool, code="AUTH_ERROR", message=str(exc), source=source)
     if isinstance(exc, PermissionError):
         return tool_error(tool=tool, code="AUTH_ERROR", message=str(exc), source=source)
     if isinstance(exc, httpx.HTTPStatusError):
+        if source == "github" and exc.response.status_code == 404:
+            return tool_error(
+                tool=tool,
+                code="NOT_FOUND",
+                message=str(exc),
+                source=source,
+            )
         if exc.response.status_code == 429:
             # A mutation may make a GET during reconciliation, so the HTTP
             # method alone is not evidence that replaying the MCP tool is safe.
@@ -9814,14 +9826,9 @@ async def _gitea_push_verified_commit_impl(
 
 async def github_get_repo(owner: str, repo: str) -> dict[str, Any]:
     """Get GitHub repository metadata (login, visibility, default branch, permissions, counters, topics)."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_get_repo",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    # Token is optional: GitHubClient falls back to unauthenticated
+    # public reads when it is absent or rejected with 401 (#1060).
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
             data = await client.get_repo(owner, repo)
@@ -9832,14 +9839,7 @@ async def github_get_repo(owner: str, repo: str) -> dict[str, Any]:
 
 async def github_list_branches(owner: str, repo: str, per_page: int = 30) -> dict[str, Any]:
     """List branches in a GitHub repository."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_list_branches",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
@@ -9857,14 +9857,7 @@ async def github_list_commits(
     owner: str, repo: str, sha: str | None = None, per_page: int = 30
 ) -> dict[str, Any]:
     """List commits in a GitHub repository."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_list_commits",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
@@ -9883,14 +9876,7 @@ async def github_get_file(
 ) -> dict[str, Any]:
     """Get a file or directory from a GitHub repository. Omit path (or
     pass "") to list the repository root."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_get_file",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
             data = await client.get_file(owner, repo, path, branch=branch)
@@ -9903,14 +9889,7 @@ async def github_list_issues(
     owner: str, repo: str, state: str = "open", per_page: int = 30
 ) -> dict[str, Any]:
     """List issues in a GitHub repository. State: open, closed, all."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_list_issues",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
@@ -9926,14 +9905,7 @@ async def github_list_issues(
 
 async def github_get_issue(owner: str, repo: str, issue_number: int) -> dict[str, Any]:
     """Get details of a specific GitHub issue by number."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_get_issue",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
             raw = await client.get_issue(owner, repo, issue_number)
@@ -9947,14 +9919,7 @@ async def github_list_pull_requests(
     owner: str, repo: str, state: str = "open", per_page: int = 30
 ) -> dict[str, Any]:
     """List pull requests in a GitHub repository. State: open, closed, all."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_list_pull_requests",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
@@ -9970,14 +9935,7 @@ async def github_list_pull_requests(
 
 async def github_get_pull_request(owner: str, repo: str, pull_number: int) -> dict[str, Any]:
     """Get details of a specific GitHub pull request by number."""
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="github_get_pull_request",
-            code="DEPENDENCY_MISSING",
-            message="GITHUB_TOKEN not configured",
-            source="github",
-        )
+    token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
             raw = await client.get_pull_request(owner, repo, pull_number)

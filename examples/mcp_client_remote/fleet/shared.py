@@ -382,8 +382,12 @@ def remote_api_error(tool: str, source: str, exc: Exception) -> dict[str, Any]:
     if isinstance(exc, ValueError):
         return tool_error(tool, "INVALID_INPUT", str(exc), source=source)
     if isinstance(exc, PermissionError):
+        # GitHubAuthError (subclass) lands here too: bad token or a
+        # private repo after the anonymous retry failed (#1060).
         return tool_error(tool, "AUTH_ERROR", str(exc), source=source)
     if isinstance(exc, httpx.HTTPStatusError):
+        if source == "github" and exc.response.status_code == 404:
+            return tool_error(tool, "NOT_FOUND", str(exc), source=source)
         return tool_error(tool, "REMOTE_API_ERROR", str(exc), source=source)
     if isinstance(exc, httpx.TransportError):
         return tool_error(tool, "REMOTE_UNAVAILABLE", str(exc), retryable=True, source=source)
