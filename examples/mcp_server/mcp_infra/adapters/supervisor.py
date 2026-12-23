@@ -27,6 +27,7 @@ from examples.mcp_server.agent_sources import (
     cleanup_remote_resolution_scope,
 )
 from examples.mcp_server.candidate_clone import CandidateCloneError, validate_equivalent_merge
+from examples.mcp_server.candidate_clone import _validate_branch as _validate_candidate_branch
 from examples.mcp_server.candidate_clone import (
     abort_legacy_prepared_cleanup as _abort_legacy_prepared_cleanup,
 )
@@ -34,6 +35,12 @@ from examples.mcp_server.candidate_clone import adopt_candidate_lineage as _adop
 from examples.mcp_server.candidate_clone import candidate_cleanup as _candidate_cleanup
 from examples.mcp_server.candidate_clone import (
     prepare_candidate_clone as _prepare_candidate_clone,
+)
+from examples.mcp_server.candidate_clone import (
+    reconcile_candidate_lineage as _reconcile_candidate_lineage,
+)
+from examples.mcp_server.candidate_clone import (
+    summarize_candidate_lineage_for_reconcile as _summarize_candidate_lineage_for_reconcile,
 )
 from examples.mcp_server.candidate_file_discard import (
     discard_untracked_candidate_file as _discard_untracked_candidate_file,
@@ -1143,6 +1150,197 @@ async def candidate_adopt(
         title="Candidate adopt",
         fn=_run,
         success_text="Adopted candidate lineage.",
+    )
+
+
+async def candidate_reconcile_lineage(
+    project_id: str,
+    expected_head_sha: str,
+    expected_branch: str,
+    expected_source_project: str,
+) -> dict[str, Any]:
+    """Reconcile stale mutable v1 candidate lineage after exact identity proof."""
+
+    async def _run() -> dict[str, Any]:
+        # Validate and canonicalize caller-controlled values before they can
+        # enter the required audit record or filesystem lookup paths.
+        if (
+            not isinstance(project_id, str)
+            or len(project_id) > 128
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", project_id) is None
+        ):
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message="Candidate project id has an invalid format.",
+                retryable=False,
+            )
+        if (
+            not isinstance(expected_head_sha, str)
+            or len(expected_head_sha) > 42
+            or re.fullmatch(r"[0-9a-fA-F]{40}", expected_head_sha.strip()) is None
+        ):
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message="Expected head must be a full commit SHA.",
+                retryable=False,
+            )
+        validated_head_sha = expected_head_sha.strip().lower()
+        if not isinstance(expected_branch, str) or len(expected_branch) > 161:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message="Expected branch must be a bounded string.",
+                retryable=False,
+            )
+        try:
+            validated_branch = _validate_candidate_branch(expected_branch)
+        except CandidateCloneError as exc:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message=exc.message,
+                retryable=False,
+            )
+        if (
+            not isinstance(expected_source_project, str)
+            or len(expected_source_project) > 130
+            or not expected_source_project.strip()
+            or len(expected_source_project.strip()) > 128
+        ):
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message="Expected source project must be a bounded non-empty string.",
+                retryable=False,
+            )
+        try:
+            source_project, source_root = _resolve_project(expected_source_project.strip())
+            config_dir = _resolve_registry_config_dir()
+            journal_root = _journal_root_for_project("workspace-registry", config_dir)
+        except _ProjectResolutionError:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="PROJECT_NOT_FOUND",
+                message="Source project is not registered or its root is unavailable.",
+                retryable=False,
+            )
+        except ValueError:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="INVALID_INPUT",
+                message="Workspace registry control plane is misconfigured.",
+                retryable=False,
+            )
+
+        correlation_id = uuid.uuid4().hex
+        try:
+            prior_summary = await asyncio.to_thread(
+                _summarize_candidate_lineage_for_reconcile,
+                project_id,
+                config_dir=config_dir,
+                expected_source_project=source_project,
+            )
+        except CandidateCloneError as exc:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+                details=exc.details,
+            )
+
+        audit_metadata = {
+            "project_id": project_id,
+            "expected_head_sha": validated_head_sha,
+            "expected_branch": validated_branch,
+            "expected_source_project": source_project,
+            "correlation_id": correlation_id,
+            "prior_metadata_summary": prior_summary,
+        }
+        try:
+            server_attr("get_audit_logger")().append_required(
+                McpAuditEvent(
+                    event_type="mcp.candidate_lineage_reconcile_intent",
+                    tool="candidate_reconcile_lineage",
+                    action="candidate_reconcile_lineage",
+                    decision="allow",
+                    reason="guarded candidate lineage reconciliation",
+                    metadata=audit_metadata,
+                )
+            )
+        except AuditWriteError:
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code="AUDIT_UNAVAILABLE",
+                message="audit log unavailable; candidate lineage reconciliation refused",
+                retryable=True,
+            )
+
+        def _reference_guard() -> None:
+            # Metadata-only reconciliation: prove clean exact identity under lock,
+            # but do not remove/move candidate files or Git refs.
+            return None
+
+        try:
+            receipt = await asyncio.to_thread(
+                _reconcile_candidate_lineage,
+                project_id,
+                validated_head_sha,
+                validated_branch,
+                source_project,
+                config_dir=config_dir,
+                journal_root=journal_root,
+                reference_guard=_reference_guard,
+            )
+        except CandidateCloneError as exc:
+            try:
+                server_attr("get_audit_logger")().append(
+                    McpAuditEvent(
+                        event_type="mcp.candidate_lineage_reconcile_failure",
+                        tool="candidate_reconcile_lineage",
+                        action="candidate_reconcile_lineage",
+                        decision="deny",
+                        reason=exc.code,
+                        metadata={**audit_metadata, "error_code": exc.code},
+                    )
+                )
+            except Exception:
+                pass
+            return tool_error(
+                tool="candidate_reconcile_lineage",
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.retryable,
+                details=exc.details,
+            )
+
+        result = receipt.as_dict()
+        try:
+            server_attr("get_audit_logger")().append(
+                McpAuditEvent(
+                    event_type="mcp.candidate_lineage_reconcile_success",
+                    tool="candidate_reconcile_lineage",
+                    action="candidate_reconcile_lineage",
+                    decision="allow",
+                    reason="guarded candidate lineage reconciliation completed",
+                    metadata={**audit_metadata, "result": result},
+                )
+            )
+        except Exception:
+            pass
+        return tool_success(
+            tool="candidate_reconcile_lineage",
+            result=result,
+            success_text="Reconciled candidate lineage.",
+        )
+
+    return await run_tool_async(
+        tool="candidate_reconcile_lineage",
+        title="Candidate reconcile lineage",
+        fn=_run,
+        success_text="Reconciled candidate lineage.",
     )
 
 
@@ -2886,6 +3084,9 @@ def register_all() -> None:
     register_tool("candidate_adopt")(
         instrumented("candidate_adopt")(candidate_adopt)
     )
+    register_tool("candidate_reconcile_lineage")(
+        instrumented("candidate_reconcile_lineage")(candidate_reconcile_lineage)
+    )
     register_tool("candidate_archive_terminal_legacy_handoff")(
         instrumented("candidate_archive_terminal_legacy_handoff")(
             candidate_archive_terminal_legacy_handoff
@@ -2926,6 +3127,7 @@ __all__ = [
     "supervisor_unregister_project",
     "prepare_candidate_clone",
     "candidate_adopt",
+    "candidate_reconcile_lineage",
     "candidate_archive_terminal_legacy_handoff",
     "candidate_cleanup",
     "candidate_discard_untracked_file",

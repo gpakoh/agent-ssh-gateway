@@ -110,6 +110,16 @@ def test_candidate_adopt_requires_repo_and_admin_scope():
     assert has_required_scope(["mcp:repo", "mcp:admin"], "candidate_adopt")
 
 
+def test_candidate_reconcile_lineage_requires_repo_and_admin_scope():
+    from examples.mcp_server.tool_scopes import get_required_scopes, has_required_scope
+
+    name = "candidate_reconcile_lineage"
+    assert get_required_scopes(name) == ["mcp:repo", "mcp:admin"]
+    assert not has_required_scope(["mcp:repo"], name)
+    assert not has_required_scope(["mcp:admin"], name)
+    assert has_required_scope(["mcp:repo", "mcp:admin"], name)
+
+
 @pytest.mark.parametrize("name", ["candidate_cleanup", "candidate_discard_untracked_file", "candidate_discard_untracked_files", "candidate_preserve_delivery_plan"])
 def test_candidate_cleanup_requires_repo_and_admin_scope(name):
     from examples.mcp_server.tool_scopes import get_required_scopes, has_required_scope

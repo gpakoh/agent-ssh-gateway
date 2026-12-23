@@ -402,6 +402,7 @@ TOOL_NAMES_BY_MODE["mcp_client_write"] = (
     "supervisor_unregister_project",
     "prepare_candidate_clone",
     "candidate_adopt",
+    "candidate_reconcile_lineage",
     "candidate_cleanup",
     "candidate_archive_terminal_legacy_handoff",
     "candidate_discard_untracked_file",

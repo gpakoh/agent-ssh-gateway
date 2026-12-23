@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from examples.mcp_server.candidate_clone import CandidateCloneError
 from examples.mcp_server.mcp_infra.adapters import remote, supervisor
 from examples.mcp_server.supervisor_integration import RecoveryResult
 
@@ -1638,7 +1639,7 @@ def test_verifier_retention_adapter_resolves_server_roots(project, immediate_run
     assert missing["error"]["code"] == "PROJECT_NOT_FOUND" and len(calls) == 1
 
 
-def test_register_all_registers_exactly_sixteen_tools(monkeypatch):
+def test_register_all_registers_exactly_expected_tools(monkeypatch):
     registered: list[str] = []
 
     def _register(name):
@@ -1662,6 +1663,7 @@ def test_register_all_registers_exactly_sixteen_tools(monkeypatch):
         "supervisor_unregister_project",
         "prepare_candidate_clone",
         "candidate_adopt",
+        "candidate_reconcile_lineage",
         "candidate_archive_terminal_legacy_handoff",
         "candidate_cleanup",
         "candidate_discard_untracked_file",
@@ -1930,3 +1932,155 @@ async def test_candidate_single_file_preserves_only_exact_active_delivery_pr(
         assert not audit.success
         if fault not in {"late-pr", "late-fleet", "audit"}:
             assert not audit.required
+class _ReconcileReceipt:
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "project_id": "candidate-demo",
+            "source_project": "demo",
+            "branch": "candidate/demo",
+            "head": "a" * 40,
+            "already_reconciled": False,
+            "reconciled_from_metadata_version": 1,
+            "conflicting_metadata_keys": ["branch", "head"],
+        }
+
+
+async def test_candidate_reconcile_lineage_writes_intent_audit_before_mutation(
+    tmp_path, immediate_run_tool_async, monkeypatch
+):
+    audit = _AuditLogger()
+    _configure_cleanup_adapter(
+        tmp_path,
+        monkeypatch,
+        client=_PullClient({}),
+        audit=audit,
+        guard_calls=[],
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        supervisor,
+        "_summarize_candidate_lineage_for_reconcile",
+        lambda *a, **k: {"metadata_present": True, "metadata_version": 1, "branch": "old", "head": "b" * 40},
+    )
+
+    def _reconcile(*args, **kwargs):
+        calls.append("mutate")
+        return _ReconcileReceipt()
+
+    monkeypatch.setattr(supervisor, "_reconcile_candidate_lineage", _reconcile)
+
+    result = await supervisor.candidate_reconcile_lineage(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+    )
+
+    assert result["ok"] is True
+    assert calls == ["mutate"]
+    assert len(audit.required) == 1
+    event = audit.required[0]
+    assert event.event_type == "mcp.candidate_lineage_reconcile_intent"
+    assert event.metadata["project_id"] == "candidate-demo"
+    assert event.metadata["expected_head_sha"] == "a" * 40
+    assert event.metadata["expected_branch"] == "candidate/demo"
+    assert event.metadata["prior_metadata_summary"]["metadata_version"] == 1
+    assert str(tmp_path) not in str(event.metadata)
+    assert audit.success[-1].event_type == "mcp.candidate_lineage_reconcile_success"
+
+
+async def test_candidate_reconcile_lineage_refuses_when_audit_unavailable(
+    tmp_path, immediate_run_tool_async, monkeypatch
+):
+    audit = _AuditLogger()
+    def _boom(_event):
+        from examples.mcp_server.mcp_audit import AuditWriteError
+        raise AuditWriteError('disk full')
+    audit.append_required = _boom
+    _configure_cleanup_adapter(
+        tmp_path,
+        monkeypatch,
+        client=_PullClient({}),
+        audit=audit,
+        guard_calls=[],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_summarize_candidate_lineage_for_reconcile",
+        lambda *a, **k: {"metadata_present": True, "metadata_version": 1},
+    )
+    called = False
+
+    def _reconcile(*args, **kwargs):
+        nonlocal called
+        called = True
+        return _ReconcileReceipt()
+
+    monkeypatch.setattr(supervisor, "_reconcile_candidate_lineage", _reconcile)
+
+    result = await supervisor.candidate_reconcile_lineage(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "AUDIT_UNAVAILABLE"
+    assert called is False
+    assert audit.success == []
+
+
+async def test_candidate_reconcile_lineage_returns_core_conflict_without_mutation_side_effects(
+    tmp_path, immediate_run_tool_async, monkeypatch
+):
+    audit = _AuditLogger()
+    _configure_cleanup_adapter(
+        tmp_path,
+        monkeypatch,
+        client=_PullClient({}),
+        audit=audit,
+        guard_calls=[],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_summarize_candidate_lineage_for_reconcile",
+        lambda *a, **k: {"metadata_present": True, "metadata_version": 1},
+    )
+
+    def _reconcile(*args, **kwargs):
+        raise CandidateCloneError(
+            "WORKSPACE_CONTENDED",
+            "candidate clone metadata conflicts with proven identity",
+            details={"conflicting_metadata_keys": ["project_id"], "metadata_version": 1},
+        )
+
+    monkeypatch.setattr(supervisor, "_reconcile_candidate_lineage", _reconcile)
+
+    result = await supervisor.candidate_reconcile_lineage(
+        "candidate-demo", "a" * 40, "candidate/demo", "demo",
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "WORKSPACE_CONTENDED"
+    assert result["error"]["details"]["conflicting_metadata_keys"] == ["project_id"]
+    assert len(audit.required) == 1
+    assert audit.success[-1].event_type == "mcp.candidate_lineage_reconcile_failure"
+
+async def test_candidate_reconcile_lineage_rejects_unbounded_inputs_before_audit(
+    tmp_path, immediate_run_tool_async, monkeypatch
+):
+    audit = _AuditLogger()
+    _configure_cleanup_adapter(
+        tmp_path,
+        monkeypatch,
+        client=_PullClient({}),
+        audit=audit,
+        guard_calls=[],
+    )
+
+    result = await supervisor.candidate_reconcile_lineage(
+        "candidate-demo",
+        "a" * 40,
+        "b" * 162,
+        "demo",
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert audit.required == []
+    assert audit.success == []

@@ -149,6 +149,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "supervisor_unregister_project": ["mcp:admin"],
     "prepare_candidate_clone": ["mcp:repo", "mcp:admin"],
     "candidate_adopt": ["mcp:repo", "mcp:admin"],
+    "candidate_reconcile_lineage": ["mcp:repo", "mcp:admin"],
     "candidate_cleanup": ["mcp:repo", "mcp:admin"],
     "candidate_archive_terminal_legacy_handoff": ["mcp:admin"],
     "candidate_discard_untracked_file": ["mcp:repo", "mcp:admin"],

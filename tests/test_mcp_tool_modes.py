@@ -244,6 +244,19 @@ class TestChatGPTSafeMode:
         monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
         assert should_register_tool(name)
 
+    def test_candidate_reconcile_lineage_write_mode_only_and_admin_repo_scoped(self, monkeypatch: pytest.MonkeyPatch):
+        name = "candidate_reconcile_lineage"
+        assert name in TOOL_NAMES_BY_MODE["mcp_client_write"]
+        assert name not in TOOL_NAMES_BY_MODE["mcp_client"]
+        assert name not in get_mcp_client_safe_tools()
+        assert get_required_scopes(name) == ["mcp:repo", "mcp:admin"]
+        for mode, names in TOOL_NAMES_BY_MODE.items():
+            if mode == "mcp_client_write":
+                continue
+            assert name not in names, mode
+        monkeypatch.setenv("MCP_GATEWAY_TOOL_MODE", "mcp_client_write")
+        assert should_register_tool(name)
+
     def test_legacy_cleanup_abort_admin_only_and_write_mode(self, monkeypatch: pytest.MonkeyPatch):
         name = "candidate_cleanup_abort_legacy_prepared"
         assert name in TOOL_NAMES_BY_MODE["mcp_client_write"]
