@@ -26,7 +26,11 @@ from examples.mcp_server.agent_sources import (
     _resolve_trusted_remote,
     cleanup_remote_resolution_scope,
 )
-from examples.mcp_server.candidate_clone import CandidateCloneError, validate_equivalent_merge
+from examples.mcp_server.candidate_clone import (
+    CandidateCloneError,
+    validate_equivalent_merge,
+    validate_tree_equivalent,
+)
 from examples.mcp_server.candidate_clone import _validate_branch as _validate_candidate_branch
 from examples.mcp_server.candidate_clone import (
     abort_legacy_prepared_cleanup as _abort_legacy_prepared_cleanup,
@@ -1748,6 +1752,7 @@ async def candidate_cleanup(
     preserved_ref: str | None = None,
     abandon_unmodified: bool = False,
     equivalent_merge: dict[str, str] | None = None,
+    tree_equivalent: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Guarded cleanup of delivered or explicitly proven redundant candidates."""
 
@@ -1785,6 +1790,17 @@ async def candidate_cleanup(
                 tool="candidate_cleanup", code="INVALID_INPUT",
                 message="equivalent_merge cannot be combined with other cleanup modes",
             )
+        try:
+            tree_proof = validate_tree_equivalent(tree_equivalent)
+        except CandidateCloneError as exc:
+            return tool_error(tool="candidate_cleanup", code=exc.code, message=exc.message)
+        if tree_proof is not None and (
+            abandon_unmodified or proof is not None or preserved_ref is not None
+        ):
+            return tool_error(
+                tool="candidate_cleanup", code="INVALID_INPUT",
+                message="tree_equivalent cannot be combined with other cleanup modes",
+            )
         audit_written = False
         correlation_id = uuid.uuid4().hex
         audit_metadata: dict[str, Any] = {
@@ -1795,6 +1811,7 @@ async def candidate_cleanup(
             "preserved_ref": preserved_ref,
             "preservation_mode": (
                 "equivalent_merge" if proof is not None
+                else "tree_equivalent" if tree_proof is not None
                 else "abandon_unmodified" if abandon_unmodified
                 else "archive_ref" if preserved_ref is not None
                 else "merged_pull_request"
@@ -1804,8 +1821,10 @@ async def candidate_cleanup(
 
         if proof is not None:
             audit_metadata["equivalent_merge"] = proof
+        if tree_proof is not None:
+            audit_metadata["tree_equivalent"] = tree_proof
         delivery_guard = None
-        if preserved_ref is None and not abandon_unmodified and proof is None:
+        if preserved_ref is None and not abandon_unmodified and proof is None and tree_proof is None:
 
             def _delivery_guard() -> None:
                 try:
@@ -1884,7 +1903,7 @@ async def candidate_cleanup(
                 )
             )
 
-            if proof is not None:
+            if proof is not None or tree_proof is not None:
                 future = asyncio.run_coroutine_threadsafe(_prove_idle_fleet(), owner_loop)
                 try:
                     future.result(timeout=60)
@@ -1894,7 +1913,7 @@ async def candidate_cleanup(
                 except Exception as exc:
                     future.cancel()
                     raise CandidateCloneError(
-                        "CHECK_FAILED", "equivalent merge fleet proof unavailable", retryable=True,
+                        "CHECK_FAILED", "discard fleet proof unavailable", retryable=True,
                     ) from exc
                 audit_metadata["fleet_idle_verified"] = True
 
@@ -1938,6 +1957,7 @@ async def candidate_cleanup(
                     delivery_guard=delivery_guard,
                     abandon_unmodified=abandon_unmodified,
                     equivalent_merge=proof,
+                    tree_equivalent=tree_proof,
                     retired_preservation_observer=_observe_retired_preservation if preserved_ref else None,
                 )
         except CandidateCloneError as exc:
