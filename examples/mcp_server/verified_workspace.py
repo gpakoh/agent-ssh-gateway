@@ -168,10 +168,48 @@ def verify_registered_delivery_workspace(
         "head_sha": head,
         "clean": True,
         "status_sha256": hashlib.sha256(status.stdout).hexdigest(),
+        "worktree_sha256": _worktree_content_digest(root),
         "changed_files": sorted(changed_files),
         "allowed_files": normalized_allowed,
         "scope_verified": True,
     }
+
+
+def _worktree_content_digest(root: Path) -> str:
+    """Bind proof to tracked file *content*, not just status/HEAD.
+
+    ``git status --porcelain`` can report clean while a tracked file's bytes
+    differ from HEAD (stat-cache races, ``assume-unchanged``/``skip-worktree``
+    bits, edits with preserved mtime/size). Hash sorted ``(path, bytes)``
+    pairs for every ``git ls-files`` entry so any content drift between two
+    proofs changes the digest, independent of process or git state.
+    """
+    listed = _git(root, ["ls-files", "-z"])
+    if listed.returncode != 0:
+        raise _fail("WORKSPACE_VERIFICATION_FAILED", "could not list tracked delivery files")
+    paths = sorted(
+        part.decode("utf-8", "surrogateescape") for part in listed.stdout.split(b"\0") if part
+    )
+    digest = hashlib.sha256()
+    for relative in paths:
+        full = root / relative
+        try:
+            if full.is_symlink():
+                digest.update(relative.encode("utf-8", "surrogateescape"))
+                digest.update(b"\0link\0")
+                digest.update(os.readlink(full).encode("utf-8", "surrogateescape"))
+                digest.update(b"\0")
+            else:
+                digest.update(relative.encode("utf-8", "surrogateescape"))
+                digest.update(b"\0file\0")
+                digest.update(full.read_bytes())
+                digest.update(b"\0")
+        except OSError as exc:
+            raise _fail(
+                "WORKSPACE_VERIFICATION_FAILED",
+                "a tracked delivery file could not be read for content verification",
+            ) from exc
+    return digest.hexdigest()
 
 
 __all__ = [
