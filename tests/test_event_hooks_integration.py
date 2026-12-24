@@ -32,7 +32,7 @@ def _configure_auth(monkeypatch):
         return real_getaddrinfo(host, port, *args, **kwargs)
 
     monkeypatch.setattr(event_hook_security.socket, "getaddrinfo", _fixture_getaddrinfo)
-    settings.api_key = TEST_API_KEY
+    monkeypatch.setattr(settings, "api_key", TEST_API_KEY)
     yield
 
 

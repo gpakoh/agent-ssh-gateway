@@ -1059,11 +1059,22 @@ class SSHSessionManager:
 
                 await asyncio.sleep(0.05)
 
-            # Drain Remaining Output
+            # Drain Remaining Output. A cancel arriving here must still
+            # interrupt the stream: the remote process may already have
+            # exited, but the caller must not mistake a drained exit for a
+            # proven remote stop when cancellation was requested.
             while out_channel.recv_ready():
+                if cancel_event and cancel_event.is_set():
+                    out_channel.close()
+                    yield ("exit", "-1")
+                    return
                 data = out_channel.recv(4096).decode("utf-8", errors="replace")
                 yield ("stdout", data)
             while err_channel.recv_stderr_ready():
+                if cancel_event and cancel_event.is_set():
+                    out_channel.close()
+                    yield ("exit", "-1")
+                    return
                 data = err_channel.recv_stderr(4096).decode("utf-8", errors="replace")
                 yield ("stderr", data)
 

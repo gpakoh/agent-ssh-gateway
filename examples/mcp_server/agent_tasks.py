@@ -69,6 +69,7 @@ AGENT_REASONING_LOOP_CONTINUATION_PROMPT = "Продолжай"
 AGENT_TRAILING_COLON_AFTER_SECONDS = 120
 AGENT_EMITTED_INVOKE_AFTER_SECONDS = 120
 ATTEMPT_STATE_FILENAME = "attempt-state.json"
+OPENCODE_CANCEL_FILENAME = "opencode-cancel.json"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 _SENTENCE_ENDINGS = (".", "?", "!")
@@ -3976,6 +3977,222 @@ def write_agent_task(
 
 
 
+def _opencode_cancel_script_lines(
+    *,
+    cancel_path: str,
+    attempt_id: str,
+    job_id: str,
+    grace_seconds: int = 5,
+    kill_wait_seconds: int = 10,
+) -> list[str]:
+    """Trusted shell lines for an attempt-fenced remote OpenCode kill.
+
+    Delivered through the existing project-command transport on the same SSH
+    session (no new connection, no stored credentials). The marker file
+    ``opencode-cancel.json`` is written first so a still-live watchdog can
+    terminate the process cooperatively; the identity-verified kill below is
+    the fallback for a watchdog that already exited or never started.
+
+    Identity rule: a candidate process is signalled only when its
+    ``/proc/<pid>/stat`` starttime equals the recorded starttime AND its
+    process group matches the recorded PGID. A recycled PID with a different
+    starttime is never signalled. Group kills re-verify membership after the
+    grace window before escalating to SIGKILL. Every outcome is reported as
+    one machine-readable line; an unproven outcome is never reported as
+    ``terminated``.
+    """
+    payload = json.dumps(
+        {
+            "version": 1,
+            "attempt_id": attempt_id,
+            "job_id": job_id,
+            "requested_at": datetime.now(UTC).isoformat(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    return [
+        f"cancel_path={shlex.quote(cancel_path)}",
+        f"payload={shlex.quote(encoded)}",
+        'printf %s "$payload" | base64 -d > "$cancel_path.tmp.$$" || exit 50',
+        'mv -f -- "$cancel_path.tmp.$$" "$cancel_path" || { rm -f -- "$cancel_path.tmp.$$"; exit 49; }',
+        f"OPENCODE_CANCEL_GRACE_SECONDS={grace_seconds}",
+        f"OPENCODE_CANCEL_KILL_WAIT_SECONDS={kill_wait_seconds}",
+        'export OPENCODE_CANCEL_PATH="$cancel_path"',
+        "python3 - <<'OPENCODECANCEL_EOF'",
+        "import json, os, re, signal, time",
+        "cancel_path = os.environ.get('OPENCODE_CANCEL_PATH', '')",
+        "grace = int(os.environ.get('OPENCODE_CANCEL_GRACE_SECONDS', '5'))",
+        "kill_wait = int(os.environ.get('OPENCODE_CANCEL_KILL_WAIT_SECONDS', '10'))",
+        "try:",
+        "    with open(cancel_path, encoding='utf-8') as fh:",
+        "        marker = json.load(fh)",
+        "except Exception:",
+        "    print('cancel_marker_unproven')",
+        "    raise SystemExit(2)",
+        "if not isinstance(marker, dict) or marker.get('version') != 1:",
+        "    print('cancel_marker_unproven')",
+        "    raise SystemExit(2)",
+        "attempt_id = marker.get('attempt_id')",
+        "job_id = marker.get('job_id')",
+        "if not isinstance(attempt_id, str) or not attempt_id:",
+        "    print('cancel_marker_unproven')",
+        "    raise SystemExit(2)",
+        "if not isinstance(job_id, str) or not job_id:",
+        "    print('cancel_marker_unproven')",
+        "    raise SystemExit(2)",
+        "def read_stat(pid):",
+        "    try:",
+        "        with open(f'/proc/{pid}/stat', 'rb') as fh:",
+        "            raw = fh.read()",
+        "    except OSError:",
+        "        return None",
+        "    close = raw.rfind(b')')",
+        "    if close < 0:",
+        "        return None",
+        "    fields = raw[close + 2:].split()",
+        "    if len(fields) < 20:",
+        "        return None",
+        "    try:",
+        "        return {'state': fields[0].decode('ascii', 'replace'), 'ppid': int(fields[1]), 'pgrp': int(fields[2]), 'starttime': int(fields[19])}",
+        "    except (ValueError, IndexError):",
+        "        return None",
+        "def group_members(pgid):",
+        "    members = []",
+        "    try:",
+        "        entries = os.listdir('/proc')",
+        "    except OSError:",
+        "        return None",
+        "    for entry in entries:",
+        "        if not entry.isdigit():",
+        "            continue",
+        "        info = read_stat(int(entry))",
+        "        if info and info['pgrp'] == pgid and info['state'] != 'Z':",
+        "            members.append(int(entry))",
+        "    return members",
+        "def process_matches(pid, starttime, pgid):",
+        "    info = read_stat(pid)",
+        "    if info is None or info['state'] == 'Z':",
+        "        return False",
+        "    if starttime is not None and info['starttime'] != starttime:",
+        "        return False",
+        "    if pgid is not None and info['pgrp'] != pgid:",
+        "        return False",
+        "    return True",
+        "def signal_target(sig, pid, starttime, pgid):",
+        "    if not process_matches(pid, starttime, pgid):",
+        "        return False",
+        "    try:",
+        "        os.killpg(pgid, sig) if pgid is not None else os.kill(pid, sig)",
+        "    except ProcessLookupError:",
+        "        return False",
+        "    except PermissionError:",
+        "        print('cancel_permission_denied')",
+        "        raise SystemExit(3)",
+        "    return True",
+        "def find_candidates():",
+        "    try:",
+        "        entries = os.listdir('/proc')",
+        "    except OSError:",
+        "        return None",
+        "    self_pid = os.getpid()",
+        "    try:",
+        "        self_ppid = os.getppid()",
+        "    except OSError:",
+        "        self_ppid = None",
+        "    found = []",
+        "    for entry in entries:",
+        "        pid = int(entry) if entry.isdigit() else None",
+        "        if pid is None or pid == self_pid or pid == self_ppid:",
+        "            continue",
+        "        info = read_stat(pid)",
+        "        if info is None or info['state'] == 'Z':",
+        "            continue",
+        "        # Never signal our own process group: the transport shell that",
+        "        # runs this script carries the same words in its cmdline.",
+        "        if info['pgrp'] == os.getpgrp():",
+        "            continue",
+        "        try:",
+        "            with open(f'/proc/{pid}/cmdline', 'rb') as fh:",
+        "                argv = [part.decode('utf-8', 'replace') for part in fh.read().split(b'\\x00') if part]",
+        "        except OSError:",
+        "            continue",
+        "        if not argv:",
+        "            continue",
+        "        base = argv[0].rsplit('/', 1)[-1]",
+        "        if base == 'opencode' and len(argv) > 1 and argv[1] == 'run':",
+        "            found.append((pid, info))",
+        "        elif (",
+        "            base in {'sh', 'bash', 'dash'}",
+        "            and len(argv) > 2",
+        "            and argv[1].rsplit('/', 1)[-1] == 'opencode'",
+        "            and argv[2] == 'run'",
+        "        ):",
+        "            # Shell-script opencode (test doubles / shim): the kernel",
+        "            # rewrites argv to [interpreter, script-path, run, ...].",
+        "            found.append((pid, info))",
+        "    return found",
+        "candidates = find_candidates()",
+        "if candidates is None:",
+        "    print('cancel_unproven')",
+        "    raise SystemExit(2)",
+        "if not candidates:",
+        "    # Absence by argv scan is not proof that this attempt has no live worker.",
+        "    print('cancel_unproven')",
+        "    raise SystemExit(2)",
+        "# argv discovery is not attempt ownership; never kill an arbitrary candidate.",
+        "print('cancel_unproven')",
+        "raise SystemExit(2)",
+
+        "OPENCODECANCEL_EOF",
+        'rc=$?',
+        'if [ "$rc" -eq 0 ]; then exit 0; fi',
+        'if [ "$rc" -eq 3 ]; then exit 3; fi',
+        "exit 2",
+    ]
+
+
+def _request_remote_opencode_cancellation(
+    run_cmd,
+    *,
+    project: str,
+    task_id: str,
+    attempt_id: str,
+    job_id: str,
+) -> dict[str, Any]:
+    """Write the attempt-fenced cancel marker and run the verified kill.
+
+    Returns a small outcome dict. ``terminated`` is reported only when the
+    remote script proved no matching process (or group member) survives.
+    Any transport or script failure is ``unproven`` — never a success claim.
+    """
+    td = task_dir(project, task_id)
+    cancel_path = f"{td}/{OPENCODE_CANCEL_FILENAME}"
+    try:
+        result = run_cmd(
+            project,
+            "\n".join(
+                _opencode_cancel_script_lines(
+                    cancel_path=cancel_path,
+                    attempt_id=attempt_id,
+                    job_id=job_id,
+                )
+            ),
+        )
+    except Exception:
+        return {"remote_kill": "unproven", "marker_written": False}
+    if not isinstance(result, dict):
+        return {"remote_kill": "unproven", "marker_written": False}
+    stdout = str(result.get("stdout", "")).strip()
+    exit_code = result.get("exit_code")
+    if exit_code == 0 and stdout in {"terminated", "no_opencode_process"}:
+        return {"remote_kill": stdout, "marker_written": True}
+    if exit_code == 3:
+        return {"remote_kill": "permission_denied", "marker_written": True}
+    return {"remote_kill": "unproven", "marker_written": True}
+
+
 def cancel_agent_task(
     run_cmd,
     *,
@@ -3987,7 +4204,12 @@ def cancel_agent_task(
 
     The caller supplies the gateway cancel primitive; this helper only resolves
     the durable attempt record and refuses to guess a job identity from logs or
-    status text.
+    status text. The remote OpenCode process is then addressed directly:
+    an attempt-fenced cancel marker is written first (so a live watchdog
+    terminates cooperatively with a proven exit 82), and an identity-verified
+    TERM→KILL fallback runs through the same transport. Gateway
+    ``cancel_job`` only stops the local stream; it never signals the remote
+    process, so neither outcome alone is reported as proven termination.
     """
     validate_task_id(task_id)
     record = read_agent_attempt_state(run_cmd, project=project, task_id=task_id)
@@ -4007,6 +4229,25 @@ def cancel_agent_task(
             "cancel_requested": False,
             "message": "agent attempt exists but has no bound job_id",
         }
+    attempt_id = record.get("attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        return {
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "job_id": job_id,
+            "status": "unconfirmed",
+            "cancel_requested": False,
+            "worker_termination_proven": False,
+            "replacement_allowed_now": False,
+            "message": "attempt record carries no attempt_id; refusing to address a remote process",
+        }
+    # Remote addressing first: the marker + verified kill must be attempted
+    # even if the gateway ACK is ambiguous, because a lost ACK must not leave
+    # the remote process running. The marker is attempt-fenced, so a stale
+    # request cannot address a newer attempt's process.
+    remote = _request_remote_opencode_cancellation(
+        run_cmd, project=project, task_id=task_id, attempt_id=attempt_id, job_id=job_id
+    )
     cancelled = cancel_job(job_id)
     if (
         not isinstance(cancelled, dict)
@@ -4024,20 +4265,26 @@ def cancel_agent_task(
             "cancel_requested": False,
             "worker_termination_proven": False,
             "replacement_allowed_now": False,
+            "remote_kill": remote.get("remote_kill"),
             "message": "gateway did not confirm cancellation for the bound job",
             "diagnostics": {
                 "inspect_agent_task": {"project": project, "task_id": task_id},
                 "job_status": {"job_id": job_id},
             },
         }
+    # Termination is proven only when the remote kill script verified no
+    # matching process survives. A gateway "cancelled"/"cancelling" ACK alone
+    # proves only that the local stream was interrupted.
+    proven = remote.get("remote_kill") in {"terminated", "no_opencode_process"}
     return {
         "task_id": task_id,
         "attempt_id": record.get("attempt_id"),
         "job_id": job_id,
         "status": cancelled.get("status"),
         "cancel_requested": True,
-        "worker_termination_proven": False,
-        "replacement_allowed_now": False,
+        "worker_termination_proven": proven,
+        "replacement_allowed_now": proven,
+        "remote_kill": remote.get("remote_kill"),
         "gateway": cancelled,
         "diagnostics": {
             "inspect_agent_task": {

@@ -74,6 +74,8 @@ _OPENCODE_TERMINAL_STATUS_BY_EXIT = {
     78: "startup-timeout",
     79: "run-timeout",
     81: "blocked",
+    82: "cancelled",
+    83: "cancellation-unconfirmed",
     137: "resource-exhausted",
 }
 
@@ -314,6 +316,18 @@ def _resolve_attempt(
             requested_fingerprint=fingerprint,
         )
     return winner["attempt_id"], winner.get("job_id")
+
+
+def _fingerprint_script(cmd: str) -> str:
+    """Normalize a generated script for fingerprinting.
+
+    The ``OPENCODE_ATTEMPT_ID=`` line is attempt metadata, not execution
+    semantics: the same contract must fingerprint identically whether or
+    not the attempt identity is already known when the script is built.
+    """
+    return "\n".join(
+        line for line in cmd.splitlines() if not line.startswith("OPENCODE_ATTEMPT_ID=")
+    )
 
 
 def _wait_same_job(
@@ -1339,10 +1353,93 @@ def _opencode_startup_watchdog_script_lines(
         f"OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS={runtime_idle_timeout_seconds}",
         "OPENCODE_STARTUP_STALLED=0",
         "OPENCODE_PRE_USEFUL_RETRY=0",
+        "OPENCODE_CANCEL_REQUESTED=0",
+        'OPENCODE_CANCEL_FILE="$td/opencode-cancel.json"',
+        "_opencode_capture_identity() {",
+        '  _oc_pid="$1"',
+        '  if [ -r "/proc/$_oc_pid/stat" ]; then',
+        '    _oc_stat=$(cat "/proc/$_oc_pid/stat" 2>/dev/null || true)',
+        '    _oc_rest="${_oc_stat##*) }"',
+        '    OPENCODE_START_TIME=$(printf "%s\\n" "$_oc_rest" | awk \'{print $20}\')',
+        '    _oc_pgid=$(printf "%s\\n" "$_oc_rest" | awk \'{print $3}\')',
+        '    [ -n "$_oc_pgid" ] && OPENCODE_PGID="$_oc_pgid" || OPENCODE_PGID="$_oc_pid"',
+        "  else",
+        "    OPENCODE_START_TIME=",
+        '    OPENCODE_PGID="$_oc_pid"',
+        "  fi",
+        "}",
+        "_opencode_identity_matches() {",
+        '  _oc_pid="$1"',
+        '  [ -n "$_oc_pid" ] || return 1',
+        '  [ -r "/proc/$_oc_pid/stat" ] || return 1',
+        '  _oc_stat=$(cat "/proc/$_oc_pid/stat" 2>/dev/null || true)',
+        '  _oc_rest="${_oc_stat##*) }"',
+        '  _oc_state="${_oc_rest%% *}"',
+        '  _oc_start=$(printf "%s\\n" "$_oc_rest" | awk \'{print $20}\')',
+        '  [ -n "$OPENCODE_START_TIME" ] && [ "$_oc_start" != "$OPENCODE_START_TIME" ] && return 1',
+        '  [ "$_oc_state" = "Z" ] && return 1',
+        '  _oc_pgid=$(printf "%s\\n" "$_oc_rest" | awk \'{print $3}\')',
+        '  [ -n "$_oc_pgid" ] && [ -n "${OPENCODE_PGID:-}" ] && [ "$_oc_pgid" != "$OPENCODE_PGID" ] && return 1',
+        "  return 0",
+        "}",
+        "_opencode_group_has_live_members() {",
+        '  _oc_pgid="$1"',
+        '  [ -n "$_oc_pgid" ] || return 1',
+        '  if [ -d /proc ]; then',
+        '    for _oc_entry in /proc/[0-9]*; do',
+        '      [ -r "$_oc_entry/stat" ] || continue',
+        '      _oc_stat=$(cat "$_oc_entry/stat" 2>/dev/null || true)',
+        '      [ -n "$_oc_stat" ] || continue',
+        '      _oc_rest="${_oc_stat##* ) }"',
+        '      _oc_state="${_oc_rest%% *}"',
+        '      [ "$_oc_state" = "Z" ] && continue',
+        '      _oc_pgid_of=$(printf "%s\\n" "$_oc_rest" | awk \'{print $3}\')',
+        '      [ "$_oc_pgid_of" = "$_oc_pgid" ] && return 0',
+        "    done",
+        "    return 1",
+        "  fi",
+        '  kill -0 "-$_oc_pgid" 2>/dev/null',
+        "}",
         "_kill_opencode_process() {",
-        '  if [ "$OPENCODE_PROCESS_GROUP" -eq 1 ]; then kill "$1" "-$OPENCODE_PID" 2>/dev/null || true; else kill "$1" "$OPENCODE_PID" 2>/dev/null || true; fi',
+        '  [ -n "${OPENCODE_PID:-}" ] || return 0',
+        '  _opencode_identity_matches "$OPENCODE_PID" || return 0',
+        '  if [ "$OPENCODE_PROCESS_GROUP" -eq 1 ]; then kill "$1" "-$OPENCODE_PGID" 2>/dev/null || true; else kill "$1" "$OPENCODE_PID" 2>/dev/null || true; fi',
+        "}",
+        "_opencode_still_alive() {",
+        '  _opencode_identity_matches "$OPENCODE_PID" && return 0',
+        '  if [ "$OPENCODE_PROCESS_GROUP" -eq 1 ]; then _opencode_group_has_live_members "$OPENCODE_PGID"; else return 1; fi',
+        "}",
+        "_opencode_terminate() {",
+        '  _oc_reason="$1"',
+        '  _kill_opencode_process -TERM',
+        "  _oc_started=$(date +%s)",
+        "  while _opencode_still_alive; do",
+        "    _oc_now=$(date +%s)",
+        '    if [ $((_oc_now - _oc_started)) -ge "$OPENCODE_STARTUP_KILL_GRACE_SECONDS" ]; then',
+        '      _opencode_identity_matches "$OPENCODE_PID" && _kill_opencode_process -KILL',
+        '      if [ "$OPENCODE_PROCESS_GROUP" -eq 1 ] && _opencode_group_has_live_members "$OPENCODE_PGID"; then kill -KILL "-$OPENCODE_PGID" 2>/dev/null || true; fi',
+        "      break",
+        "    fi",
+        "    sleep 1",
+        "  done",
+        '  wait "$OPENCODE_PID" 2>/dev/null || true',
+        '  if _opencode_still_alive; then',
+        '    OPENCODE_TERMINATION_UNPROVEN=1',
+        "  else",
+        "    OPENCODE_TERMINATION_UNPROVEN=0",
+        "  fi",
+        "}",
+        "_opencode_cancel_requested() {",
+        '  [ -n "${OPENCODE_ATTEMPT_ID:-}" ] || return 1',
+        '  [ -f "$OPENCODE_CANCEL_FILE" ] || return 1',
+        '  _oc_cancelled=$(cat "$OPENCODE_CANCEL_FILE" 2>/dev/null || true)',
+        '  case "$_oc_cancelled" in',
+        '    *"$OPENCODE_ATTEMPT_ID"*) return 0 ;;',
+        "  esac",
+        "  return 1",
         "}",
         "_opencode_process_is_zombie() {",
+        '  [ -n "${OPENCODE_PID:-}" ] || return 1',
         '  ps -o stat= -p "$OPENCODE_PID" 2>/dev/null | grep -q Z',
         "}",
         "classify_opencode_server_error() {",
@@ -1397,7 +1494,9 @@ def _opencode_startup_watchdog_script_lines(
         "  OPENCODE_PROGRESS_OFFSET=0",
         "  OPENCODE_PROGRESS_SKIP=0",
         "  OPENCODE_PRE_USEFUL_RETRY=0",
+        "  OPENCODE_TERMINATION_UNPROVEN=0",
         "  FAILURE_REASON=",
+        '  rm -f -- "$OPENCODE_CANCEL_FILE" 2>/dev/null || true',
         '  if command -v setsid >/dev/null 2>&1; then',
         f'    setsid "$OPCODE_BIN" run "$OPENCODE_PERMISSION_FLAG"{opencode_model_arg} < /dev/null "{prompt}" > "$RUNNER_OUTPUT_LOG" 2>&1 &',
         "    OPENCODE_PID=$!",
@@ -1407,8 +1506,17 @@ def _opencode_startup_watchdog_script_lines(
         "    OPENCODE_PID=$!",
         "    OPENCODE_PROCESS_GROUP=0",
         "  fi",
+        '  _opencode_capture_identity "$OPENCODE_PID"',
         "  OPENCODE_STARTUP_STARTED=$(date +%s)",
         '  while kill -0 "$OPENCODE_PID" 2>/dev/null; do',
+        '    if _opencode_cancel_requested; then',
+        "      OPENCODE_CANCEL_REQUESTED=1",
+        "      _opencode_terminate cancelled",
+        "      RC=82",
+        '      FAILURE_REASON="opencode-cancelled"',
+        '      cat "$RUNNER_OUTPUT_LOG"',
+        "      return",
+        "    fi",
         '    snapshot_runner_log_tail "$RUNNER_OUTPUT_LOG" "$td/opencode-output.log" 65536',
         '    if _opencode_process_is_zombie; then',
         '      wait "$OPENCODE_PID"; RC=$?',
@@ -1482,6 +1590,14 @@ def _opencode_startup_watchdog_script_lines(
         '      OPENCODE_RUNTIME_LAST_OUTPUT_AT="$OPENCODE_RUNTIME_STARTED"',
         '      OPENCODE_RUNTIME_LAST_OUTPUT_BYTES=$(wc -c < "$RUNNER_OUTPUT_LOG")',
         '      while kill -0 "$OPENCODE_PID" 2>/dev/null; do',
+        '        if _opencode_cancel_requested; then',
+        "          OPENCODE_CANCEL_REQUESTED=1",
+        "          _opencode_terminate cancelled",
+        "          RC=82",
+        '          FAILURE_REASON="opencode-cancelled"',
+        '          cat "$RUNNER_OUTPUT_LOG"',
+        "          return",
+        "        fi",
         '        snapshot_runner_log_tail "$RUNNER_OUTPUT_LOG" "$td/opencode-output.log" 65536',
         '        if _opencode_process_is_zombie; then',
         '          wait "$OPENCODE_PID"; RC=$?',
@@ -1501,17 +1617,7 @@ def _opencode_startup_watchdog_script_lines(
         '          else',
         '            FAILURE_REASON="opencode-run-idle-timeout"',
         '          fi',
-        '          _kill_opencode_process -TERM',
-        "          OPENCODE_RUNTIME_KILL_STARTED=$(date +%s)",
-        '          while kill -0 "$OPENCODE_PID" 2>/dev/null; do',
-        "            OPENCODE_RUNTIME_KILL_NOW=$(date +%s)",
-        '            if [ $((OPENCODE_RUNTIME_KILL_NOW - OPENCODE_RUNTIME_KILL_STARTED)) -ge "$OPENCODE_STARTUP_KILL_GRACE_SECONDS" ]; then',
-        '              _kill_opencode_process -KILL',
-        "              break",
-        "            fi",
-        "            sleep 1",
-        "          done",
-        '          wait "$OPENCODE_PID" 2>/dev/null || true',
+        '          _opencode_terminate "$FAILURE_REASON"',
         "          RC=79",
         "          classify_opencode_server_error",
         '          cat "$RUNNER_OUTPUT_LOG"',
@@ -1528,17 +1634,7 @@ def _opencode_startup_watchdog_script_lines(
         "    OPENCODE_STARTUP_NOW=$(date +%s)",
         '    if [ $((OPENCODE_STARTUP_NOW - OPENCODE_STARTUP_STARTED)) -ge "$OPENCODE_STARTUP_RESPONSE_TIMEOUT_SECONDS" ]; then',
         "      OPENCODE_STARTUP_STALLED=1",
-        '      _kill_opencode_process -TERM',
-        "      OPENCODE_KILL_STARTED=$(date +%s)",
-        '      while kill -0 "$OPENCODE_PID" 2>/dev/null; do',
-        "        OPENCODE_KILL_NOW=$(date +%s)",
-        '        if [ $((OPENCODE_KILL_NOW - OPENCODE_KILL_STARTED)) -ge "$OPENCODE_STARTUP_KILL_GRACE_SECONDS" ]; then',
-        '          _kill_opencode_process -KILL',
-        "          break",
-        "        fi",
-        "        sleep 1",
-        "      done",
-        '      wait "$OPENCODE_PID" 2>/dev/null || true',
+        '      _opencode_terminate "opencode-startup-timeout"',
         "      RC=78",
         '      FAILURE_REASON="opencode-startup-timeout"',
         "      classify_opencode_server_error",
@@ -1991,6 +2087,7 @@ def _supervisor_postrun_script_lines(
             "  fi",
             "fi",
             "FINAL_RC=$RC",
+            'if [ "${OPENCODE_TERMINATION_UNPROVEN:-0}" = "1" ]; then FINAL_RC=83; FAILURE_REASON="opencode-cancellation-unproven"; fi',
             'if [ "$EVIDENCE_RC" -ne 0 ]; then FINAL_RC=70; fi',
             'if [ "$SCOPE_RC" -ne 0 ]; then FINAL_RC=71; fi',
             'if [ "$CHECKS_RC" -gt 0 ] && [ "$CHECKS_RC" -ne 127 ]; then FINAL_RC=72; fi',
@@ -2024,6 +2121,7 @@ def _supervisor_postrun_script_lines(
             "    if os.path.exists(tmp): os.unlink(tmp)",
             "VERDICT_EOF",
             'if [ "$?" -ne 0 ]; then FINAL_RC=75; fi',
+            'if [ "${OPENCODE_TERMINATION_UNPROVEN:-0}" = "1" ]; then FINAL_RC=83; FAILURE_REASON="opencode-cancellation-unproven"; fi',
         ]
     )
     return lines
@@ -2926,6 +3024,7 @@ def _build_opencode_script(
     base_ref: str | None = None,
     managed_source_path: str | None = None,
     managed_source_sha256: str | None = None,
+    attempt_id: str | None = None,
 ) -> str:
     opencode_model_arg = f" --model {_shell_escape(model)}" if model else ""
 
@@ -3071,6 +3170,10 @@ def _build_opencode_script(
         parts.append(f"td={_shell_escape(os.path.join(project_root, td))}")
     else:
         parts.append(f"td='{td}'")
+    if attempt_id and re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+        parts.append(f"OPENCODE_ATTEMPT_ID={_shell_escape(attempt_id)}")
+    else:
+        parts.append("OPENCODE_ATTEMPT_ID=")
     parts.append("OPCODE_SEED_BIN=$(command -v opencode 2>/dev/null || echo '/usr/local/bin/opencode')")
     parts.extend(_runner_artifact_io_script_lines())
     parts.append('runner_artifact_verify_dir "$td"')
@@ -3386,6 +3489,8 @@ def _build_opencode_script(
         proxy_final_status_lines = [
             'if [ "$FINAL_RC" -eq 0 ]; then',
             '  write_proxy_status completed "" 1',
+            'elif [ "$FINAL_RC" -eq 82 ]; then',
+            '  write_proxy_status cancelled opencode_cancelled 1',
             'elif [ "$FINAL_RC" -eq 81 ]; then',
             '  write_proxy_status blocked opencode_local_mcp_unavailable 1',
             'elif [ "$FINAL_RC" -eq 80 ]; then',
@@ -3413,6 +3518,7 @@ def _build_opencode_script(
             'if [ "$FINAL_RC" -eq 79 ] && [ "${FAILURE_REASON:-}" != "opencode-run-timeout" ] && [ "${FAILURE_REASON:-}" != "opencode-run-idle-timeout" ]; then FINAL_RC=1; fi',
             'if [ "$FINAL_RC" -eq 80 ] && [ "${FAILURE_REASON:-}" != "opencode-upgrade-failed" ] && [ "${FAILURE_REASON:-}" != "opencode-permission-mode-unsupported" ]; then FINAL_RC=1; fi',
             'if [ "$FINAL_RC" -eq 81 ] && [ "$OPENCODE_LOCAL_MCP_BLOCKED" -ne 1 ]; then FINAL_RC=1; fi',
+            'if [ "$FINAL_RC" -eq 82 ] && [ "${FAILURE_REASON:-}" != "opencode-cancelled" ]; then FINAL_RC=1; fi',
             *proxy_final_status_lines,
             'if [ $FINAL_RC -eq 0 ] && [ "${CHECKS_WARNING:-0}" -eq 1 ]; then',
             '  runner_artifact_write_line "$td/agent-status.md" "Status: needs-review-warning"',
@@ -3430,6 +3536,10 @@ def _build_opencode_script(
             '  runner_artifact_write_line "$td/agent-status.md" "Status: upgrade-blocked"',
             'elif [ $FINAL_RC -eq 81 ]; then',
             '  runner_artifact_write_line "$td/agent-status.md" "Status: blocked"',
+            'elif [ $FINAL_RC -eq 82 ]; then',
+            '  runner_artifact_write_line "$td/agent-status.md" "Status: cancelled"',
+            'elif [ $FINAL_RC -eq 83 ]; then',
+            '  runner_artifact_write_line "$td/agent-status.md" "Status: cancellation-unconfirmed; remote worker may still be running"',
             'elif [ $FINAL_RC -eq 137 ]; then',
             '  runner_artifact_write_line "$td/agent-status.md" "Status: resource-exhausted"',
             "else",
@@ -3466,6 +3576,7 @@ def _build_opencode_script(
         "fi",
     ])
     parts.extend([
+        'rm -f -- "$OPENCODE_CANCEL_FILE" 2>/dev/null || true',
         "AGENT_HEARTBEAT_FINALIZED=1",
         "stop_agent_heartbeat",
         'write_agent_heartbeat finished final "$FINAL_RC"',
@@ -3705,7 +3816,14 @@ def project_run_agent(
                 "started_at": started_at,
                 "finished_at": _now_iso(),
             }
-        cmd = _build_opencode_script(
+        # Resolve the attempt identity BEFORE building the final script so
+        # the script can embed it for attempt-fenced cancellation. The
+        # fingerprint is computed over the attempt-id-normalized script
+        # (_fingerprint_script), so resolution is identical whether the
+        # attempt is fresh or replayed — exactly one resolution, one claim.
+        _pre_attempt_id = None
+        _pre_job_id = None
+        _pre_cmd = _build_opencode_script(
             td,
             task_id,
             model,
@@ -3721,6 +3839,47 @@ def project_run_agent(
             managed_source_path=managed_source_path,
             managed_source_sha256=managed_source_sha256,
         )
+        _pre_fp = _execution_fingerprint(
+            _fingerprint_script(_pre_cmd), plan, task_json, model
+        )
+        if (
+            read_attempt_state is not None
+            and claim_attempt_state is not None
+            and write_attempt_state is not None
+            and job_status is not None
+        ):
+            try:
+                if resolve_trusted_attempt is not None:
+                    _pre_attempt_id, _pre_job_id = resolve_trusted_attempt(
+                        project, task_id, _pre_fp
+                    )
+                else:
+                    _pre_attempt_id, _pre_job_id = _resolve_attempt(
+                        read_attempt_state,
+                        claim_attempt_state,
+                        project,
+                        task_id,
+                        _pre_fp,
+                    )
+            except Exception:
+                _pre_attempt_id, _pre_job_id = None, None
+        cmd = _build_opencode_script(
+            td,
+            task_id,
+            model,
+            project_root=None if managed_clone else project_root,
+            worktree_path=worktree_path,
+            allowed_files=allowed_files,
+            forbidden_files=forbidden_files,
+            required_checks=required_checks,
+            gates=gates,
+            task_contract_sha256=task_contract_digest,
+            managed_clone=managed_clone,
+            base_ref=source_ref,
+            managed_source_path=managed_source_path,
+            managed_source_sha256=managed_source_sha256,
+            attempt_id=_pre_attempt_id,
+        )
     else:
         return {
             "task_id": task_id,
@@ -3733,7 +3892,7 @@ def project_run_agent(
             "finished_at": _now_iso(),
         }
 
-    fingerprint = _execution_fingerprint(cmd, plan, task_json, model)
+    fingerprint = _execution_fingerprint(_fingerprint_script(cmd), plan, task_json, model)
     durable_store = (
         read_attempt_state is not None
         and claim_attempt_state is not None
@@ -3761,9 +3920,20 @@ def project_run_agent(
             assert write_attempt_state is not None
             assert job_status is not None
             try:
-                if resolve_trusted_attempt is not None:
+                if _pre_attempt_id is not None and (
+                    _pre_job_id is not None or resolve_trusted_attempt is not None
+                ):
+                    # Bound job already known at pre-resolution: replay it.
+                    # Trusted resolution is create-if-absent and idempotent
+                    # for the same fingerprint, so the pre-resolution result
+                    # is authoritative there too.
+                    attempt_id, job_id = _pre_attempt_id, _pre_job_id
+                elif resolve_trusted_attempt is not None:
                     attempt_id, job_id = resolve_trusted_attempt(project, task_id, fingerprint)
                 else:
+                    # Re-resolve against the final fingerprint so a job_id
+                    # bound by a concurrent first-attempt winner is seen
+                    # instead of submitting a duplicate.
                     attempt_id, job_id = _resolve_attempt(
                         read_attempt_state, claim_attempt_state,
                         project, task_id, fingerprint,
@@ -3949,7 +4119,9 @@ def project_run_agent(
     assert job_status is not None
 
     try:
-        if resolve_trusted_attempt is not None:
+        if _pre_attempt_id is not None and (_pre_job_id is not None or resolve_trusted_attempt is not None):
+            attempt_id, job_id = _pre_attempt_id, _pre_job_id
+        elif resolve_trusted_attempt is not None:
             attempt_id, job_id = resolve_trusted_attempt(project, task_id, fingerprint)
         else:
             attempt_id, job_id = _resolve_attempt(

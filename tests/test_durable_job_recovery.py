@@ -1705,6 +1705,22 @@ class TestArchitectGates:
         assert calls_after_restart[0] == 0
 
     @pytest.mark.asyncio
+    async def test_repeat_cancel_of_durable_pending_is_idempotent(self):
+        """Second cancel of a durable pending job returns 'cancelled' again
+        instead of raising, and the durable state stays terminal."""
+        q = _make_queue()
+        mgr = _make_manager(q)
+        job_id = await mgr.create_job(
+            "sid", "echo hi", owner_id="owner", submission_key="key:cancel-idempotent"
+        )
+        assert await mgr.cancel_job(job_id) == "cancelled"
+        assert await mgr.cancel_job(job_id) == "cancelled"
+        stored = await q.recover_durable_job(job_id)
+        assert stored is not None
+        assert stored["status"] == "cancelled"
+        assert stored["remote_outcome"] == "not_started"
+
+    @pytest.mark.asyncio
     async def test_natural_remote_completion_wins_cancel_race(self):
         started = asyncio.Event()
         remote_exit_observed = asyncio.Event()

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.job_manager import JobManager
+from app.ssh_manager import ExecutionError
 
 
 def _make_job_manager():
@@ -157,6 +158,31 @@ async def test_cancel_after_factual_positive_exit_is_failed():
     assert result["status"] == "failed"
     assert result["exit_code"] == 7
     assert result["error_message"] == "Exit code: 7"
+
+
+@pytest.mark.asyncio
+async def test_repeat_cancel_of_cancelled_job_is_idempotent():
+    """A second cancel of an already-cancelled job is a no-op ACK, not an
+    error — duplicate user presses / concurrent workers must converge."""
+    jm, _calls = _make_job_manager()
+    job_id = await jm.create_job("s1", "echo hi", owner_id="user:admin")
+    assert await jm.cancel_job(job_id) == "cancelled"
+    await asyncio.sleep(0.05)
+    assert await jm.cancel_job(job_id) == "cancelled"
+    job = await jm.get_job(job_id)
+    assert job.status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_terminal_failed_is_still_rejected():
+    """Idempotency applies only to cancelled; terminal failed stays an error."""
+    jm, _calls = _make_job_manager()
+    job_id = await jm.create_job("s1", "echo hi", owner_id="owner-a")
+    await asyncio.sleep(0.05)
+    job = await jm.get_job(job_id)
+    assert job.status in {"failed", "completed"}
+    with pytest.raises(ExecutionError, match="Cannot cancel job with status"):
+        await jm.cancel_job(job_id)
 
 
 @pytest.mark.asyncio

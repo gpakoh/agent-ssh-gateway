@@ -4230,6 +4230,126 @@ class TestCancelAgentTask:
         assert result["replacement_allowed_now"] is False
 
 
+    def test_remote_kill_proof_is_required_for_termination_claim(self):
+        """Gateway ACK alone never proves termination; only the remote kill
+        script's verified outcome does."""
+
+        def fake_run_cmd(project: str, command: str) -> dict:
+            if command.startswith("ls -ld -- "):
+                return {"stdout": "drwxr-xr-x 1 user user 0 path\n", "stderr": "", "exit_code": 0}
+            if command.startswith("cat ") and "attempt-state.json" in command:
+                return {
+                    "stdout": json.dumps({"attempt_id": "attempt-1", "fingerprint": "fp", "job_id": "job-1"}),
+                    "stderr": "",
+                    "exit_code": 0,
+                }
+            # Remote kill script: marker written, but outcome unproven.
+            return {"stdout": "cancel_unproven", "stderr": "", "exit_code": 2}
+
+        result = cancel_agent_task(
+            fake_run_cmd,
+            project="my-proj",
+            task_id="a12345678901",
+            cancel_job=lambda job_id: {"status": "cancelling", "job_id": job_id},
+        )
+        assert result["cancel_requested"] is True
+        assert result["worker_termination_proven"] is False
+        assert result["replacement_allowed_now"] is False
+        assert result["remote_kill"] == "unproven"
+
+    def test_remote_kill_terminated_proves_termination(self):
+        def fake_run_cmd(project: str, command: str) -> dict:
+            if command.startswith("ls -ld -- "):
+                return {"stdout": "drwxr-xr-x 1 user user 0 path\n", "stderr": "", "exit_code": 0}
+            if command.startswith("cat ") and "attempt-state.json" in command:
+                return {
+                    "stdout": json.dumps({"attempt_id": "attempt-1", "fingerprint": "fp", "job_id": "job-1"}),
+                    "stderr": "",
+                    "exit_code": 0,
+                }
+            return {"stdout": "terminated", "stderr": "", "exit_code": 0}
+
+        result = cancel_agent_task(
+            fake_run_cmd,
+            project="my-proj",
+            task_id="a12345678901",
+            cancel_job=lambda job_id: {"status": "cancelling", "job_id": job_id},
+        )
+        assert result["worker_termination_proven"] is True
+        assert result["replacement_allowed_now"] is True
+        assert result["remote_kill"] == "terminated"
+
+    def test_remote_kill_attempted_even_when_gateway_ack_unconfirmed(self):
+        """A lost gateway ACK must not leave the remote process running."""
+        calls: list[str] = []
+
+        def fake_run_cmd(project: str, command: str) -> dict:
+            calls.append(command)
+            if command.startswith("ls -ld -- "):
+                return {"stdout": "drwxr-xr-x 1 user user 0 path\n", "stderr": "", "exit_code": 0}
+            if command.startswith("cat ") and "attempt-state.json" in command:
+                return {
+                    "stdout": json.dumps({"attempt_id": "attempt-1", "fingerprint": "fp", "job_id": "job-1"}),
+                    "stderr": "",
+                    "exit_code": 0,
+                }
+            return {"stdout": "terminated", "stderr": "", "exit_code": 0}
+
+        result = cancel_agent_task(
+            fake_run_cmd,
+            project="my-proj",
+            task_id="a12345678901",
+            cancel_job=lambda job_id: {"status": "running", "job_id": job_id},
+        )
+        assert result["status"] == "unconfirmed"
+        assert result["remote_kill"] == "terminated"
+        assert any("opencode-cancel.json" in command for command in calls)
+
+    def test_cancel_without_attempt_id_refuses_remote_addressing(self):
+        # The record validator rejects a record with no attempt_id before
+        # cancel_agent_task can address anything; the guard must fail closed.
+        from examples.mcp_server.agent_tasks import AttemptStateError
+
+        def fake_run_cmd(project: str, command: str) -> dict:
+            if command.startswith("ls -ld -- "):
+                return {"stdout": "drwxr-xr-x 1 user user 0 path\n", "stderr": "", "exit_code": 0}
+            if command.startswith("cat ") and "attempt-state.json" in command:
+                return {
+                    "stdout": json.dumps({"fingerprint": "fp", "job_id": "job-1"}),
+                    "stderr": "",
+                    "exit_code": 0,
+                }
+            return {"stdout": "", "stderr": "", "exit_code": 1}
+
+        with pytest.raises(AttemptStateError):
+            cancel_agent_task(
+                fake_run_cmd,
+                project="my-proj",
+                task_id="a12345678901",
+                cancel_job=lambda _job: pytest.fail("must not cancel without attempt_id"),
+            )
+
+    def test_remote_kill_script_fences_marker_to_attempt(self):
+        from examples.mcp_server.agent_tasks import _opencode_cancel_script_lines
+
+        lines = _opencode_cancel_script_lines(
+            cancel_path="/tmp/tasks/t1/opencode-cancel.json",
+            attempt_id="a" * 32,
+            job_id="job-1",
+        )
+        script = "\n".join(lines)
+        assert "opencode-cancel.json" in script
+        assert "base64" in script
+        # Identity verification is mandatory before any signal.
+        assert "starttime" in script
+        assert "process_matches" in script
+        # The fallback must not signal a process selected only by argv; it cannot prove attempt ownership.
+        assert "signal_target(signal.SIGTERM" not in script
+        assert "signal_target(signal.SIGKILL" not in script
+        assert "cancel_unproven" in script
+        # Never report success without verification.
+        assert "cancel_unproven" in script
+
     def test_refuses_to_guess_job_without_attempt_state(self):
         def fake_run_cmd(project: str, command: str) -> dict:
             if command.startswith("ls -ld -- "):

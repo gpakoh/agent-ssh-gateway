@@ -31,6 +31,7 @@ from examples.mcp_server.agent_tools import (
     _durable_missing,
     _error_text,
     _execution_fingerprint,
+    _fingerprint_script,
     _isolated_worktree_error,
     _now_iso,
     _opencode_terminal_status,
@@ -180,7 +181,14 @@ def project_run_opencode(
             "started_at": started_at,
             "finished_at": _now_iso(),
         }
-    cmd = _build_opencode_script(
+    # Resolve the attempt identity BEFORE building the final script so the
+    # script can embed it for attempt-fenced cancellation. The fingerprint
+    # is computed over the attempt-id-normalized script (_fingerprint_script),
+    # so resolution is identical whether the attempt is fresh or replayed —
+    # exactly one resolution, one claim.
+    _pre_attempt_id = None
+    _pre_job_id = None
+    _pre_cmd = _build_opencode_script(
         td,
         task_id,
         model,
@@ -196,8 +204,49 @@ def project_run_opencode(
         managed_source_path=managed_source_path,
         managed_source_sha256=managed_source_sha256,
     )
+    _pre_fp = _execution_fingerprint(
+        _fingerprint_script(_pre_cmd), plan, task_json, model
+    )
+    if (
+        read_attempt_state is not None
+        and claim_attempt_state is not None
+        and write_attempt_state is not None
+        and job_status is not None
+    ):
+        try:
+            if resolve_trusted_attempt is not None:
+                _pre_attempt_id, _pre_job_id = resolve_trusted_attempt(
+                    project, task_id, _pre_fp
+                )
+            else:
+                _pre_attempt_id, _pre_job_id = _resolve_attempt(
+                    read_attempt_state,
+                    claim_attempt_state,
+                    project,
+                    task_id,
+                    _pre_fp,
+                )
+        except Exception:
+            _pre_attempt_id, _pre_job_id = None, None
+    cmd = _build_opencode_script(
+        td,
+        task_id,
+        model,
+        project_root=None if managed_clone else project_root,
+        worktree_path=worktree_path,
+        allowed_files=allowed_files,
+        forbidden_files=forbidden_files,
+        required_checks=required_checks,
+        gates=gates,
+        task_contract_sha256=task_contract_digest,
+        managed_clone=managed_clone,
+        base_ref=source_ref,
+        managed_source_path=managed_source_path,
+        managed_source_sha256=managed_source_sha256,
+        attempt_id=_pre_attempt_id,
+    )
 
-    fingerprint = _execution_fingerprint(cmd, plan, task_json, model)
+    fingerprint = _execution_fingerprint(_fingerprint_script(cmd), plan, task_json, model)
     durable_store = (
         read_attempt_state is not None
         and claim_attempt_state is not None
@@ -225,7 +274,9 @@ def project_run_opencode(
             assert write_attempt_state is not None
             assert job_status is not None
             try:
-                if resolve_trusted_attempt is not None:
+                if _pre_attempt_id is not None and (_pre_job_id is not None or resolve_trusted_attempt is not None):
+                    attempt_id, job_id = _pre_attempt_id, _pre_job_id
+                elif resolve_trusted_attempt is not None:
                     attempt_id, job_id = resolve_trusted_attempt(project, task_id, fingerprint)
                 else:
                     attempt_id, job_id = _resolve_attempt(
@@ -404,7 +455,9 @@ def project_run_opencode(
     assert job_status is not None
 
     try:
-        if resolve_trusted_attempt is not None:
+        if _pre_attempt_id is not None and (_pre_job_id is not None or resolve_trusted_attempt is not None):
+            attempt_id, job_id = _pre_attempt_id, _pre_job_id
+        elif resolve_trusted_attempt is not None:
             attempt_id, job_id = resolve_trusted_attempt(project, task_id, fingerprint)
         else:
             attempt_id, job_id = _resolve_attempt(
