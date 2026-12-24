@@ -302,6 +302,12 @@ class TestRunUvToolCodePath:
             "examples.mcp_server.mcp_client_tools._resolve_project",
             lambda _: Path("/tmp/proj"),
         )
+        # Locked project: the primary frozen run is submitted via
+        # execute_raw; no-lock projects take the read-only fallback instead.
+        monkeypatch.setattr(
+            "examples.mcp_server.mcp_client_tools._project_has_uv_lock",
+            lambda _: True,
+        )
         client = self._make_mock_client()
         project_run_mypy(client, project="test-project", target=["."])
 
