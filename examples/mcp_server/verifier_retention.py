@@ -107,7 +107,11 @@ def _record_row(record: dict[str, Any], project_id: str, source: str) -> dict[st
     preserved = record["preserved_ref"]
     if preserved is not None and _validate_ref(preserved) != preserved:
         raise ValueError("ambiguous preserved ref")
-    if record.get("abandon_unmodified") is not None or record.get("equivalent_merge") is not None:
+    if (
+        record.get("abandon_unmodified") is not None
+        or record.get("equivalent_merge") is not None
+        or record.get("tree_equivalent") is not None
+    ):
         raise ValueError("special cleanup mode")
     return {
         "project_id": project_id,
