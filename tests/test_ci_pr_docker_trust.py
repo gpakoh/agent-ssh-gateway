@@ -28,7 +28,10 @@ def test_origin_gate_precedes_all_pr_checkout_or_shell_steps() -> None:
     assert SAME_HEAD in scope["if"]
     assert SAME_BASE in scope["if"]
     assert " || " in scope["if"]
-    assert scope["steps"][0]["name"] == "Checkout exact event commit from Gitea"
+    # First step is the GitHub-mirror checkout (actions/checkout, no
+    # GITEA_TOKEN); the Gitea exact-SHA fetch follows, gated by server_url.
+    assert scope["steps"][0]["name"] == "Checkout exact event commit from GitHub"
+    assert scope["steps"][1]["name"] == "Checkout exact event commit from Gitea"
 
     # No privileged PR job may outlive or bypass its originating scope gate.
     for name, job in jobs.items():
@@ -39,6 +42,44 @@ def test_origin_gate_precedes_all_pr_checkout_or_shell_steps() -> None:
             assert jobs["test"]["needs"] == ["scope"]
         elif name in {"fleet-postgres", "build-and-push", "test", "test-gates", "coverage"}:
             assert "scope" in job["needs"]
+
+
+def test_github_mirror_checkout_uses_actions_checkout_without_gitea_token() -> None:
+    """The GitHub mirror has no GITEA_TOKEN secret and no Gitea runner pool.
+
+    Every ``ubuntu-latest`` job that needs the event commit must therefore
+    check out via ``actions/checkout`` (public repo, ``github.token``) when
+    ``github.server_url == 'https://github.com'`` and keep the exact-SHA
+    Gitea fetch otherwise. Without this, every GitHub run fails in ~10s:
+    ``scope`` exits on the unset ``GITEA_TOKEN`` and every dependent job
+    is skipped, so the workflow reports failure with zero jobs.
+    """
+    jobs = _jobs()
+    # fleet-postgres is Gitea-only (job-level `github.server_url !=
+    # 'https://github.com'` guard) and already checks out via
+    # actions/checkout, so it needs no dual path.
+    for name in ("scope", "test", "test-gates", "coverage", "e2e"):
+        steps = jobs[name]["steps"]
+        github_checkout = next(
+            (s for s in steps if s.get("uses", "").startswith("actions/checkout")),
+            None,
+        )
+        gitea_checkout = next(
+            (
+                s
+                for s in steps
+                if s.get("name") == "Checkout exact event commit from Gitea"
+            ),
+            None,
+        )
+        assert github_checkout is not None, name
+        assert github_checkout.get("if") == "github.server_url == 'https://github.com'", name
+        assert github_checkout.get("with", {}).get("ref") == (
+            "${{ github.event.pull_request.head.sha || github.sha }}"
+        ), name
+        assert gitea_checkout is not None, name
+        assert gitea_checkout.get("if") == "github.server_url != 'https://github.com'", name
+        assert gitea_checkout.get("env") == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}, name
 
 
 def test_docker_jobs_require_exact_same_repo_pr_origin() -> None:

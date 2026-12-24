@@ -52,7 +52,14 @@ jobs:
     outputs:
       full_ci: ${{ steps.classify.outputs.full_ci }}
     steps:
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -138,7 +145,14 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -370,7 +384,14 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -662,7 +683,14 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -1113,7 +1141,14 @@ jobs:
       CI_PACKAGE_HTTPS_PROXY: ${{ secrets.CI_PACKAGE_HTTPS_PROXY }}
       CI_PACKAGE_NO_PROXY: ${{ secrets.CI_PACKAGE_NO_PROXY }}
     steps:
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
