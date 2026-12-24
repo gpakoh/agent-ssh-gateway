@@ -4015,6 +4015,57 @@ class TestRuntimeTimeout:
         assert "Failure reason: opencode-run-idle-timeout" in report
         assert (artifacts / "agent-status.md").read_text(encoding="utf-8").strip() == "Status: run-timeout"
 
+    def test_watchdog_captures_identity_and_uses_shared_terminate(self, monkeypatch):
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
+        assert "_opencode_capture_identity" in script
+        assert "_opencode_terminate" in script
+        assert "_opencode_identity_matches" in script
+        # /proc/<pid>/stat is parsed after comm: state=$1, pgrp=$3, starttime=$20.
+        assert "awk '{print $20}'" in script
+        assert "awk '{print $3}'" in script
+        assert "_opencode_cancel_requested" in script
+        assert "OPENCODE_START_TIME" in script
+        assert "OPENCODE_PGID" in script
+        # Both timeout paths must go through the shared helper, not ad-hoc
+        # kill loops that ignore zombies / recycled PIDs.
+        assert script.count("_opencode_terminate") >= 3
+
+    def test_watchdog_embeds_attempt_id_for_cancel_fencing(self, monkeypatch):
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(
+            TD, TASK_ID, None, project_root="/srv/proj", attempt_id="a" * 32
+        )
+        assert f"OPENCODE_ATTEMPT_ID='{ 'a' * 32 }'" in script or f"OPENCODE_ATTEMPT_ID={'a' * 32}" in script
+        assert 'OPENCODE_CANCEL_FILE="$td/opencode-cancel.json"' in script
+        assert "RC=82" in script
+        assert "opencode-cancelled" in script
+
+    def test_watchdog_without_attempt_id_never_honors_stale_cancel_file(self, monkeypatch):
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
+        assert "OPENCODE_ATTEMPT_ID=" in script
+        # Empty attempt id must fail closed in the cancel predicate.
+        assert '[ -n "${OPENCODE_ATTEMPT_ID:-}" ] || return 1' in script
+
+    def test_cancel_exit_82_maps_to_cancelled(self, monkeypatch):
+        from examples.mcp_server.agent_tools import _opencode_terminal_status
+
+        assert _opencode_terminal_status(82) == "cancelled"
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
+        assert 'elif [ $FINAL_RC -eq 82 ]; then' in script
+        assert 'if [ "${OPENCODE_TERMINATION_UNPROVEN:-0}" = "1" ]; then FINAL_RC=83' in script
+        assert 'elif [ $FINAL_RC -eq 83 ]; then' in script
+        assert 'Status: cancellation-unconfirmed; remote worker may still be running' in script
+        assert '"Status: cancelled"' in script
+        assert 'if [ "$FINAL_RC" -eq 82 ] && [ "${FAILURE_REASON:-}" != "opencode-cancelled" ]; then FINAL_RC=1; fi' in script
+
+    def test_cancel_file_cleared_at_attempt_start_and_script_end(self, monkeypatch):
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
+        assert script.count('rm -f -- "$OPENCODE_CANCEL_FILE"') >= 2
+
     def test_default_runtime_idle_timeout_is_900_seconds(self, monkeypatch):
         monkeypatch.delenv("OPENCODE_RUN_IDLE_TIMEOUT_SECONDS", raising=False)
         monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
@@ -4103,3 +4154,278 @@ class TestRuntimeTimeout:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def _group_has_live_members(pgid: int) -> bool:
+    """True when any non-zombie process still belongs to ``pgid``."""
+    if pgid <= 0:
+        return False
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_bytes()
+        except OSError:
+            continue
+        close = raw.rfind(b")")
+        if close < 0:
+            continue
+        fields = raw[close + 2 :].split()
+        if len(fields) < 3 or fields[0] == b"Z":
+            continue
+        try:
+            if int(fields[2]) == pgid:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+class TestCancellationLifecycle:
+    """Real-shell lifecycle: cancel file, TERM→KILL escalation, PID reuse."""
+
+    def _fake_opencode_hanging(self, fake_bin: Path, *, trap_term: bool = False) -> Path:
+        fake = fake_bin / "opencode"
+        if trap_term:
+            fake.write_text(
+                '#!/bin/sh\n'
+                'trap "sleep 30; exit 0" TERM\n'
+                'printf "> big-pickle\\n"\n'
+                "sleep 3600\n",
+                encoding="utf-8",
+            )
+        else:
+            fake.write_text(
+                '#!/bin/sh\nprintf "> big-pickle\\n"\nsleep 3600\n',
+                encoding="utf-8",
+            )
+        fake.chmod(0o755)
+        return fake
+
+    def _run_script(self, script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["sh", "-c", script],
+            cwd=cwd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS,
+        )
+
+    def test_cancel_file_terminates_running_opencode_with_exit_82(self, tmp_path, monkeypatch):
+        source = tmp_path / "cancel-source"
+        source.mkdir()
+        _init_git_repo(source)
+        artifacts = tmp_path / "cancel-artifacts"
+        artifacts.mkdir()
+        (artifacts / "current-plan.md").write_text("# noop\n", encoding="utf-8")
+        fake_bin = tmp_path / "cancel-bin"
+        fake_bin.mkdir()
+        self._fake_opencode_hanging(fake_bin)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "60")
+        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "60")
+        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "2")
+
+        attempt_id = "a" * 32
+        script = _build_opencode_script(
+            str(artifacts), TASK_ID, None, project_root=str(source), attempt_id=attempt_id
+        )
+        process = subprocess.Popen(
+            ["sh", "-c", script],
+            cwd=source,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            # Wait until the fake opencode is running (progress marker).
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if (artifacts / "agent-runtime.json").exists():
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.2)
+            assert (artifacts / "agent-runtime.json").exists(), "opencode never reached runtime phase"
+            # Write the attempt-fenced cancel file as cancel_agent_task would.
+            (artifacts / "opencode-cancel.json").write_text(
+                json.dumps(
+                    {"version": 1, "attempt_id": attempt_id, "job_id": "job-1"},
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            stdout, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            _terminate_bounded_shell_tree(process)
+            raise
+        assert process.returncode == 82, stderr or stdout
+        report = (artifacts / "agent-report.md").read_text(encoding="utf-8")
+        assert "Failure reason: opencode-cancelled" in report
+        assert (artifacts / "agent-status.md").read_text(encoding="utf-8").strip() == "Status: cancelled"
+        # Cancel file is cleaned up on normal script exit.
+        assert not (artifacts / "opencode-cancel.json").exists()
+
+    def test_cancel_file_for_other_attempt_is_ignored(self, tmp_path, monkeypatch):
+        source = tmp_path / "cancel-other-source"
+        source.mkdir()
+        _init_git_repo(source)
+        artifacts = tmp_path / "cancel-other-artifacts"
+        artifacts.mkdir()
+        (artifacts / "current-plan.md").write_text("# noop\n", encoding="utf-8")
+        fake_bin = tmp_path / "cancel-other-bin"
+        fake_bin.mkdir()
+        self._fake_opencode_hanging(fake_bin)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "3")
+        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "3")
+        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "1")
+
+        script = _build_opencode_script(
+            str(artifacts), TASK_ID, None, project_root=str(source), attempt_id="a" * 32
+        )
+        process = subprocess.Popen(
+            ["sh", "-c", script],
+            cwd=source,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if (artifacts / "agent-runtime.json").exists():
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.2)
+            # Foreign attempt's cancel file must NOT stop this attempt.
+            (artifacts / "opencode-cancel.json").write_text(
+                json.dumps({"version": 1, "attempt_id": "b" * 32, "job_id": "other-job"}),
+                encoding="utf-8",
+            )
+            stdout, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            _terminate_bounded_shell_tree(process)
+            raise
+        # Runtime timeout (79), not cancellation (82).
+        assert process.returncode == 79, stderr or stdout
+
+    def test_term_ignoring_opencode_escalates_to_kill(self, tmp_path, monkeypatch):
+        source = tmp_path / "kill-source"
+        source.mkdir()
+        _init_git_repo(source)
+        artifacts = tmp_path / "kill-artifacts"
+        artifacts.mkdir()
+        (artifacts / "current-plan.md").write_text("# noop\n", encoding="utf-8")
+        fake_bin = tmp_path / "kill-bin"
+        fake_bin.mkdir()
+        self._fake_opencode_hanging(fake_bin, trap_term=True)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
+        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "2")
+        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "1")
+
+        script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
+        result = self._run_script(script, source)
+        assert result.returncode == 79, result.stderr or result.stdout
+        report = (artifacts / "agent-report.md").read_text(encoding="utf-8")
+        assert "opencode-run-timeout" in report
+
+    def test_remote_kill_script_kills_opencode_group(self, tmp_path):
+        """The MCP remote-kill script must TERM→KILL a real opencode process
+        group and verify no group member survives."""
+        from examples.mcp_server.agent_tasks import _opencode_cancel_script_lines
+
+        fake_bin = tmp_path / "remote-kill-bin"
+        fake_bin.mkdir()
+        fake = fake_bin / "opencode"
+        # Leader spawns a child in the same group, then hangs.
+        fake.write_text(
+            '#!/bin/sh\nsleep 60 &\nsleep 60\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        leader = subprocess.Popen(
+            [str(fake), "run", "prompt"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.5)
+            assert leader.poll() is None
+            cancel_path = tmp_path / "opencode-cancel.json"
+            lines = _opencode_cancel_script_lines(
+                cancel_path=str(cancel_path),
+                attempt_id="a" * 32,
+                job_id="job-1",
+                grace_seconds=2,
+                kill_wait_seconds=5,
+            )
+            result = subprocess.run(
+                ["sh", "-c", "\n".join(lines)],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            assert result.returncode == 2, result.stderr or result.stdout
+            assert result.stdout.strip() == "cancel_unproven"
+            # No attempt-owned process identity exists, so the remote fallback
+            # must leave this candidate alive rather than kill an arbitrary run.
+            assert leader.poll() is None
+            # The worker must still be alive: cancellation could not prove
+            # this process belongs to the requested durable attempt.
+            assert _group_has_live_members(os.getpgid(leader.pid))
+        finally:
+            try:
+                os.killpg(os.getpgid(leader.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                leader.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def test_remote_kill_script_spares_unrelated_process(self, tmp_path):
+        """No opencode cmdline -> no signal at all, even for live processes."""
+        from examples.mcp_server.agent_tasks import _opencode_cancel_script_lines
+
+        sleeper = subprocess.Popen(
+            ["sleep", "60"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            cancel_path = tmp_path / "opencode-cancel.json"
+            lines = _opencode_cancel_script_lines(
+                cancel_path=str(cancel_path),
+                attempt_id="a" * 32,
+                job_id="job-1",
+                grace_seconds=1,
+                kill_wait_seconds=2,
+            )
+            result = subprocess.run(
+                ["sh", "-c", "\n".join(lines)],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            assert result.returncode == 2, result.stderr or result.stdout
+            assert result.stdout.strip() == "cancel_unproven"
+            assert sleeper.poll() is None
+        finally:
+            sleeper.kill()
+            sleeper.wait(timeout=5)

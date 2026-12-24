@@ -1351,6 +1351,12 @@ class JobManager:
         if not job:
             raise SessionNotFoundError(f"Job {job_id} not found")
 
+        if job.status == "cancelled":
+            # Idempotent repeat: a second cancel of an already-cancelled job
+            # is a no-op acknowledgement, not an error. The durable Lua
+            # already returns the terminal status for this case; mirror it
+            # here so concurrent/duplicate requests converge.
+            return "cancelled"
         if job.status not in ACTIVE_STATES:
             raise ExecutionError(f"Cannot cancel job with status: {job.status}")
 
@@ -1359,6 +1365,8 @@ class JobManager:
                 raise SubmissionUnavailableError("Durable cancellation requires Redis")
             durable_status = await self.redis_queue.request_durable_cancellation(job_id)
             if durable_status == "cancelled":
+                if job.status == "cancelled":
+                    return "cancelled"
                 job.cancel_event.set()
                 job.status = "cancelled"
                 job.completed_at = time.time()
@@ -1368,6 +1376,8 @@ class JobManager:
                 await job.notify_listeners({"type": "status", "status": "cancelled"})
                 return "cancelled"
             if durable_status != "cancelling":
+                if durable_status == "cancelled":
+                    return "cancelled"
                 raise ExecutionError("Durable job is no longer cancellable")
 
         job.cancel_event.set()
