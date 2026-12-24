@@ -153,6 +153,7 @@ class CandidateCleanupReceipt:
     verifier_cache_cleanup: dict[str, int | str] | None = None
     verifier_cache_receipt_persisted: bool | None = None
     equivalent_merge: dict[str, str] | None = None
+    tree_equivalent: dict[str, str] | None = None
     retired_preservation: dict[str, str] | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -169,6 +170,8 @@ class CandidateCleanupReceipt:
         }
         if self.equivalent_merge is not None:
             result["equivalent_merge"] = self.equivalent_merge
+        if self.tree_equivalent is not None:
+            result["tree_equivalent"] = self.tree_equivalent
         if self.retired_preservation is not None:
             result["retired_preservation"] = self.retired_preservation
         if self.verifier_cache_cleanup is not None:
@@ -1609,6 +1612,23 @@ def validate_equivalent_merge(value: dict[str, str] | None) -> dict[str, str] | 
     return {**value, "reason": reason}
 
 
+def validate_tree_equivalent(value: dict[str, str] | None) -> dict[str, str] | None:
+    """Strict, explicit acknowledgement of dropping only a tree-equal no-op commit."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"base_sha", "tree_sha", "reason"}:
+        raise _fail("INVALID_INPUT", "tree_equivalent requires base_sha, tree_sha and reason")
+    if any(not isinstance(item, str) for item in value.values()):
+        raise _fail("INVALID_INPUT", "tree_equivalent values must be strings")
+    for key in ("base_sha", "tree_sha"):
+        if not re.fullmatch(r"[0-9a-f]{40}", value[key]):
+            raise _fail("INVALID_INPUT", "tree_equivalent requires exact lowercase Git object IDs")
+    reason = value["reason"].strip()
+    if not 20 <= len(reason) <= 500 or not reason.isprintable():
+        raise _fail("INVALID_INPUT", "tree_equivalent requires a bounded explicit owner discard reason")
+    return {**value, "reason": reason}
+
+
 def _equivalent_git(root: Path, args: list[str], operation: str) -> str:
     return _run_git(
         root, ["--no-replace-objects", "-c", "core.commitGraph=false", *args],
@@ -1759,6 +1779,93 @@ def _require_equivalent_merge(
         "inspect equivalent merge unreachable Git objects",
     ):
         raise _fail("WORKSPACE_CONTENDED", "equivalent merge contains unreachable Git objects")
+
+
+def _require_tree_equivalent_remote(source_root: Path, proof: dict[str, str]) -> None:
+    """Prove the creation base is reachable from the live trusted default.
+
+    Use the already-present source objects, not a fresh clone or an untrusted
+    candidate tracking ref. If the canonical checkout lacks the remote tip,
+    fail closed until the existing supported exact fetch has refreshed it.
+    """
+    observed = _probe_remote_default_head(source_root)
+    if (
+        observed.status is not RemoteRefStatus.FOUND
+        or observed.branch not in _PROTECTED_BRANCHES
+        or not observed.sha
+        or not re.fullmatch(r"[0-9a-f]{40}", observed.sha)
+    ):
+        raise _fail("CHECK_FAILED", "tree-equivalent remote default history is unproven", retryable=True)
+    _require_complete_history(source_root)
+    try:
+        _equivalent_git(
+            source_root, ["merge-base", "--is-ancestor", proof["base_sha"], observed.sha],
+            "prove tree-equivalent base delivered",
+        )
+        tree = _equivalent_git(
+            source_root, ["rev-parse", "--verify", proof["base_sha"] + "^{tree}"],
+            "prove delivered tree-equivalent base tree",
+        )
+    except CandidateCloneError as exc:
+        raise _fail(
+            "CHECK_FAILED", "tree-equivalent base is not proven in the exact remote default history",
+            retryable=True,
+        ) from exc
+    if tree != proof["tree_sha"] or _probe_remote_default_head(source_root) != observed:
+        raise _fail("CHECK_FAILED", "tree-equivalent remote tree or default ref changed", retryable=True)
+
+
+def _require_tree_equivalent(
+    candidate_root: Path, *, expected_head_sha: str, expected_branch: str, proof: dict[str, str],
+) -> None:
+    """Allow only one single-parent commit whose tree equals the creation base."""
+    base, tree = proof["base_sha"], proof["tree_sha"]
+    metadata = _read_metadata(candidate_root)
+    if (
+        len({base, expected_head_sha}) != 2
+        or metadata.get("version") != 1
+        or metadata.get("base_sha") != base
+        or metadata.get("head") != base
+        or not isinstance(metadata.get("source_project"), str)
+        or _project_id(metadata["source_project"], expected_branch, base) != candidate_root.name
+    ):
+        raise _fail("WORKSPACE_CONTENDED", "tree-equivalent has no immutable creation-base proof")
+    _require_complete_history(candidate_root)
+    identity = _equivalent_git(
+        candidate_root, ["show", "-s", "--no-show-signature", "--format=%T%n%P", expected_head_sha],
+        "inspect exact tree-equivalent commit",
+    ).splitlines()
+    if identity != [tree, base] or _equivalent_git(
+        candidate_root, ["rev-parse", "--verify", base + "^{tree}"], "inspect creation base tree",
+    ) != tree:
+        raise _fail("WORKSPACE_CONTENDED", "candidate is not a single-parent commit with the identical creation-base tree")
+
+    refs = _equivalent_git(
+        candidate_root, ["for-each-ref", "--format=%(refname) %(objectname)"],
+        "inspect tree-equivalent refs",
+    ).splitlines()
+    expected_ref = f"refs/heads/{expected_branch} {expected_head_sha}"
+    if expected_ref not in refs or any(
+        line != expected_ref
+        and not (
+            line.startswith("refs/heads/archive/candidate-") and line.endswith(f" {expected_head_sha}")
+        )
+        and not (
+            line.startswith("refs/remotes/origin/") and line.rsplit(" ", 1)[-1] == base
+        )
+        for line in refs
+    ):
+        raise _fail("WORKSPACE_CONTENDED", "tree-equivalent contains extra or changed Git refs")
+    if _equivalent_git(
+        candidate_root, ["ls-files", "--others", "--ignored", "--exclude-standard"],
+        "inspect ignored tree-equivalent files",
+    ):
+        raise _fail("WORKSPACE_CONTENDED", "tree-equivalent contains ignored files")
+    if _equivalent_git(
+        candidate_root, ["fsck", "--full", "--no-reflogs", "--unreachable"],
+        "inspect tree-equivalent unreachable Git objects",
+    ):
+        raise _fail("WORKSPACE_CONTENDED", "tree-equivalent contains unreachable Git objects")
 
 
 def _require_unmodified_abandonment(candidate_root: Path, *, expected_head_sha: str, expected_branch: str) -> None:
@@ -4445,6 +4552,7 @@ def candidate_cleanup(
     delivery_guard: Callable[[], None] | None = None,
     abandon_unmodified: bool = False,
     equivalent_merge: dict[str, str] | None = None,
+    tree_equivalent: dict[str, str] | None = None,
     retired_preservation_observer: Callable[[dict[str, str]], None] | None = None,
 ) -> CandidateCleanupReceipt:
     """Remove one exactly identified, safely preserved or delivered candidate clone.
@@ -4482,7 +4590,13 @@ def candidate_cleanup(
     equivalent_merge = validate_equivalent_merge(equivalent_merge)
     if equivalent_merge is not None and (abandon_unmodified or preserved_ref is not None or delivery_guard is not None):
         raise _fail("INVALID_INPUT", "equivalent_merge cannot be combined with other cleanup modes")
-    discard = abandon_unmodified or equivalent_merge is not None
+    tree_equivalent = validate_tree_equivalent(tree_equivalent)
+    if tree_equivalent is not None and (
+        abandon_unmodified or equivalent_merge is not None
+        or preserved_ref is not None or delivery_guard is not None
+    ):
+        raise _fail("INVALID_INPUT", "tree_equivalent cannot be combined with other cleanup modes")
+    discard = abandon_unmodified or equivalent_merge is not None or tree_equivalent is not None
     if abandon_unmodified and (preserved_ref is not None or delivery_guard is not None):
         raise _fail("INVALID_INPUT", "unmodified abandonment cannot use preservation or delivery evidence")
     if preserved_ref is None and not discard and not callable(delivery_guard):
@@ -4516,6 +4630,8 @@ def candidate_cleanup(
         expected_identity["abandon_unmodified"] = True
     if equivalent_merge is not None:
         expected_identity["equivalent_merge"] = equivalent_merge
+    if tree_equivalent is not None:
+        expected_identity["tree_equivalent"] = tree_equivalent
 
     with _lineage_lock(workspace_root, expected_source_project, expected_branch):
         with project_registry_mutation_lock(journal_root):
@@ -4576,9 +4692,12 @@ def candidate_cleanup(
                     delivery_guard=delivery_guard,
                     abandon_unmodified=abandon_unmodified,
                     equivalent_merge=equivalent_merge,
+                    tree_equivalent=tree_equivalent,
                     retired_preservation_observer=retired_preservation_observer,
                 )
-                receipt = replace(receipt, equivalent_merge=equivalent_merge)
+                receipt = replace(
+                    receipt, equivalent_merge=equivalent_merge, tree_equivalent=tree_equivalent,
+                )
                 # The completed source tombstone is also the durable pending
                 # reclaim record. Publish that state before touching caches.
                 # Legacy completed tombstones without this field are pending,
@@ -4652,9 +4771,10 @@ def _cleanup_candidate_locked(
     delivery_guard: Callable[[], None] | None,
     abandon_unmodified: bool,
     equivalent_merge: dict[str, str] | None,
+    tree_equivalent: dict[str, str] | None,
     retired_preservation_observer: Callable[[dict[str, str]], None] | None,
 ) -> CandidateCleanupReceipt:
-    discard = abandon_unmodified or equivalent_merge is not None
+    discard = abandon_unmodified or equivalent_merge is not None or tree_equivalent is not None
 
     def check_references() -> None:
         _require_no_managed_task_evidence(project_id)
@@ -4700,6 +4820,8 @@ def _cleanup_candidate_locked(
         if tombstone is not None:
             if tombstone.get("equivalent_merge") != equivalent_merge:
                 raise _fail("WORKSPACE_CONTENDED", "candidate cleanup tombstone identity mismatch")
+            if tombstone.get("tree_equivalent") != tree_equivalent:
+                raise _fail("WORKSPACE_CONTENDED", "candidate cleanup tombstone identity mismatch")
             for key, value in expected_identity.items():
                 if tombstone.get(key) != value:
                     raise _fail("WORKSPACE_CONTENDED", "candidate cleanup tombstone identity mismatch")
@@ -4735,6 +4857,8 @@ def _cleanup_candidate_locked(
             )
     elif equivalent_merge is not None:
         _require_equivalent_merge_remote(source_root, equivalent_merge)
+    elif tree_equivalent is not None:
+        _require_tree_equivalent_remote(source_root, tree_equivalent)
     elif not discard:
         _enforce_delivery_guard(delivery_guard)
     if preserved_ref is not None or discard:
@@ -4749,7 +4873,7 @@ def _cleanup_candidate_locked(
     if retired_preservation is not None and candidate_exists:
         raise _fail("WORKSPACE_CONTENDED", "candidate reappeared during retired preservation proof")
     if not candidate_exists:
-        if equivalent_merge is not None and tombstone is None:
+        if (equivalent_merge is not None or tree_equivalent is not None) and tombstone is None:
             raise _fail("WORKSPACE_CONTENDED", "equivalent merge cleanup requires the original candidate or exact journal")
         registry_present = _registry_has_candidate(config_dir, project_id)
         if phase == "complete" and not registry_present:
@@ -4848,10 +4972,18 @@ def _cleanup_candidate_locked(
             _require_equivalent_merge(
                 candidate_root, expected_head_sha=expected_head_sha, expected_branch=expected_branch, proof=equivalent_merge,
             )
+        elif tree_equivalent is not None:
+            _require_tree_equivalent(
+                candidate_root, expected_head_sha=expected_head_sha, expected_branch=expected_branch, proof=tree_equivalent,
+            )
     elif equivalent_merge is not None:
         from examples.mcp_server.candidate_orphan_finalize import _verify_subset
 
         _verify_subset(candidate_root, source_root, equivalent_merge["base_sha"])
+    elif tree_equivalent is not None:
+        from examples.mcp_server.candidate_orphan_finalize import _verify_subset
+
+        _verify_subset(candidate_root, source_root, tree_equivalent["base_sha"])
 
     # An ignored root-owned build artifact can make shutil.rmtree fail AFTER
     # unregistering and deleting Git objects. Refuse before either mutation.
@@ -4902,6 +5034,8 @@ def _cleanup_candidate_locked(
             )
         elif equivalent_merge is not None:
             _require_equivalent_merge_remote(source_root, equivalent_merge)
+        elif tree_equivalent is not None:
+            _require_tree_equivalent_remote(source_root, tree_equivalent)
         elif not discard:
             _enforce_delivery_guard(delivery_guard)
         if preserved_ref is not None or discard:
@@ -4938,10 +5072,18 @@ def _cleanup_candidate_locked(
                 _require_equivalent_merge(
                     candidate_root, expected_head_sha=expected_head_sha, expected_branch=expected_branch, proof=equivalent_merge,
                 )
+            elif tree_equivalent is not None:
+                _require_tree_equivalent(
+                    candidate_root, expected_head_sha=expected_head_sha, expected_branch=expected_branch, proof=tree_equivalent,
+                )
         elif equivalent_merge is not None:
             from examples.mcp_server.candidate_orphan_finalize import _verify_subset
 
             _verify_subset(candidate_root, source_root, equivalent_merge["base_sha"])
+        elif tree_equivalent is not None:
+            from examples.mcp_server.candidate_orphan_finalize import _verify_subset
+
+            _verify_subset(candidate_root, source_root, tree_equivalent["base_sha"])
         # Recheck after unregister in case ownership or permissions changed.
         _require_cleanup_tree_removable(candidate_root, expected_dev=root_dev)
         try:
