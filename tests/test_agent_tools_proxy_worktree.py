@@ -3970,13 +3970,8 @@ class TestRuntimeTimeout:
         monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
 
         script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
-        result = subprocess.run(
-            ["sh", "-c", script],
-            cwd=source,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS,
+        result = _run_bounded_shell_tree(
+            script, cwd=source, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS
         )
 
         assert result.returncode == 79, result.stderr or result.stdout
@@ -4006,9 +4001,8 @@ class TestRuntimeTimeout:
         monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "30")
 
         script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
-        result = subprocess.run(
-            ["sh", "-c", script], cwd=source, text=True, capture_output=True,
-            check=False, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS,
+        result = _run_bounded_shell_tree(
+            script, cwd=source, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS
         )
         assert result.returncode == 79, result.stderr or result.stdout
         report = (artifacts / "agent-report.md").read_text(encoding="utf-8")
@@ -4134,13 +4128,8 @@ class TestRuntimeTimeout:
             monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
 
             script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
-            result = subprocess.run(
-                ["sh", "-c", script],
-                cwd=source,
-                text=True,
-                capture_output=True,
-                check=False,
-                timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS,
+            result = _run_bounded_shell_tree(
+                script, cwd=source, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS
             )
 
             assert result.returncode == 79, result.stderr or result.stdout
@@ -4203,13 +4192,8 @@ class TestCancellationLifecycle:
         return fake
 
     def _run_script(self, script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["sh", "-c", script],
-            cwd=cwd,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS,
+        return _run_bounded_shell_tree(
+            script, cwd=cwd, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS
         )
 
     def test_cancel_file_terminates_running_opencode_with_exit_82(self, tmp_path, monkeypatch):
