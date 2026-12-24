@@ -1189,11 +1189,20 @@ class TestDocsOnlyPushDoesNotDeployRuntime:
             assert "paths" not in wf[True][trigger]
         scope = wf["jobs"]["scope"]
         assert scope["outputs"]["full_ci"] == "${{ steps.classify.outputs.full_ci }}"
-        checkout = scope["steps"][0]
+        # GitHub mirror (no GITEA_TOKEN secret): exact-SHA fetch with
+        # github.token first, Gitea fetch second, both gated by
+        # github.server_url. No third-party action: act_runner prepares
+        # every `uses:` action before evaluating `if`.
+        github_checkout, checkout = scope["steps"][0], scope["steps"][1]
+        assert github_checkout["name"] == "Checkout exact event commit from GitHub"
+        assert github_checkout["if"] == "github.server_url == 'https://github.com'"
+        assert "uses" not in github_checkout
+        assert github_checkout["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
+        assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in github_checkout["run"]
         assert checkout["name"] == "Checkout exact event commit from Gitea"
+        assert checkout["if"] == "github.server_url != 'https://github.com'"
         assert checkout["env"] == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}
         checkout_run = checkout["run"]
-        assert "actions/checkout" not in json.dumps(scope)
         assert "actions/setup-python" not in json.dumps(scope)
         assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in checkout_run
         assert "git fetch -q --no-tags origin \"$expected_sha\" '+refs/heads/*:refs/remotes/origin/*'" in checkout_run
@@ -2508,11 +2517,19 @@ class TestLocalPythonQualification:
         for job_name in ("test", "e2e"):
             job = workflow["jobs"][job_name]
             serialized = json.dumps(job)
-            assert "actions/checkout" not in serialized, job_name
             assert "actions/setup-python" not in serialized, job_name
 
-            checkout = job["steps"][0]
+            # GitHub mirror: exact-SHA fetch with github.token, no
+            # GITEA_TOKEN and no third-party action. Gitea: the exact-SHA
+            # fetch below it.
+            github_checkout, checkout = job["steps"][0], job["steps"][1]
+            assert github_checkout["name"] == "Checkout exact event commit from GitHub", job_name
+            assert github_checkout["if"] == "github.server_url == 'https://github.com'", job_name
+            assert "uses" not in github_checkout, job_name
+            assert github_checkout["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}, job_name
+            assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in github_checkout["run"], job_name
             assert checkout["name"] == "Checkout exact event commit from Gitea", job_name
+            assert checkout["if"] == "github.server_url != 'https://github.com'", job_name
             assert checkout["env"] == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}, job_name
             run = checkout["run"]
             assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in run

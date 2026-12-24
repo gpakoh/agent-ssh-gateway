@@ -52,7 +52,62 @@ jobs:
     outputs:
       full_ci: ${{ steps.classify.outputs.full_ci }}
     steps:
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          printf '%s\n' "$expected_sha" | grep -qxE '[0-9a-f]{40}' || {
+            echo "::error::event head is not a lowercase 40-hex SHA" >&2
+            exit 1
+          }
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for the GitHub mirror checkout}"
+          repo_url="${{ github.server_url }}/${{ github.repository }}.git"
+          github_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+          auth_header="Authorization: Basic $(printf '%s' "x-access-token:${github_token}" | base64 | tr -d '\r\n')"
+          github_token=""
+          unset github_token
+
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ ! -d "$GITHUB_WORKSPACE" ] || [ -L "$GITHUB_WORKSPACE" ]; then
+            echo "::error::GITHUB_WORKSPACE must be an existing non-symlink directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            /*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must be absolute" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_WORKSPACE" in
+            *[!/]*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must not be the filesystem root" >&2; exit 1 ;;
+          esac
+          case "/$GITHUB_WORKSPACE/" in
+            *"/../"*) echo "::error::GITHUB_WORKSPACE must not contain .. segments" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/.git"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git remote add origin "$repo_url"
+          (
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+            export GIT_CONFIG_VALUE_0="$auth_header"
+            export GIT_CONFIG_KEY_1="http.${repo_url}.followRedirects"
+            export GIT_CONFIG_VALUE_1="false"
+            git fetch -q --no-tags origin "$expected_sha" '+refs/heads/*:refs/remotes/origin/*'
+          )
+          auth_header=""
+          unset auth_header
+          git checkout -q -f --detach "$expected_sha"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test -z "$(git status --porcelain)"
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -138,7 +193,62 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          printf '%s\n' "$expected_sha" | grep -qxE '[0-9a-f]{40}' || {
+            echo "::error::event head is not a lowercase 40-hex SHA" >&2
+            exit 1
+          }
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for the GitHub mirror checkout}"
+          repo_url="${{ github.server_url }}/${{ github.repository }}.git"
+          github_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+          auth_header="Authorization: Basic $(printf '%s' "x-access-token:${github_token}" | base64 | tr -d '\r\n')"
+          github_token=""
+          unset github_token
+
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ ! -d "$GITHUB_WORKSPACE" ] || [ -L "$GITHUB_WORKSPACE" ]; then
+            echo "::error::GITHUB_WORKSPACE must be an existing non-symlink directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            /*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must be absolute" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_WORKSPACE" in
+            *[!/]*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must not be the filesystem root" >&2; exit 1 ;;
+          esac
+          case "/$GITHUB_WORKSPACE/" in
+            *"/../"*) echo "::error::GITHUB_WORKSPACE must not contain .. segments" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/.git"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git remote add origin "$repo_url"
+          (
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+            export GIT_CONFIG_VALUE_0="$auth_header"
+            export GIT_CONFIG_KEY_1="http.${repo_url}.followRedirects"
+            export GIT_CONFIG_VALUE_1="false"
+            git fetch -q --no-tags origin "$expected_sha" '+refs/heads/*:refs/remotes/origin/*'
+          )
+          auth_header=""
+          unset auth_header
+          git checkout -q -f --detach "$expected_sha"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test -z "$(git status --porcelain)"
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -370,7 +480,62 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          printf '%s\n' "$expected_sha" | grep -qxE '[0-9a-f]{40}' || {
+            echo "::error::event head is not a lowercase 40-hex SHA" >&2
+            exit 1
+          }
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for the GitHub mirror checkout}"
+          repo_url="${{ github.server_url }}/${{ github.repository }}.git"
+          github_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+          auth_header="Authorization: Basic $(printf '%s' "x-access-token:${github_token}" | base64 | tr -d '\r\n')"
+          github_token=""
+          unset github_token
+
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ ! -d "$GITHUB_WORKSPACE" ] || [ -L "$GITHUB_WORKSPACE" ]; then
+            echo "::error::GITHUB_WORKSPACE must be an existing non-symlink directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            /*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must be absolute" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_WORKSPACE" in
+            *[!/]*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must not be the filesystem root" >&2; exit 1 ;;
+          esac
+          case "/$GITHUB_WORKSPACE/" in
+            *"/../"*) echo "::error::GITHUB_WORKSPACE must not contain .. segments" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/.git"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git remote add origin "$repo_url"
+          (
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+            export GIT_CONFIG_VALUE_0="$auth_header"
+            export GIT_CONFIG_KEY_1="http.${repo_url}.followRedirects"
+            export GIT_CONFIG_VALUE_1="false"
+            git fetch -q --no-tags origin "$expected_sha" '+refs/heads/*:refs/remotes/origin/*'
+          )
+          auth_header=""
+          unset auth_header
+          git checkout -q -f --detach "$expected_sha"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test -z "$(git status --porcelain)"
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -662,7 +827,62 @@ jobs:
 
     steps:
 
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          printf '%s\n' "$expected_sha" | grep -qxE '[0-9a-f]{40}' || {
+            echo "::error::event head is not a lowercase 40-hex SHA" >&2
+            exit 1
+          }
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for the GitHub mirror checkout}"
+          repo_url="${{ github.server_url }}/${{ github.repository }}.git"
+          github_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+          auth_header="Authorization: Basic $(printf '%s' "x-access-token:${github_token}" | base64 | tr -d '\r\n')"
+          github_token=""
+          unset github_token
+
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ ! -d "$GITHUB_WORKSPACE" ] || [ -L "$GITHUB_WORKSPACE" ]; then
+            echo "::error::GITHUB_WORKSPACE must be an existing non-symlink directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            /*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must be absolute" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_WORKSPACE" in
+            *[!/]*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must not be the filesystem root" >&2; exit 1 ;;
+          esac
+          case "/$GITHUB_WORKSPACE/" in
+            *"/../"*) echo "::error::GITHUB_WORKSPACE must not contain .. segments" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/.git"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git remote add origin "$repo_url"
+          (
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+            export GIT_CONFIG_VALUE_0="$auth_header"
+            export GIT_CONFIG_KEY_1="http.${repo_url}.followRedirects"
+            export GIT_CONFIG_VALUE_1="false"
+            git fetch -q --no-tags origin "$expected_sha" '+refs/heads/*:refs/remotes/origin/*'
+          )
+          auth_header=""
+          unset auth_header
+          git checkout -q -f --detach "$expected_sha"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test -z "$(git status --porcelain)"
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -1113,7 +1333,62 @@ jobs:
       CI_PACKAGE_HTTPS_PROXY: ${{ secrets.CI_PACKAGE_HTTPS_PROXY }}
       CI_PACKAGE_NO_PROXY: ${{ secrets.CI_PACKAGE_NO_PROXY }}
     steps:
+      - name: Checkout exact event commit from GitHub
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          printf '%s\n' "$expected_sha" | grep -qxE '[0-9a-f]{40}' || {
+            echo "::error::event head is not a lowercase 40-hex SHA" >&2
+            exit 1
+          }
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for the GitHub mirror checkout}"
+          repo_url="${{ github.server_url }}/${{ github.repository }}.git"
+          github_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+          auth_header="Authorization: Basic $(printf '%s' "x-access-token:${github_token}" | base64 | tr -d '\r\n')"
+          github_token=""
+          unset github_token
+
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ ! -d "$GITHUB_WORKSPACE" ] || [ -L "$GITHUB_WORKSPACE" ]; then
+            echo "::error::GITHUB_WORKSPACE must be an existing non-symlink directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE" in
+            /*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must be absolute" >&2; exit 1 ;;
+          esac
+          case "$GITHUB_WORKSPACE" in
+            *[!/]*) ;;
+            *) echo "::error::GITHUB_WORKSPACE must not be the filesystem root" >&2; exit 1 ;;
+          esac
+          case "/$GITHUB_WORKSPACE/" in
+            *"/../"*) echo "::error::GITHUB_WORKSPACE must not contain .. segments" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$GITHUB_WORKSPACE/.git"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git remote add origin "$repo_url"
+          (
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+            export GIT_CONFIG_VALUE_0="$auth_header"
+            export GIT_CONFIG_KEY_1="http.${repo_url}.followRedirects"
+            export GIT_CONFIG_VALUE_1="false"
+            git fetch -q --no-tags origin "$expected_sha" '+refs/heads/*:refs/remotes/origin/*'
+          )
+          auth_header=""
+          unset auth_header
+          git checkout -q -f --detach "$expected_sha"
+          git clean -fdx
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          test -z "$(git status --porcelain)"
       - name: Checkout exact event commit from Gitea
+        if: github.server_url != 'https://github.com'
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
