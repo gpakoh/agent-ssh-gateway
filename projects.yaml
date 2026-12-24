@@ -19,6 +19,7 @@ projects:
 
   agent-ssh-gateway:
     root: web_ssh/web-ssh-gateway
+    gitea_repo: gpakoh/agent-ssh-gateway
     type: fastapi
     description: "API-first SSH gateway for agents, CI/CD, and infra teams"
     tags: [gateway, ssh, mcp]
@@ -526,9 +527,25 @@ projects:
 
   wififiles:
     root: WiFiFiles
+    gitea_repo: gpakoh/WiFiFiles
     type: unknown
     description: "WiFiFiles — файловый менеджер и сетевой сервер (HTTP/WebDAV/FTP/SMB) для PocketBook 650. Интерфейс на 4 языках: русский, английский, немецкий, французский"
     tags: []
+
+  minitube:
+    root: minitube
+    gitea_repo: gpakoh/minitube
+    type: desktop
+    description: "Minitube — YouTube desktop application (C++/Qt), xloud fork at 4.0.0.24"
+    tags: [minitube, qt, desktop, youtube]
+
+  xloud-bitrix:
+    root: quart-platform/xloud-bitrix
+    parent: quart-platform
+    gitea_repo: gpakoh/xloud-bitrix
+    type: unknown
+    description: "XLOUD Bitrix integration"
+    tags: [xloud, bitrix]
 
   browser-fetcher-service:
     root: quart-platform/browser-fetcher-service

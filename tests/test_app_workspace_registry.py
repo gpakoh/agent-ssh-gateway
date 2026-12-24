@@ -125,6 +125,34 @@ class TestLoadRegistry:
             assert projects[project_id]["parent"] == "quart-platform"
             assert projects[project_id]["type"] == project_type
 
+    def test_checked_in_registry_covers_every_gitea_repo(self):
+        """Every gpakoh/* repo on Gitea must be reachable from the gateway.
+
+        Coverage is by registry entry (root or gitea_repo pin), not by
+        requiring every entry to carry a pin: most entries resolve through
+        their root checkout. This pins the two gaps found on 2026-12-24:
+        minitube (new fork, no entry at all) and xloud-bitrix (no entry,
+        while xloud/astra have one).
+        """
+        checked_in = Path(__file__).resolve().parents[1] / "projects.yaml"
+        projects = yaml.safe_load(checked_in.read_text(encoding="utf-8"))["projects"]
+        # (registry id, expected root, expected gitea_repo)
+        expected = {
+            "minitube": ("minitube", "gpakoh/minitube"),
+            "xloud-bitrix": ("quart-platform/xloud-bitrix", "gpakoh/xloud-bitrix"),
+            # Lowercase id is canonical (case/separator normalization resolves
+            # the gitea_repo's exact-case name); the pin is what matters.
+            "wififiles": ("WiFiFiles", "gpakoh/WiFiFiles"),
+            "agent-ssh-gateway": ("web_ssh/web-ssh-gateway", "gpakoh/agent-ssh-gateway"),
+        }
+        for project_id, (root, repo) in expected.items():
+            assert projects[project_id]["root"] == root, project_id
+            assert projects[project_id]["gitea_repo"] == repo, project_id
+        # The case-sensitive NOD_android pin and the ollama-manager pin
+        # must stay explicit: deploy preflight compares them verbatim.
+        assert projects["nod_android"]["gitea_repo"] == "gpakoh/NOD_android"
+        assert projects["ollama-manager"]["gitea_repo"] == "gpakoh/ollama-manager"
+
     def test_load_valid_yaml(self, registry_root, yaml_path):
         projects, root = load_registry(str(yaml_path))
         assert "web-ssh-gateway" in projects
