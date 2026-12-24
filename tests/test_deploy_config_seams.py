@@ -550,6 +550,35 @@ class TestCiSmokeGatewayUsesHttpCheckNotHealthStatus:
         assert 'docker exec "$GW_ID"' in window
         assert '/health' in window
 
+    def test_smoke_runner_loss_window_is_bounded_and_pr_scoped(self):
+        """The #985 acceptance window must stay a bounded, PR-only pause.
+
+        The window exists so a runner loss can be injected by hand while
+        the smoke fixtures are up. It must never pause a release push,
+        must never run for other branches, and must fail (not hang) if no
+        fault is injected. The EXIT cleanup trap is installed before the
+        fixtures start, so the window cannot leak smoke containers.
+        """
+        text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        window_start = next(
+            i for i, line in enumerate(lines) if "Runner-loss acceptance window" in line
+        )
+        # The guard line precedes the first "Runner-loss acceptance window"
+        # mention; include it so the PR scoping is asserted too.
+        window = "\n".join(lines[window_start - 1 : window_start + 12])
+        assert (
+            "github.event_name == 'pull_request' && "
+            "github.event.pull_request.head.ref == 'test/smoke-runner-loss-985'"
+        ) in window
+        assert "sleep 180" in window
+        assert "Runner-loss acceptance window expired without injection" in window
+        assert 'exit 1' in window
+        trap_idx = next(
+            i for i, line in enumerate(lines) if "trap 'rc=$?; cleanup || true" in line
+        )
+        assert trap_idx < window_start, "EXIT cleanup trap must precede the acceptance window"
+
     def test_gateway_standalone_smoke_fails_redis_fast_without_a_peer(self):
         text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
         assert "-e REDIS_URL=redis://127.0.0.1:1/0" in text
@@ -2302,7 +2331,18 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         )
         # Execute the real creation/trap prefix with a fake Engine. It must
         # not stop a name collision, remove volumes, or probe a foreign ID.
-        prefix = smoke.split("fail=false", 1)[0].replace("${{ github.run_id }}", "12345")
+        # The #985 acceptance window is gated on a ${{ }} expression the
+        # Actions runner evaluates before the shell sees it; substitute a
+        # literal false so this harness exercises the fall-through path
+        # exactly as a non-window run would.
+        prefix = (
+            smoke.split("fail=false", 1)[0]
+            .replace("${{ github.run_id }}", "12345")
+            .replace(
+                "${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'test/smoke-runner-loss-985' }}",
+                "false",
+            )
+        )
         stub = r'''
 docker() {
     case "$1 $2" in
