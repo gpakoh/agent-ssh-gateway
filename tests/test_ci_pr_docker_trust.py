@@ -61,7 +61,11 @@ def test_github_mirror_checkout_uses_actions_checkout_without_gitea_token() -> N
     for name in ("scope", "test", "test-gates", "coverage", "e2e"):
         steps = jobs[name]["steps"]
         github_checkout = next(
-            (s for s in steps if s.get("uses", "").startswith("actions/checkout")),
+            (
+                s
+                for s in steps
+                if s.get("name") == "Checkout exact event commit from GitHub"
+            ),
             None,
         )
         gitea_checkout = next(
@@ -74,8 +78,14 @@ def test_github_mirror_checkout_uses_actions_checkout_without_gitea_token() -> N
         )
         assert github_checkout is not None, name
         assert github_checkout.get("if") == "github.server_url == 'https://github.com'", name
-        assert github_checkout.get("with", {}).get("ref") == (
-            "${{ github.event.pull_request.head.sha || github.sha }}"
+        # No third-party action: act_runner prepares every `uses:` action
+        # before evaluating `if`, and Gitea runners cannot reach
+        # github.com/actions/checkout. The mirror checkout is the same
+        # exact-SHA fetch, authenticated with github.token.
+        assert "uses" not in github_checkout, name
+        assert github_checkout.get("env") == {"GITHUB_TOKEN": "${{ github.token }}"}, name
+        assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in github_checkout.get(
+            "run", ""
         ), name
         assert gitea_checkout is not None, name
         assert gitea_checkout.get("if") == "github.server_url != 'https://github.com'", name

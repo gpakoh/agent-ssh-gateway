@@ -1189,12 +1189,16 @@ class TestDocsOnlyPushDoesNotDeployRuntime:
             assert "paths" not in wf[True][trigger]
         scope = wf["jobs"]["scope"]
         assert scope["outputs"]["full_ci"] == "${{ steps.classify.outputs.full_ci }}"
-        # GitHub mirror (no GITEA_TOKEN secret): actions/checkout first,
-        # Gitea exact-SHA fetch second, both gated by github.server_url.
+        # GitHub mirror (no GITEA_TOKEN secret): exact-SHA fetch with
+        # github.token first, Gitea fetch second, both gated by
+        # github.server_url. No third-party action: act_runner prepares
+        # every `uses:` action before evaluating `if`.
         github_checkout, checkout = scope["steps"][0], scope["steps"][1]
         assert github_checkout["name"] == "Checkout exact event commit from GitHub"
         assert github_checkout["if"] == "github.server_url == 'https://github.com'"
-        assert github_checkout["uses"] == "actions/checkout@v7"
+        assert "uses" not in github_checkout
+        assert github_checkout["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
+        assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in github_checkout["run"]
         assert checkout["name"] == "Checkout exact event commit from Gitea"
         assert checkout["if"] == "github.server_url != 'https://github.com'"
         assert checkout["env"] == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}
@@ -2515,15 +2519,15 @@ class TestLocalPythonQualification:
             serialized = json.dumps(job)
             assert "actions/setup-python" not in serialized, job_name
 
-            # GitHub mirror: actions/checkout with the exact event SHA, no
-            # GITEA_TOKEN. Gitea: the exact-SHA fetch below it.
+            # GitHub mirror: exact-SHA fetch with github.token, no
+            # GITEA_TOKEN and no third-party action. Gitea: the exact-SHA
+            # fetch below it.
             github_checkout, checkout = job["steps"][0], job["steps"][1]
             assert github_checkout["name"] == "Checkout exact event commit from GitHub", job_name
             assert github_checkout["if"] == "github.server_url == 'https://github.com'", job_name
-            assert github_checkout["uses"] == "actions/checkout@v7", job_name
-            assert github_checkout["with"]["ref"] == (
-                "${{ github.event.pull_request.head.sha || github.sha }}"
-            ), job_name
+            assert "uses" not in github_checkout, job_name
+            assert github_checkout["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}, job_name
+            assert 'expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"' in github_checkout["run"], job_name
             assert checkout["name"] == "Checkout exact event commit from Gitea", job_name
             assert checkout["if"] == "github.server_url != 'https://github.com'", job_name
             assert checkout["env"] == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}, job_name
