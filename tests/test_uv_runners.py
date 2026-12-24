@@ -2438,6 +2438,11 @@ class TestRunUvToolContract:
         from mcp_client_tools import _run_uv_tool
 
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        # Locked on the pre-submission probe: the primary frozen run is
+        # submitted and only then fails, exercising the post-failure
+        # standalone fallback safety net (no-lock projects take the
+        # read-only fallback before any primary submission).
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         uv_error = "error: Unable to find lockfile at `uv.lock`, but `--frozen` was provided.\n"
 
         class MissingLockClient:
@@ -2516,6 +2521,10 @@ class TestRunUvToolContract:
         from mcp_client_tools import _run_uv_tool
 
         monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: Path("/project"))
+        # Locked on the pre-submission probe: the primary frozen run is
+        # submitted and only then fails during sync, exercising the
+        # post-failure external fallback safety net.
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
         client = self._make_mock(
             exit_code=2,
             stdout="error: No `pyproject.toml` found in current directory or any parent directory\n",
@@ -3770,6 +3779,215 @@ class TestSyncRunPytestReadonlyFallback:
         assert "uv sync --frozen" in captured["stdin"]
         assert "TMP_ROOT=" not in captured["stdin"]
         assert '"$TMP_ROOT"' not in captured["stdin"]
+
+
+class TestNoLockPreSubmissionRouting882:
+    """Issue #882: pytest/ruff/mypy without uv.lock must take the read-only
+    fallback before any primary frozen submission, sync and async alike.
+    compileall needs no lock and stays on the primary path."""
+
+    def _nolock_project(self, monkeypatch, tmp_path):
+        project_dir = tmp_path / "nolock-project"
+        project_dir.mkdir()
+        (project_dir / "pyproject.toml").write_text(
+            '[project]\nname = "nolock"\nversion = "0.0.0"\n', encoding="utf-8",
+        )
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project_dir)
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: False)
+        return project_dir
+
+    @pytest.mark.parametrize("tool", ["pytest", "ruff", "mypy"])
+    def test_no_lock_sync_uses_readonly_fallback_before_primary(
+        self, monkeypatch, tmp_path, tool
+    ):
+        from mcp_client_tools import _run_uv_tool
+
+        project_dir = self._nolock_project(monkeypatch, tmp_path)
+        built: list[tuple[str, str]] = []
+
+        def fake_readonly_builder(tool_key, project, targets, **kwargs):
+            built.append((tool_key, project))
+            return f"readonly-fallback:{tool_key}"
+
+        monkeypatch.setattr(
+            "mcp_client_tools._build_readonly_fallback_script", fake_readonly_builder,
+        )
+        calls: list[tuple[str, str]] = []
+        submitted: dict[str, object] = {}
+
+        class RecordingClient:
+            def execute_raw(self, cmd, **kw):
+                calls.append(("execute_raw", cmd))
+                if cmd == "command -v uv":
+                    return {"job_id": "j-check"}
+                raise AssertionError(f"primary submission must not happen: {cmd!r}")
+
+            def wait_job(self, job_id, **kw):
+                assert job_id == "j-check"
+                return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+
+            def execute_project_script(self, project, script, timeout_s=300):
+                calls.append(("execute_project_script", project))
+                submitted.update(project=project, script=script, timeout_s=timeout_s)
+                return {
+                    "exit_code": 0,
+                    "stdout": f"{tool} OK",
+                    "stderr": "",
+                    "job_id": "j-fallback",
+                }
+
+            def execute_project_script_async(self, project, script):
+                raise AssertionError("sync path must not submit async")
+
+        result = _run_uv_tool(
+            RecordingClient(), "proj", tool, f"run_{tool}", target=["."],
+        )
+
+        assert built == [(tool, str(project_dir))]
+        assert calls == [
+            ("execute_raw", "command -v uv"),
+            ("execute_project_script", "proj"),
+        ]
+        assert submitted["script"] == f"readonly-fallback:{tool}"
+        assert submitted["timeout_s"] == 300
+        assert result["ok"] is True
+        assert result["result"]["outcome"] == "passed"
+        assert result["result"]["job_id"] == "j-fallback"
+        assert result["result"]["stdout"] == f"{tool} OK"
+
+    @pytest.mark.parametrize("tool", ["ruff", "mypy"])
+    def test_no_lock_sync_fallback_failure_uses_fallback_result(
+        self, monkeypatch, tmp_path, tool
+    ):
+        from mcp_client_tools import _run_uv_tool
+
+        self._nolock_project(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            "mcp_client_tools._build_readonly_fallback_script",
+            lambda *a, **kw: "readonly-fallback",
+        )
+
+        class FailingClient:
+            def execute_raw(self, cmd, **kw):
+                assert cmd == "command -v uv"
+                return {"job_id": "j-check"}
+
+            def wait_job(self, job_id, **kw):
+                return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+
+            def execute_project_script(self, project, script, timeout_s=300):
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": "2 failed",
+                    "job_id": "j-fallback",
+                }
+
+        result = _run_uv_tool(
+            FailingClient(), "proj", tool, f"run_{tool}", target=["."],
+        )
+
+        assert result["ok"] is False
+        assert result["error"]["code"] == "CHECK_FAILED"
+        assert result["result"]["outcome"] == "failed"
+        assert result["result"]["exit_code"] == 1
+        assert result["result"]["stderr"] == "2 failed"
+
+    @pytest.mark.parametrize("tool", ["ruff", "mypy"])
+    def test_locked_project_keeps_primary_path(self, monkeypatch, tmp_path, tool):
+        from mcp_client_tools import _run_uv_tool
+
+        project_dir = tmp_path / "locked-project"
+        project_dir.mkdir()
+        (project_dir / "pyproject.toml").write_text(
+            '[project]\nname = "locked"\nversion = "0.0.0"\n', encoding="utf-8",
+        )
+        (project_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        monkeypatch.setattr("mcp_client_tools._resolve_project", lambda _: project_dir)
+        monkeypatch.setattr("mcp_client_tools._project_has_uv_lock", lambda _: True)
+        captured: dict[str, str] = {}
+
+        class CapturingClient:
+            def execute_raw(self, cmd, **kw):
+                if cmd == "command -v uv":
+                    return {"job_id": "j-check"}
+                assert cmd == "sh"
+                captured["stdin"] = kw["stdin"]
+                return {"job_id": "j-primary"}
+
+            def wait_job(self, job_id, **kw):
+                if job_id == "j-check":
+                    return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+                return {
+                    "exit_code": 0,
+                    "stdout": f"{tool} OK",
+                    "stderr": "",
+                    "job_id": "j-primary",
+                }
+
+            def execute_project_script(self, *args, **kwargs):
+                raise AssertionError("locked project must not use the no-lock fallback")
+
+        result = _run_uv_tool(
+            CapturingClient(), "proj", tool, f"run_{tool}", target=["."],
+        )
+
+        assert result["ok"] is True
+        assert result["result"]["job_id"] == "j-primary"
+        assert "uv sync --frozen" in captured["stdin"]
+        assert "TMP_ROOT=" not in captured["stdin"]
+
+    @pytest.mark.parametrize("tool", ["ruff", "mypy"])
+    def test_no_lock_async_uses_readonly_fallback_async(self, monkeypatch, tmp_path, tool):
+        from mcp_client_tools import _run_uv_tool
+
+        self._nolock_project(monkeypatch, tmp_path)
+        built: list[tuple[str, int]] = []
+
+        def fake_readonly_builder(tool_key, project, targets, **kwargs):
+            built.append((tool_key, kwargs["timeout_seconds"]))
+            return f"readonly-fallback:{tool_key}"
+
+        monkeypatch.setattr(
+            "mcp_client_tools._build_readonly_fallback_script", fake_readonly_builder,
+        )
+        calls: list[tuple[str, str]] = []
+
+        class AsyncClient:
+            async_job_timeout = 3600
+
+            def execute_raw(self, cmd, **kw):
+                calls.append(("execute_raw", cmd))
+                if cmd == "command -v uv":
+                    return {"job_id": "j-check"}
+                raise AssertionError(f"primary submission must not happen: {cmd!r}")
+
+            def wait_job(self, job_id, **kw):
+                assert job_id == "j-check"
+                return {"exit_code": 0, "stdout": "/usr/bin/uv", "stderr": ""}
+
+            def execute_project_script(self, *args, **kwargs):
+                raise AssertionError("async path must not submit synchronously")
+
+            def execute_project_script_async(self, project, script):
+                calls.append(("execute_project_script_async", project))
+                assert script == f"readonly-fallback:{tool}"
+                return {"job_id": "j-fallback-async"}
+
+        result = _run_uv_tool(
+            AsyncClient(), "proj", tool, f"run_{tool}", target=["."], async_submit=True,
+        )
+
+        assert built == [(tool, 3570)]
+        assert calls == [
+            ("execute_raw", "command -v uv"),
+            ("execute_project_script_async", "proj"),
+        ]
+        assert result["ok"] is True
+        assert result["result"]["job_id"] == "j-fallback-async"
+        assert result["result"]["status"] == "running"
+        assert result["result"]["outcome"] == "started"
+        assert "Project has no uv.lock" in result["meta"]["warnings"][0]
 
 
 def test_redact_project_root_replaces_abs_paths():

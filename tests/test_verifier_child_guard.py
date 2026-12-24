@@ -569,6 +569,9 @@ def test_real_verifier_sync_job_has_bounded_child_command_and_wait_budgets(monke
     assert 110 < _VERIFIER_CHILD_SECONDS < VERIFIER_SYNC_COMMAND_TIMEOUT_S
     assert VERIFIER_SYNC_COMMAND_TIMEOUT_S < VERIFIER_SYNC_WAIT_TIMEOUT_S <= 300
     monkeypatch.setattr(tools, "_resolve_project", lambda _: Path("/work/proj"))
+    # Locked project: the primary frozen script is submitted (the no-lock
+    # pre-submission fallback must not intercept this budget contract).
+    monkeypatch.setattr(tools, "_project_has_uv_lock", lambda _: True)
 
     class Client:
         def __init__(self):
