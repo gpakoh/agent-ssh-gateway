@@ -151,6 +151,8 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "supervisor_reconcile_candidate_registry": ["mcp:admin"],
     "supervisor_unregister_project": ["mcp:admin"],
     "prepare_candidate_clone": ["mcp:repo", "mcp:admin"],
+    "candidate_preparation_status": ["mcp:repo", "mcp:admin"],
+    "candidate_preparation_cancel": ["mcp:repo", "mcp:admin"],
     "candidate_adopt": ["mcp:repo", "mcp:admin"],
     "candidate_reconcile_lineage": ["mcp:repo", "mcp:admin"],
     "candidate_cleanup": ["mcp:repo", "mcp:admin"],
