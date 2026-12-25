@@ -397,8 +397,8 @@ async def lifespan(app: FastAPI):
     # Initialize Persistent Sessions If Configured
     state.session_store = None
     if settings.persistent_sessions_enabled and settings.database_url:
+        state.session_store = SessionStore(settings.database_url)
         try:
-            state.session_store = SessionStore(settings.database_url)
             await state.session_store.connect()
             logger.info("Persistent Session Store Connected")
 
@@ -408,16 +408,12 @@ async def lifespan(app: FastAPI):
                 logger.info(
                     "Restored %d sessions from persistent storage (%d failed)", restored, failed
                 )
+            state.session_store._sessions_restored_after_recovery = True
         except Exception as exc:
+            # Keep the disconnected store object: /health reconnects it
+            # (and restores persisted sessions) once PostgreSQL returns.
+            # Discarding it here would make cold-start recovery impossible.
             logger.warning("Persistent session store not ready: %s", exc)
-            if state.session_store is not None:
-                try:
-                    await state.session_store.disconnect()
-                except Exception:
-                    logger.warning(
-                        "Failed to close unusable persistent session store", exc_info=True
-                    )
-            state.session_store = None
 
     # Durable job recovery must run only after the persistent-session
     # restoration phase has completed. recover_job() also verifies that the
@@ -1295,7 +1291,9 @@ async def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
     except Exception:
         pass  # Legacy or malformed limit: retain bounded default backoff.
     bucket_class = _request_bucket_class(request)
-    bucket_id = rate_limit_bucket_id(request, bucket_class=bucket_class) if request is not None else None
+    bucket_id = (
+        rate_limit_bucket_id(request, bucket_class=bucket_class) if request is not None else None
+    )
     body = _err(
         429,
         f"Rate limit exceeded: {exc.detail}",
