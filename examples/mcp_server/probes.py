@@ -3,9 +3,12 @@
 Caller-supplied targets are fail-closed: only GET/HEAD over http/https,
 only hosts in the ``MCP_PROBE_ALLOWED_HOSTS`` allowlist (default loopback
 only), no credentials in URLs, no ``..`` path segments, no redirects
-followed, bounded timeout and response body. Transport failures are typed
-``PROBE_UNAVAILABLE`` errors with a fixed ``error_class``; non-2xx HTTP
-responses are successful tool calls reporting ``outcome: "failed"``.
+followed, bounded timeout and response body. HTTPS certificates are
+verified by default; ``MCP_PROBE_CA_BUNDLE`` may point at a PEM CA bundle
+for private/test endpoints (verification is never disabled).
+Transport failures are typed ``PROBE_UNAVAILABLE`` errors with a fixed
+``error_class``; non-2xx HTTP responses are successful tool calls reporting
+``outcome: "failed"``.
 
 Audit: every allow/deny decision is recorded best-effort through the
 server audit logger (same pattern as gateway diagnostics), in addition to
@@ -17,6 +20,7 @@ from __future__ import annotations
 import errno
 import os
 import socket
+import ssl
 import time
 import urllib.parse
 from typing import Any
@@ -46,6 +50,13 @@ def _allowed_hosts() -> frozenset[str]:
         for entry in raw.split(",")
         if entry.strip() and "*" not in entry and "/" not in entry
     )
+
+
+def _tls_verify() -> bool | ssl.SSLContext:
+    ca_bundle = os.environ.get("MCP_PROBE_CA_BUNDLE", "").strip()
+    if not ca_bundle:
+        return True
+    return ssl.create_default_context(cafile=ca_bundle)
 
 
 def _invalid(tool: str, field: str, allowed: Any) -> dict[str, Any]:
@@ -176,6 +187,7 @@ def probe_http(
             timeout=httpx.Timeout(timeout_s),
             follow_redirects=False,
             trust_env=False,
+            verify=_tls_verify(),
         ) as client:
             with client.stream(method, url) as response:
                 for chunk in response.iter_raw(chunk_size=8192):
@@ -191,7 +203,7 @@ def probe_http(
                 redirect = 300 <= status < 400
                 location = response.headers.get("location") if redirect else None
                 content_type = response.headers.get("content-type")
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, OSError) as exc:
         return _unavailable(
             tool, exc, elapsed_ms=(time.monotonic() - started) * 1000, provenance=provenance
         )
@@ -265,5 +277,8 @@ def probe_tcp(host: str, port: int, timeout_s: int = 5) -> dict[str, Any]:
 
 
 def register_all() -> None:
+    # MCP-only by design: a public HTTP REST route would bypass MCP
+    # authentication, mcp:read scope enforcement, tool-mode gating and the
+    # MCP audit path. See tests/test_probes_mcp_dispatch.py.
     register_tool("probe_http")(probe_http)
     register_tool("probe_tcp")(probe_tcp)
