@@ -73,6 +73,7 @@ def server():
 @pytest.fixture(autouse=True)
 def _clean_probe_env(monkeypatch):
     monkeypatch.delenv("MCP_PROBE_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("MCP_PROBE_CA_BUNDLE", raising=False)
 
 
 # ---------------------------------------------------------------------------
