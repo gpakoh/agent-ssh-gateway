@@ -71,12 +71,27 @@ async def test_reconnect_replaces_engine_and_maker():
         store = SessionStore("postgresql+asyncpg://postgres:pw@db:5432/gateway")
         await store.connect()
         old_maker = store.session_maker
+        # Simulate the pooled engine going dead after a healthy start.
+        old_engine.connect.side_effect = OSError("db went down")
         await store.reconnect()
 
     old_engine.dispose.assert_awaited_once()
     assert store._engine is new_engine
     assert store.session_maker is not old_maker
     new_connection.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_keeps_healthy_engine():
+    engine, _ = _engine_mock()
+    with patch("app.session_store.create_async_engine", return_value=engine) as factory:
+        store = SessionStore("postgresql+asyncpg://postgres:pw@db:5432/gateway")
+        await store.connect()
+        await store.reconnect()
+
+    factory.assert_called_once()
+    engine.dispose.assert_not_awaited()
+    assert store._engine is engine
 
 
 @pytest.mark.asyncio
@@ -89,6 +104,8 @@ async def test_reconnect_failure_leaves_store_disconnected():
     ):
         store = SessionStore("postgresql+asyncpg://postgres:pw@db:5432/gateway")
         await store.connect()
+        # Old engine dead, replacement also fails.
+        old_engine.connect.side_effect = OSError("db went down")
         with pytest.raises(OSError):
             await store.reconnect()
 

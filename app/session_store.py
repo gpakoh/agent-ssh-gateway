@@ -1,5 +1,6 @@
 """Persistent session storage using PostgreSQL."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -252,6 +253,13 @@ class SessionStore:
         self._database_url = database_url
         self._engine: AsyncEngine | None = None
         self._session_maker: async_sessionmaker[AsyncSession] | None = None
+        # Serializes reconnect()/disconnect() so concurrent health probes
+        # cannot race to dispose and rebuild the engine.
+        self._reconnect_lock = asyncio.Lock()
+        # Set when the store has successfully connected and persisted
+        # sessions were restored (lifespan or health recovery). Cleared
+        # on a failed connect so a later recovery re-restores them.
+        self._sessions_restored_after_recovery = False
 
     @property
     def session_maker(self) -> async_sessionmaker[AsyncSession] | None:
@@ -294,6 +302,7 @@ class SessionStore:
                     logger.warning("Failed to dispose unusable engine", exc_info=True)
             self._engine = None
             self._session_maker = None
+            self._sessions_restored_after_recovery = False
             raise
 
     async def reconnect(self):
@@ -303,20 +312,34 @@ class SessionStore:
         PostgreSQL was down at startup or restarted). On failure the store
         is left disconnected (``_engine``/``_session_maker`` are ``None``)
         and the exception propagates; the caller decides whether to retry.
+
+        Serialized: concurrent callers wait, then re-check health under
+        the lock so only one rebuild happens per outage.
         """
-        if self._engine is not None:
-            await self._engine.dispose()
-            self._engine = None
-            self._session_maker = None
-        await self.connect()
+        async with self._reconnect_lock:
+            if self._engine is not None:
+                try:
+                    from sqlalchemy import text
+
+                    async with self._engine.connect() as connection:
+                        await connection.execute(text("SELECT 1"))
+                    return
+                except Exception:
+                    pass
+            if self._engine is not None:
+                await self._engine.dispose()
+                self._engine = None
+                self._session_maker = None
+            await self.connect()
 
     async def disconnect(self):
         """Close database connection and drop engine/session-maker refs."""
-        if self._engine:
-            await self._engine.dispose()
-            logger.info("Disconnected From Postgresql")
-        self._engine = None
-        self._session_maker = None
+        async with self._reconnect_lock:
+            if self._engine:
+                await self._engine.dispose()
+                logger.info("Disconnected From Postgresql")
+            self._engine = None
+            self._session_maker = None
 
     async def save_session(
         self,

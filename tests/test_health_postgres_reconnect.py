@@ -77,12 +77,16 @@ async def test_probe_postgres_unavailable_when_store_missing():
 
 
 @pytest.mark.asyncio
-async def test_probe_postgres_unavailable_when_engine_missing():
+async def test_probe_postgres_reconnects_when_engine_missing():
+    # Cold start: no engine was ever built. The probe must attempt a
+    # reconnect instead of reporting unavailable forever.
     store = MagicMock()
     store._engine = None
-    store.reconnect = AsyncMock()
+    store._sessions_restored_after_recovery = False
+    store.reconnect = AsyncMock(side_effect=OSError("db still down"))
     with patch.object(system, "_state", MagicMock(session_store=store)):
         ok, failure = await system._probe_postgres()
 
-    assert (ok, failure) == (False, "unavailable")
-    store.reconnect.assert_not_awaited()
+    assert ok is False
+    assert failure == "connect_error"
+    store.reconnect.assert_awaited_once()

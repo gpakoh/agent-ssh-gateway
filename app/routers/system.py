@@ -205,12 +205,15 @@ async def _probe_postgres() -> tuple[bool, str | None]:
     keep ``/health`` degraded forever: on the first probe failure, make
     one bounded reconnect attempt and re-probe. A store without a
     reconnect method (test doubles) keeps the old single-probe behavior.
+
+    Cold start: if the store exists but has no engine (initial connect
+    failed in lifespan), reconnect it and restore persisted sessions
+    once PostgreSQL returns, instead of reporting unavailable forever.
     """
     from sqlalchemy import text
 
     store = _state.session_store
-    engine = store._engine if store is not None else None
-    if engine is None:
+    if store is None:
         return False, "unavailable"
 
     async def _select_one() -> None:
@@ -218,6 +221,18 @@ async def _probe_postgres() -> tuple[bool, str | None]:
         # so the re-probe must use the fresh engine, not the captured one.
         async with store._engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
+
+    if store._engine is None:
+        # Cold start: no engine was ever built. Try to build one now.
+        reconnect = getattr(store, "reconnect", None)
+        if not callable(reconnect):
+            return False, "unavailable"
+        try:
+            await asyncio.wait_for(reconnect(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
+        except Exception as exc:
+            return False, _classify_health_failure(exc)
+        await _restore_sessions_after_recovery(store)
+        return await _probe_postgres_after_reconnect(store, _select_one)
 
     try:
         await asyncio.wait_for(_select_one(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
@@ -236,8 +251,34 @@ async def _probe_postgres() -> tuple[bool, str | None]:
         # failure class is the more informative signal.
         return False, first_failure
 
-    # Re-probe against the fresh engine; a still-failing probe reports
-    # its own failure class.
+    await _restore_sessions_after_recovery(store)
+    return await _probe_postgres_after_reconnect(store, _select_one)
+
+
+async def _restore_sessions_after_recovery(store) -> None:
+    """Restore persisted sessions after a successful reconnect.
+
+    Best-effort: a failure here must not mask the probe result, and the
+    sessions are re-attempted on the next successful reconnect only if
+    the store was cold. Guarded by a flag so a flapping engine does not
+    re-run the restore on every probe.
+    """
+    if getattr(store, "_sessions_restored_after_recovery", False):
+        return
+    manager = getattr(_state, "manager", None)
+    if manager is None:
+        return
+    try:
+        from app.main import _restore_persisted_sessions
+
+        await _restore_persisted_sessions(store, manager)
+        store._sessions_restored_after_recovery = True
+    except Exception:
+        pass
+
+
+async def _probe_postgres_after_reconnect(store, _select_one) -> tuple[bool, str | None]:
+    """Re-probe against the fresh engine after a reconnect."""
     try:
         await asyncio.wait_for(_select_one(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
         return True, None
