@@ -259,9 +259,25 @@ class SessionStore:
         return self._session_maker
 
     async def connect(self):
-        """Initialize database connection."""
+        """Initialize database connection, proving reachability first.
+
+        Creating the engine alone does not open a connection, so a store
+        started while PostgreSQL is down would otherwise report success
+        while the pool holds dead connections and ``/health`` stays
+        degraded forever. Verify with ``SELECT 1`` and dispose the
+        half-built engine on failure so callers see a clean failure.
+        """
+        engine = None
         try:
-            self._engine = create_async_engine(self._database_url, echo=False)
+            engine = create_async_engine(
+                self._database_url,
+                echo=False,
+                pool_pre_ping=True,
+                pool_recycle=300,
+            )
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+            self._engine = engine
             self._session_maker = async_sessionmaker(
                 self._engine, class_=AsyncSession, expire_on_commit=False
             )
@@ -271,13 +287,36 @@ class SessionStore:
             logger.info("Connected To Postgresql Session Store")
         except Exception as exc:
             logger.error("Failed to connect to PostgreSQL: %s", exc)
+            if engine is not None:
+                try:
+                    await engine.dispose()
+                except Exception:
+                    logger.warning("Failed to dispose unusable engine", exc_info=True)
+            self._engine = None
+            self._session_maker = None
             raise
 
+    async def reconnect(self):
+        """Replace the engine with a fresh one, proving reachability.
+
+        Used when a health probe finds the pooled connections dead (e.g.
+        PostgreSQL was down at startup or restarted). On failure the store
+        is left disconnected (``_engine``/``_session_maker`` are ``None``)
+        and the exception propagates; the caller decides whether to retry.
+        """
+        if self._engine is not None:
+            await self._engine.dispose()
+            self._engine = None
+            self._session_maker = None
+        await self.connect()
+
     async def disconnect(self):
-        """Close database connection."""
+        """Close database connection and drop engine/session-maker refs."""
         if self._engine:
             await self._engine.dispose()
             logger.info("Disconnected From Postgresql")
+        self._engine = None
+        self._session_maker = None
 
     async def save_session(
         self,

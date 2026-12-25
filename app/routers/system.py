@@ -199,7 +199,13 @@ async def _probe_redis() -> tuple[bool, str | None]:
 
 
 async def _probe_postgres() -> tuple[bool, str | None]:
-    """Actively verify the persistent-session PostgreSQL engine."""
+    """Actively verify the persistent-session PostgreSQL engine.
+
+    A dead pooled engine (e.g. PostgreSQL was down at startup) must not
+    keep ``/health`` degraded forever: on the first probe failure, make
+    one bounded reconnect attempt and re-probe. A store without a
+    reconnect method (test doubles) keeps the old single-probe behavior.
+    """
     from sqlalchemy import text
 
     store = _state.session_store
@@ -208,9 +214,30 @@ async def _probe_postgres() -> tuple[bool, str | None]:
         return False, "unavailable"
 
     async def _select_one() -> None:
-        async with engine.connect() as connection:
+        # Read the engine per attempt: reconnect() replaces store._engine,
+        # so the re-probe must use the fresh engine, not the captured one.
+        async with store._engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
 
+    try:
+        await asyncio.wait_for(_select_one(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
+        return True, None
+    except Exception as exc:
+        first_failure = _classify_health_failure(exc)
+
+    reconnect = getattr(store, "reconnect", None)
+    if not callable(reconnect):
+        return False, first_failure
+
+    try:
+        await asyncio.wait_for(reconnect(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
+    except Exception:
+        # Reconnect itself failed (or is not awaitable): the first probe
+        # failure class is the more informative signal.
+        return False, first_failure
+
+    # Re-probe against the fresh engine; a still-failing probe reports
+    # its own failure class.
     try:
         await asyncio.wait_for(_select_one(), timeout=HEALTH_POSTGRES_TIMEOUT_SECONDS)
         return True, None
@@ -287,20 +314,28 @@ def _command_plane_health(
     """
     if not manager_initialized:
         return CommandPlaneHealth(
-            state="starting", failure_class="not_initialized", retry_after_s=3,
-            build_sha=build_sha, started_at=started_at
+            state="starting",
+            failure_class="not_initialized",
+            retry_after_s=3,
+            build_sha=build_sha,
+            started_at=started_at,
         )
 
     if breaker_probe_failed:
         return CommandPlaneHealth(
-            state="overloaded", failure_class="timeout", retry_after_s=5,
-            build_sha=build_sha, started_at=started_at,
+            state="overloaded",
+            failure_class="timeout",
+            retry_after_s=5,
+            build_sha=build_sha,
+            started_at=started_at,
         )
     if breaker_retry_after_s is not None:
         return CommandPlaneHealth(
-            state="unavailable", failure_class="circuit_open",
+            state="unavailable",
+            failure_class="circuit_open",
             retry_after_s=breaker_retry_after_s,
-            build_sha=build_sha, started_at=started_at,
+            build_sha=build_sha,
+            started_at=started_at,
         )
 
     required = [ssh]
@@ -314,8 +349,11 @@ def _command_plane_health(
         return CommandPlaneHealth(state="ready", build_sha=build_sha, started_at=started_at)
     if "timeout" in failures:
         return CommandPlaneHealth(
-            state="overloaded", failure_class="timeout", retry_after_s=5,
-            build_sha=build_sha, started_at=started_at
+            state="overloaded",
+            failure_class="timeout",
+            retry_after_s=5,
+            build_sha=build_sha,
+            started_at=started_at,
         )
     return CommandPlaneHealth(
         state="unavailable",
