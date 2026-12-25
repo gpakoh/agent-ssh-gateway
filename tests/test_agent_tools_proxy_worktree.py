@@ -3972,7 +3972,10 @@ class TestRuntimeTimeout:
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
         monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
         monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
-        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
+        # 10s (not 2s): the watchdog polls with two python3 heredoc
+        # invocations per cycle, so under CI CPU oversubscription a 2s
+        # deadline can expire before the first poll completes.
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "10")
 
         script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
         result = _run_bounded_shell_tree(
@@ -4002,7 +4005,10 @@ class TestRuntimeTimeout:
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
         monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
         monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
-        monkeypatch.setenv("OPENCODE_RUN_IDLE_TIMEOUT_SECONDS", "2")
+        # 10s (not 2s): the watchdog polls with two python3 heredoc
+        # invocations per cycle, so under CI CPU oversubscription a 2s
+        # deadline can expire before the first poll completes.
+        monkeypatch.setenv("OPENCODE_RUN_IDLE_TIMEOUT_SECONDS", "10")
         monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "30")
 
         script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
@@ -4128,9 +4134,12 @@ class TestRuntimeTimeout:
             monkeypatch.setenv("OPENCODE_STARTUP_RESERVE_BYTES", "0")
             monkeypatch.setenv("OPENCODE_ADMISSION_WAIT_SECONDS", "1")
             monkeypatch.setenv("OPENCODE_ADMISSION_POLL_SECONDS", "1")
-            monkeypatch.setenv("OPENCODE_STARTUP_RESPONSE_TIMEOUT_SECONDS", "1")
-            monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "1")
-            monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
+            # 5s/3s/10s (not 1s/1s/2s): the watchdog polls with two python3
+            # heredoc invocations per cycle, so under CI CPU oversubscription
+            # 1-2s deadlines can expire before the first poll completes.
+            monkeypatch.setenv("OPENCODE_STARTUP_RESPONSE_TIMEOUT_SECONDS", "5")
+            monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "3")
+            monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "10")
 
             script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
             result = _run_bounded_shell_tree(
@@ -4320,9 +4329,12 @@ class TestCancellationLifecycle:
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
         monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
         monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
-        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "2")
-        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "2")
-        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "1")
+        # 10s/3s (not 2s/1s): the watchdog polls with two python3 heredoc
+        # invocations per cycle, so under CI CPU oversubscription 1-2s
+        # deadlines can expire before the first poll completes.
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "10")
+        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "10")
+        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "3")
 
         script = _build_opencode_script(str(artifacts), TASK_ID, None, project_root=str(source))
         result = self._run_script(script, source)
