@@ -53,7 +53,12 @@ RUNNER_HARNESS_TIMEOUT_SECONDS = 60
 PARALLEL_PROXY_HARNESS_TIMEOUT_SECONDS = RUNNER_HARNESS_TIMEOUT_SECONDS * 2
 PINNED_WORKTREE_HARNESS_TIMEOUT_SECONDS = RUNNER_HARNESS_TIMEOUT_SECONDS * 2
 PROXY_RETRY_HARNESS_TIMEOUT_SECONDS = RUNNER_HARNESS_TIMEOUT_SECONDS * 2
-RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS = RUNNER_HARNESS_TIMEOUT_SECONDS * 2
+# Runtime-timeout scenarios poll the watchdog with two python3 heredoc
+# invocations per cycle; under CI CPU contention (4 vCPU, six parallel
+# shards) they can take ~110s, past the 120s harness budget. Keep the
+# application watchdog deadlines (2-3s) unchanged and give the harness
+# the same 300s budget as CI's faulthandler_timeout.
+RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS = RUNNER_HARNESS_TIMEOUT_SECONDS * 5
 TEST_STARTUP_MAX_PROXY_ATTEMPTS = 7
 
 
