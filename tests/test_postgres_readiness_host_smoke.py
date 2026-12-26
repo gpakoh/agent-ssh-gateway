@@ -10,9 +10,12 @@ asserts, against the live stack on the host-smoke runner:
   ``persistent_sessions=true``, ``ready=true`` and
   ``command_plane.state == "ready"`` (not merely ``status == "ok"``).
 
-Skipped (not failed) when docker is unavailable or no live stack is
-present, following the existing host_smoke skip pattern (cf.
-tests/test_mcp_oauth_host_smoke.py, tests/test_mtls_e2e.py).
+Skipped only when the docker CLI itself is unavailable on this runner.
+When docker is present, a missing/unreachable container or an unavailable
+``/health`` is a failure, not a skip: pytest reports skips with exit 0, so
+a skip here would let a DB-down stack pass the CI gate green. The CI
+host-smoke job additionally requires exactly ``3 passed`` and no
+``skipped`` for this file.
 
 Usage:
   python -m pytest tests/test_postgres_readiness_host_smoke.py -v
@@ -41,6 +44,11 @@ def _docker_available() -> bool:
     return shutil.which("docker") is not None
 
 
+def _require_docker() -> None:
+    if not _docker_available():
+        pytest.skip("docker CLI not available on this runner")
+
+
 def _docker_inspect_health(container: str) -> str | None:
     """Return the container's Docker health status, or None if absent."""
     result = subprocess.run(
@@ -60,42 +68,41 @@ def _docker_inspect_health(container: str) -> str | None:
     return result.stdout.strip() or None
 
 
+def _require_healthy(container: str) -> None:
+    """Fail (never skip) when docker is present but the container is not healthy."""
+    _require_docker()
+    status = _docker_inspect_health(container)
+    assert status is not None, (
+        f"container {container} not running or unreachable on this host"
+    )
+    assert status == "healthy", (
+        f"{container} Docker health is {status!r}, expected 'healthy'"
+    )
+
+
 def _fetch_gateway_health() -> dict:
     with urllib.request.urlopen(GATEWAY_HEALTH_URL, timeout=10) as response:
         return json.load(response)
 
 
 def test_mcp_postgres_is_healthy():
-    if not _docker_available():
-        pytest.skip("docker CLI not available on this runner")
-    status = _docker_inspect_health(POSTGRES_CONTAINER)
-    if status is None:
-        pytest.skip(f"container {POSTGRES_CONTAINER} not running on this host")
-    assert status == "healthy", (
-        f"{POSTGRES_CONTAINER} Docker health is {status!r}, expected 'healthy'"
-    )
+    _require_healthy(POSTGRES_CONTAINER)
 
 
 def test_redis_is_healthy():
-    if not _docker_available():
-        pytest.skip("docker CLI not available on this runner")
-    status = _docker_inspect_health(REDIS_CONTAINER)
-    if status is None:
-        pytest.skip(f"container {REDIS_CONTAINER} not running on this host")
-    assert status == "healthy", (
-        f"{REDIS_CONTAINER} Docker health is {status!r}, expected 'healthy'"
-    )
+    _require_healthy(REDIS_CONTAINER)
 
 
 def test_gateway_health_reports_redis_postgres_persistent_sessions_and_command_plane():
-    if not _docker_available():
-        pytest.skip("docker CLI not available on this runner")
-    if _docker_inspect_health(GATEWAY_CONTAINER) is None:
-        pytest.skip(f"container {GATEWAY_CONTAINER} not running on this host")
+    _require_docker()
+    status = _docker_inspect_health(GATEWAY_CONTAINER)
+    assert status is not None, (
+        f"container {GATEWAY_CONTAINER} not running or unreachable on this host"
+    )
     try:
         health = _fetch_gateway_health()
     except (OSError, ValueError, urllib.error.URLError) as exc:
-        pytest.skip(f"gateway /health unavailable on this host: {exc}")
+        pytest.fail(f"gateway /health unavailable on this host: {exc}")
     assert health.get("redis") is True, (
         f"gateway /health redis={health.get('redis')!r}, expected True"
     )

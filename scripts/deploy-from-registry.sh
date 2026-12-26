@@ -870,25 +870,16 @@ alembic_revision() {
   docker exec "$1" alembic current 2>&1 | tail -1 || true
 }
 
-# Reuse the same deployment configuration and master concurrency, but do
-# not pull/rebuild any image, migrate the DB or rewrite last-known-good state.
-if $ACTIVATE_VERIFIER_OVERLAY; then
-  MANUAL_RELEASE_EXPECTED_SHA="$ACTIVATION_EXPECTED_SHA" python3 "$ROOT/scripts/ci_manual_release_guard.py"
-  python3 -m scripts.activate_verifier_overlay \
-    --state-dir "$STATE_DIR" --expected-sha "$ACTIVATION_EXPECTED_SHA" \
-    --image "$ACTIVATION_IMAGE" --base-digest "$ACTIVATION_BASE" \
-    --compose "$COMPOSE" --gateway-repo "$GATEWAY_REPO" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO"
-  exit $?
-fi
-
-log "=== deploy-from-registry: checking for a new image (tag: $DEPLOY_TAG) ==="
-
-# Preflight: fail closed before any pull/up if a bind source is missing or
+# Preflight: fail closed before any pull/up — including the
+# verifier-overlay activation path below — if a bind source is missing or
 # has the wrong type (e.g. a directory planted by an earlier auto-created
 # bind). Never let Docker create it; the volume
 # web-ssh-gateway_mcp_postgres_data must never be reset to re-init.
 # $ROOT/docker is the pinned project directory, so relative sources in
 # docker/docker-compose.yml resolve here and nowhere else.
+# $ROOT is physical (cd -P / realpath), so the containment comparison
+# below cannot false-positive on symlinked ancestors.
+ROOT="$(realpath "$ROOT")"
 check_bind_file() {
   local path="$1"
   if ! test -f "$path"; then
@@ -909,6 +900,19 @@ check_bind_file "$ROOT/docker/mcp-postgres/init.sql"
 if [ -z "${PROJECTS_YAML_PATH:-}" ]; then
   check_bind_file "$ROOT/projects.yaml"
 fi
+
+# Reuse the same deployment configuration and master concurrency, but do
+# not pull/rebuild any image, migrate the DB or rewrite last-known-good state.
+if $ACTIVATE_VERIFIER_OVERLAY; then
+  MANUAL_RELEASE_EXPECTED_SHA="$ACTIVATION_EXPECTED_SHA" python3 "$ROOT/scripts/ci_manual_release_guard.py"
+  python3 -m scripts.activate_verifier_overlay \
+    --state-dir "$STATE_DIR" --expected-sha "$ACTIVATION_EXPECTED_SHA" \
+    --image "$ACTIVATION_IMAGE" --base-digest "$ACTIVATION_BASE" \
+    --compose "$COMPOSE" --gateway-repo "$GATEWAY_REPO" --mcp-repo "$MCP_REPO" --sshd-repo "$SSHD_REPO"
+  exit $?
+fi
+
+log "=== deploy-from-registry: checking for a new image (tag: $DEPLOY_TAG) ==="
 
 # Pull the exact tag we're about to check/deploy directly -- not via
 # `$COMPOSE pull`, which follows docker-compose.yml's own (env-substituted,

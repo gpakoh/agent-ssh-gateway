@@ -8,7 +8,7 @@
 # Example: scripts/deploy.sh web-ssh-gateway mcp-server
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # Ignore any external COMPOSE_PROJECT_DIRECTORY: relative binds in
@@ -25,7 +25,9 @@ echo "BUILD_TIME=${BUILD_TIME}"
 # Preflight: fail closed before any up if a bind source is missing or has
 # the wrong type (e.g. a directory planted by an earlier auto-created bind).
 # Never let Docker create it. $ROOT/docker is the pinned project directory,
-# so relative sources in docker/docker-compose.yml resolve here.
+# so relative sources in docker/docker-compose.yml resolve here. $ROOT is
+# physical (cd -P), so the containment comparison below cannot
+# false-positive on symlinked ancestors.
 check_bind_file() {
   local path="$1"
   if ! test -f "$path"; then
@@ -46,4 +48,14 @@ if [ -z "${PROJECTS_YAML_PATH:-}" ]; then
   check_bind_file "$ROOT/projects.yaml"
 fi
 
+# Extra args go before the pinned flags: docker compose takes the last
+# occurrence of -p/-f/--project-directory, so trailing "$@" could override
+# the pin. Reject any attempt to override it directly instead.
+for arg in "$@"; do
+  case "$arg" in
+    -p|--project|-p=*|--project=*) echo "extra args must not override the pinned compose project" >&2; exit 1 ;;
+    --project-directory|--project-directory=*) echo "extra args must not override the pinned project directory" >&2; exit 1 ;;
+    -f|--file|-f=*|--file=*) echo "extra args must not override the pinned compose file" >&2; exit 1 ;;
+  esac
+done
 docker compose --project-directory "$ROOT/docker" -p web-ssh-gateway -f docker/docker-compose.yml up -d --build "$@"

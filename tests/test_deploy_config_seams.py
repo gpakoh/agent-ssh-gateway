@@ -1900,6 +1900,7 @@ class TestHostSmokeCheckoutIsGiteaLocal:
             "Set up Python",
             "Fail-closed pre-smoke — all three containers must run this commit",
             "OAuth black-box smoke (must be exactly 1 PASS, never SKIP)",
+            "PostgreSQL/Redis readiness host-smoke (must be exactly 3 PASS, never SKIP)",
             "Fail-closed post-OAuth — containers still on this commit",
             "Verify effective key-only SSH auth on both live executors",
             "Make host-smoke (full suite)",
@@ -3528,6 +3529,11 @@ class TestMcpPostgresInitBindIssue1297:
         assert '"$ROOT"/docker/*|"$ROOT"/projects.yaml' in text
         first_pull = text.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
         assert preflight < first_pull, "preflight must run before any docker pull/up"
+        # Preflight runs before the verifier-overlay activation branch, so
+        # activation cannot bypass the bind checks (issue #1297 audit).
+        assert preflight < text.rindex("if $ACTIVATE_VERIFIER_OVERLAY; then")
+        # $ROOT is physicalized so symlinked ancestors cannot false-positive.
+        assert 'ROOT="$(realpath "$ROOT")"' in text
 
     def test_registry_deploy_preflight_covers_projects_yaml_default(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -3543,6 +3549,20 @@ class TestMcpPostgresInitBindIssue1297:
         assert '"$ROOT"/docker/*|"$ROOT"/projects.yaml' in text
         assert 'check_bind_file "$ROOT/projects.yaml"' in text
         assert preflight < text.index("docker compose --project-directory")
+        # Physical ROOT so symlinked ancestors cannot false-positive.
+        assert 'ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"' in text
+
+    def test_local_deploy_rejects_extra_args_overriding_pinned_flags(self):
+        text = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+        assert 'for arg in "$@"' in text
+        assert "must not override the pinned compose project" in text
+        assert "must not override the pinned project directory" in text
+        assert "must not override the pinned compose file" in text
+        # Pinned flags are placed after the guard, so trailing "$@" cannot
+        # override them by last-occurrence-wins.
+        assert text.index("for arg in") < text.index(
+            'docker compose --project-directory "$ROOT/docker"'
+        )
 
     def test_registry_deploy_rejects_external_compose_override(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -3598,7 +3618,20 @@ class TestMcpPostgresInitBindIssue1297:
         assert "mcp-postgres" in text
         assert "postgres" in text and "persistent_sessions" in text
         assert "command_plane" in text and '"ready"' in text
-        assert "pytest.skip" in text
+        # Skip is reserved for a missing docker CLI only; with docker
+        # present, a missing/unreachable container or /health must fail.
+        assert 'pytest.skip("docker CLI not available on this runner")' in text
+        assert text.count("pytest.skip") == 1
+        assert "pytest.fail" in text
+
+    def test_ci_requires_exactly_three_postgres_readiness_passes(self):
+        text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = text.split(
+            "PostgreSQL/Redis readiness host-smoke (must be exactly 3 PASS, never SKIP)"
+        )[1].split("Fail-closed post-OAuth")[0]
+        assert "tests/test_postgres_readiness_host_smoke.py" in step
+        assert 'grep -Eq "3 passed"' in step
+        assert 'grep -Eq "skipped|SKIPPED"' in step
 
     def test_host_smoke_covers_redis_readiness(self):
         path = ROOT / "tests" / "test_postgres_readiness_host_smoke.py"
