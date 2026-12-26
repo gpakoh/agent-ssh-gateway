@@ -247,7 +247,18 @@ def _resolve_registry_config_dir() -> Path:
 # job instead of starting a duplicate clone; the core's lineage lock and
 # registry check remain the second line of defence.
 _PREPARATION_JOBS: dict[str, dict[str, Any]] = {}
+# Archive of every preparation job by ``job_id`` so terminal jobs stay
+# queryable via ``candidate_preparation_status`` after they are evicted
+# from the dedup map. ``_PREPARATION_JOBS`` only holds jobs that may still
+# dedup a resubmit: ``running`` and ``completed``. Terminal
+# ``cancelled``/``failed``/``cancelled_after_registration`` jobs are evicted
+# lazily (on submit / lineage check) so a resubmit starts a fresh job.
+_PREPARATION_JOB_ARCHIVE: dict[str, dict[str, Any]] = {}
 _PREPARATION_JOBS_LOCK = threading.Lock()
+_PREPARATION_DEDUP_STATUSES = frozenset({"running", "completed"})
+_TERMINAL_PREPARATION_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "cancelled_after_registration"}
+)
 
 
 def _preparation_job_key(project: str, branch: str, base_ref: str | None) -> str:
@@ -259,6 +270,23 @@ def _reset_candidate_preparation_jobs() -> None:
     """Test-only helper: drop all tracked preparation jobs."""
     with _PREPARATION_JOBS_LOCK:
         _PREPARATION_JOBS.clear()
+        _PREPARATION_JOB_ARCHIVE.clear()
+
+
+def _evict_terminal_preparation_jobs_locked() -> None:
+    """Drop terminal jobs from the dedup map (caller holds the lock).
+
+    Terminal jobs remain queryable via ``_PREPARATION_JOB_ARCHIVE`` so
+    ``candidate_preparation_status`` keeps reporting their real outcome,
+    but a resubmit of the same key must not dedup onto them.
+    """
+    for key in [
+        key
+        for key, job in _PREPARATION_JOBS.items()
+        if job["status"] not in _PREPARATION_DEDUP_STATUSES
+    ]:
+        _PREPARATION_JOB_ARCHIVE[_PREPARATION_JOBS[key]["job_id"]] = _PREPARATION_JOBS[key]
+        del _PREPARATION_JOBS[key]
 
 
 def _preparation_job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
@@ -385,9 +413,16 @@ def _run_candidate_preparation_job(job: dict[str, Any]) -> None:
 def _submit_candidate_preparation_job(
     project: str, branch: str, base_ref: str | None
 ) -> dict[str, Any]:
-    """Submit (or dedup-return) one async preparation job."""
+    """Submit (or dedup-return) one async preparation job.
+
+    Only ``running`` and ``completed`` jobs dedup a resubmit of the same
+    (project, branch, base_ref) key. Terminal ``cancelled``/``failed``/
+    ``cancelled_after_registration`` jobs are evicted so a resubmit starts
+    a fresh job with a new ``job_id`` and fresh cancel event/thread.
+    """
     key = _preparation_job_key(project, branch, base_ref)
     with _PREPARATION_JOBS_LOCK:
+        _evict_terminal_preparation_jobs_locked()
         existing = _PREPARATION_JOBS.get(key)
         if existing is not None:
             return existing
@@ -405,6 +440,7 @@ def _submit_candidate_preparation_job(
             "project_id": None,
         }
         _PREPARATION_JOBS[key] = job
+        _PREPARATION_JOB_ARCHIVE[job["job_id"]] = job
     thread = threading.Thread(
         target=_run_candidate_preparation_job,
         args=(job,),
@@ -417,10 +453,7 @@ def _submit_candidate_preparation_job(
 
 def _find_candidate_preparation_job(job_id: str) -> dict[str, Any] | None:
     with _PREPARATION_JOBS_LOCK:
-        for job in _PREPARATION_JOBS.values():
-            if job["job_id"] == job_id:
-                return job
-    return None
+        return _PREPARATION_JOB_ARCHIVE.get(job_id)
 
 
 def _reset_project_registry_caches() -> bool:
@@ -828,7 +861,9 @@ def prepare_candidate_clone(
     "running", "outcome": "started"}``; poll
     ``candidate_preparation_status`` for phase progress and
     ``candidate_preparation_cancel`` to request cancellation. Re-submitting
-    the same (project, branch, base_ref) returns the existing job.
+    the same (project, branch, base_ref) returns the existing job while it
+    is running or completed; after a terminal cancellation or failure a
+    new job is started.
     """
 
     def _fn() -> dict[str, Any]:
@@ -850,7 +885,9 @@ def prepare_candidate_clone(
                     (
                         job
                         for job in _PREPARATION_JOBS.values()
-                        if job["project"] == project and job["branch"] == branch
+                        if job["project"] == project
+                        and job["branch"] == branch
+                        and job["status"] not in _TERMINAL_PREPARATION_STATUSES
                     ),
                     None,
                 )
@@ -869,18 +906,11 @@ def prepare_candidate_clone(
                     },
                 )
             job = _submit_candidate_preparation_job(project, branch, base_ref)
-            if job["status"] == "completed" and job.get("result") is not None:
+            if job["status"] != "running":
                 return _preparation_job_snapshot(job)
-            return {
-                "job_id": job["job_id"],
-                "status": "running",
-                "outcome": "started",
-                "project": project,
-                "branch": branch,
-                "base_ref": base_ref,
-                "phase": "resolving",
-                "phases": ["resolving"],
-            }
+            snapshot = _preparation_job_snapshot(job)
+            snapshot["outcome"] = "started"
+            return snapshot
         config_dir = _resolve_registry_config_dir()
         journal_root = _journal_root_for_project("workspace-registry", config_dir)
         try:
