@@ -1,9 +1,10 @@
 """Tests for the bounded read-only MCP ``execute_diagnostic`` tool (#1119).
 
 The diagnostic validator runs locally in the gateway adapter before any
-network call: an allowlisted argv is forwarded to the existing
-``execute_argv`` path with a capped timeout; anything else returns a typed
-``DIAGNOSTIC_DENIED`` error and never reaches the server.
+network call: an allowlisted argv is forwarded to the dedicated
+``/api/ssh/execute-diagnostic`` endpoint with a capped timeout; anything
+else returns a typed ``DIAGNOSTIC_DENIED`` error and never reaches the
+server. The server re-validates with the same SSOT (app/diagnostic_policy.py).
 """
 
 import os
@@ -30,7 +31,7 @@ def _set_auth_mode():
 @pytest.fixture()
 def fake_client():
     client = MagicMock()
-    client.execute_argv.return_value = {
+    client.execute_diagnostic.return_value = {
         "exit_code": 0,
         "stdout": "3.12.2",
         "stderr": "",
@@ -96,16 +97,15 @@ ALLOW_CASES = [
 
 
 @pytest.mark.parametrize("argv", ALLOW_CASES)
-def test_allowlist_forwards_to_execute_argv(wired, fake_client, argv):
+def test_allowlist_forwards_to_execute_diagnostic(wired, fake_client, argv):
     result = _diagnostic(wired, argv)
 
     assert result["ok"] is True, result
     assert result["tool"] == "execute_diagnostic"
     assert result["result"]["exit_code"] == 0
     assert result["result"]["stdout"] == "3.12.2"
-    fake_client.execute_argv.assert_called_once_with(
+    fake_client.execute_diagnostic.assert_called_once_with(
         argv=argv,
-        stdin="",
         timeout_s=5,
         session_id="sid-1",
     )
@@ -115,8 +115,8 @@ def test_allowlist_honours_capped_timeout(wired, fake_client):
     result = _diagnostic(wired, ["uv", "--version"], timeout_s=10)
 
     assert result["ok"] is True
-    fake_client.execute_argv.assert_called_once_with(
-        argv=["uv", "--version"], stdin="", timeout_s=10, session_id="sid-1"
+    fake_client.execute_diagnostic.assert_called_once_with(
+        argv=["uv", "--version"], timeout_s=10, session_id="sid-1"
     )
 
 
@@ -140,7 +140,7 @@ def test_audit_failure_does_not_block_allow(wired, monkeypatch, fake_client):
     result = _diagnostic(wired, ["uv", "--version"])
 
     assert result["ok"] is True
-    fake_client.execute_argv.assert_called_once()
+    fake_client.execute_diagnostic.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ def test_denylist_returns_typed_denial_without_network_call(wired, fake_client, 
         argv[0] if isinstance(argv, list) and argv and isinstance(argv[0], str) else None
     )
     assert result["error"]["details"]["argv_root"] == expected_root
-    fake_client.execute_argv.assert_not_called()
+    fake_client.execute_diagnostic.assert_not_called()
 
 
 def test_denial_audits_invocation(wired, fake_audit_logger):
@@ -241,7 +241,7 @@ def test_audit_failure_does_not_change_denial(wired, monkeypatch, fake_client):
     result = _diagnostic(wired, ["curl", "http://example.com"])
 
     assert result["error"]["code"] == "DIAGNOSTIC_DENIED"
-    fake_client.execute_argv.assert_not_called()
+    fake_client.execute_diagnostic.assert_not_called()
 
 
 def test_gateway_client_error_is_classified(wired, fake_client):
@@ -249,7 +249,7 @@ def test_gateway_client_error_is_classified(wired, fake_client):
 
     def _raise(**_kwargs):
         raise GatewayClientError(
-            'POST /api/ssh/execute-argv failed: 404 {"message":"Session not found"}',
+            'POST /api/ssh/execute-diagnostic failed: 404 {"message":"Session not found"}',
             status_code=404,
             body={
                 "message": "Session not found",
@@ -258,7 +258,7 @@ def test_gateway_client_error_is_classified(wired, fake_client):
             },
         )
 
-    fake_client.execute_argv.side_effect = _raise
+    fake_client.execute_diagnostic.side_effect = _raise
 
     result = _diagnostic(wired, ["uv", "--version"])
 
@@ -305,3 +305,215 @@ def test_execute_diagnostic_registered_in_live_write_server():
     names = {tool.name for tool in srv.mcp._tool_manager.list_tools()}
     assert "execute_diagnostic" in names
     assert srv.gateway_execute_diagnostic is srv.gateway.gateway_execute_diagnostic
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: real router + real access gate / command policy (#1119)
+# ---------------------------------------------------------------------------
+# Unlike the MCP-side tests above (which mock the gateway client), these hit
+# POST /api/ssh/execute-diagnostic through TestClient with the real
+# evaluate_with_access_gate -> evaluate_command_policy(diagnostic=True) chain.
+# Only the SSH manager is stubbed: get_session returns a session and
+# execute_argv returns a canned result. No mock of execute_argv on the
+# client side and no patch of the policy gate.
+
+
+@pytest.fixture()
+def diag_client(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi.testclient import TestClient
+
+    from app.config import settings
+    from app.main import app
+
+    monkeypatch.setattr(settings, "api_auth_enabled", True)
+    monkeypatch.setattr(settings, "api_key", "secret-42")
+    monkeypatch.setattr(settings, "allowed_client_cidrs", "0.0.0.0/0,::1/128")
+    monkeypatch.setattr(settings, "command_policy_mode", "enforce")
+    # readonly: python/jq are NOT readonly roots, so only the diagnostic
+    # bypass (Gate 2 + Gate 3) can let these through.
+    monkeypatch.setattr(settings, "command_policy_profile", "readonly")
+    monkeypatch.setattr(settings, "access_control_enabled", False)
+    monkeypatch.setattr(
+        "app.auth_middleware.get_client_ip", lambda req, trusted: "127.0.0.1"
+    )
+
+    from app import state as _app_state
+
+    _app_state.audit_logger = MagicMock()
+    _app_state.event_audit_logger = MagicMock()
+    _app_state.audit_log_store = None
+    _app_state.access_control_store = None
+    _app_state.manager = MagicMock()
+    session = MagicMock()
+    session.owner_type = "master"
+    session.owner_token_fingerprint = None
+    _app_state.manager.get_session = AsyncMock(return_value=session)
+    _app_state.manager.execute_argv = AsyncMock(
+        return_value={"stdout": "4\n", "stderr": "", "exit_code": 0, "duration": 0.01}
+    )
+    return TestClient(app), _app_state
+
+
+def _diag_headers():
+    return {"X-API-Key": "secret-42"}
+
+
+def test_e2e_python_c_print4_allowed_via_real_router(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "sid", "argv": ["python", "-c", "print(4)"], "timeout_s": 5},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["stdout"] == "4\n"
+    assert resp.json()["exit_code"] == 0
+    _app_state.manager.execute_argv.assert_awaited_once_with(
+        session_id="sid",
+        command_str="python -c 'print(4)'",
+        stdin_data=b"",
+        timeout=5,
+    )
+
+
+def test_e2e_python_c_print4_allowed_with_default_timeout(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "sid", "argv": ["python3", "-c", "print(4)"]},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    _app_state.manager.execute_argv.assert_awaited_once_with(
+        session_id="sid",
+        command_str="python3 -c 'print(4)'",
+        stdin_data=b"",
+        timeout=5,
+    )
+
+
+def test_e2e_version_tool_allowed_via_real_router(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "sid", "argv": ["uv", "--version"]},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    _app_state.manager.execute_argv.assert_awaited_once_with(
+        session_id="sid",
+        command_str="uv --version",
+        stdin_data=b"",
+        timeout=5,
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["rm", "-rf", "/tmp/x"],
+        ["curl", "http://example.com"],
+        ["pip", "install", "requests"],
+        ["python", "-c", "import os; os.system('ls')"],
+        ["python", "-c", "print(2+2)"],
+        ["python", "-c", "print('x'[1:2])"],
+        ["python", "-c", "open('x.txt', 'w').write('hi')"],
+        ["python", "-c", "import subprocess; subprocess.run(['ls'])"],
+        ["python", "--version", "|", "cat"],
+        ["python", "--version; rm -rf /"],
+        ["bash", "-c", "ls"],
+        ["jq", ".name", "/etc/passwd"],
+    ],
+)
+def test_e2e_deny_cases_never_reach_manager(diag_client, argv):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "sid", "argv": argv, "timeout_s": 5},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code in (403, 422), (argv, resp.status_code, resp.text)
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+@pytest.mark.parametrize("timeout_s", [0, 11, 30])
+def test_e2e_timeout_out_of_range_rejected(diag_client, timeout_s):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={
+            "session_id": "sid",
+            "argv": ["python", "-c", "print(4)"],
+            "timeout_s": timeout_s,
+        },
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 422, resp.text
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+def test_e2e_stdin_rejected(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={
+            "session_id": "sid",
+            "argv": ["python", "-c", "print(4)"],
+            "stdin": "payload",
+        },
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 422, resp.text
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+def test_e2e_too_many_args_rejected(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={
+            "session_id": "sid",
+            "argv": ["test", "-x", "a", "b", "c", "d", "e", "f", "g"],
+        },
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 422, resp.text
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+def test_e2e_requires_auth(diag_client):
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "sid", "argv": ["python", "-c", "print(4)"]},
+    )
+    assert resp.status_code == 401
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+def test_e2e_session_not_found(diag_client):
+    from unittest.mock import AsyncMock
+
+    client, _app_state = diag_client
+    _app_state.manager.get_session = AsyncMock(return_value=None)
+    resp = client.post(
+        "/api/ssh/execute-diagnostic",
+        json={"session_id": "missing", "argv": ["python", "-c", "print(4)"]},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 404
+    _app_state.manager.execute_argv.assert_not_awaited()
+
+
+def test_e2e_generic_execute_argv_still_blocks_python_c(diag_client):
+    """Regression: the diagnostic bypass must not leak into execute-argv."""
+    client, _app_state = diag_client
+    resp = client.post(
+        "/api/ssh/execute-argv",
+        json={"session_id": "sid", "argv": ["python", "-c", "print(4)"]},
+        headers=_diag_headers(),
+    )
+    assert resp.status_code == 403, resp.text
+    _app_state.manager.execute_argv.assert_not_awaited()

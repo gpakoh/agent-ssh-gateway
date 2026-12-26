@@ -2679,3 +2679,87 @@ class TestSystemScanTool:
         names = {f.pattern_name for f in r.findings}
         for expected in ("mkfs", "chmod-recursive-root", "systemctl-stop-critical"):
             assert expected in names, f"expected {expected} in {names}"
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic bypass (#1119): explicit diagnostic=True only
+# ---------------------------------------------------------------------------
+
+
+class TestDiagnosticBypass:
+    def test_generic_execute_argv_python_c_still_blocked(self):
+        """Regression: generic path (diagnostic=False, the default) must
+        keep blocking python -c via Gate 2, even for benign code."""
+        from app.command_policy import check_argument_shape
+
+        ok, reason = check_argument_shape("python -c 'print(4)'")
+        assert ok is True
+        assert "python" in reason
+
+        d = evaluate_command_policy(
+            "python -c 'print(4)'", mode="enforce", profile="default"
+        )
+        assert d.allowed is False
+        assert "python" in d.reason
+
+        # Default is off: omitting the flag must behave identically.
+        d2 = evaluate_command_policy(
+            "python -c 'print(4)'", mode="enforce", profile="default", diagnostic=False
+        )
+        assert d2.allowed is False
+
+    def test_generic_python_c_blocked_in_audit_would_allow_false(self):
+        d = evaluate_command_policy(
+            "python -c 'print(4)'", mode="audit", profile="default"
+        )
+        assert d.allowed is True  # audit never blocks
+        assert "would_allow=False" in d.reason
+
+    def test_diagnostic_bypasses_gate2_and_gate3_only(self):
+        # python is not a readonly root and -c is a Gate 2 exec flag, yet a
+        # diagnostic-marked (SSOT-validated) command passes both gates.
+        d = evaluate_command_policy(
+            "python -c 'print(4)'",
+            mode="enforce",
+            profile="readonly",
+            diagnostic=True,
+        )
+        assert d.allowed is True
+
+    def test_diagnostic_still_blocks_metachar(self):
+        d = evaluate_command_policy(
+            "python -c 'print(4)' | cat",
+            mode="enforce",
+            profile="default",
+            diagnostic=True,
+        )
+        assert d.allowed is False
+        assert "Metacharacter" in d.reason
+
+    def test_diagnostic_still_blocks_heredoc_nested_destructive(self):
+        # Gate 2b is not bypassed: a nested destructive shell command inside
+        # an inline script is still caught by the heredoc scanner. (Python
+        # -c bodies are primarily guarded by the SSOT AST validator, which
+        # runs before the gate on the diagnostic route; Gate 2b's regex
+        # packs do not see os.system("rm -rf /") inside Python code.)
+        d = evaluate_command_policy(
+            "bash -c 'rm -rf /'",
+            mode="enforce",
+            profile="default",
+            diagnostic=True,
+        )
+        assert d.allowed is False
+        assert "Heredoc/inline script" in d.reason
+
+    def test_diagnostic_bypass_does_not_leak_into_generic_evaluation(self):
+        # A diagnostic-marked evaluation must not weaken subsequent generic
+        # evaluations of the same command.
+        assert evaluate_command_policy(
+            "python -c 'print(4)'",
+            mode="enforce",
+            profile="default",
+            diagnostic=True,
+        ).allowed is True
+        assert evaluate_command_policy(
+            "python -c 'print(4)'", mode="enforce", profile="default"
+        ).allowed is False

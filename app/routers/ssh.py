@@ -47,6 +47,7 @@ from app.models import (
     DisconnectResponse,
     ExecuteArgvRequest,
     ExecuteArgvResponse,
+    ExecuteDiagnosticRequest,
     ExecuteRequest,
     ExecuteResponse,
     JobRunResponse,
@@ -828,6 +829,132 @@ async def ssh_execute_argv(
         actor_fingerprint=_identity.fingerprint[:12],
         source_ip=request.client.host if request.client else "unknown",
         route="POST /api/ssh/execute-argv",
+        request_id=getattr(request.state, "request_id", ""),
+        decision="allowed",
+        event_type="command.execute",
+    )
+
+    return ExecuteArgvResponse(
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=result["exit_code"],
+        duration=result.get("duration", 0.0),
+    )
+
+
+@router.post("/api/ssh/execute-diagnostic", response_model=ExecuteArgvResponse)
+@rate_limit_mutation(
+    60,
+    "minute",
+    master_requests_setting="master_execute_rate_limit_requests",
+)
+async def ssh_execute_diagnostic(
+    req: ExecuteDiagnosticRequest,
+    request: Request,
+    _identity: AuthIdentity = Depends(require_scope("ssh:execute:argv")),
+):
+    """Execute a bounded, read-only diagnostic argv on an existing session.
+
+    Diagnostic-only route (#1119): argv is re-validated server-side against
+    the SSOT diagnostic policy (app/diagnostic_policy.py) — caps, timeout
+    1-10s, empty stdin, AST-validated ``python -c``. Only after that passes
+    does the command go through the access gate with ``diagnostic=True``,
+    which bypasses ONLY the Gate 2 interpreter-shape check and the Gate 3
+    profile allowlist; Gate 1 (metachar), Gate 2b (heredoc/nested scan),
+    audit and the ``ssh:execute:argv`` scope still apply. Generic
+    ``/api/ssh/execute-argv`` is unchanged.
+    """
+    from app.diagnostic_policy import validate_diagnostic_argv
+
+    reason = validate_diagnostic_argv(req.argv, timeout_s=req.timeout_s, stdin=req.stdin)
+    if reason is not None:
+        raise HTTPException(
+            status_code=403,
+            detail=_err(403, f"Diagnostic request denied by policy: {reason}"),
+        )
+
+    command_str = shlex.join(req.argv)
+
+    # Access control + command policy gate (diagnostic marker: SSOT-validated)
+    gate = evaluate_with_access_gate(
+        request,
+        _identity,
+        command_str,
+        route="POST /api/ssh/execute-diagnostic",
+        raise_on_deny=False,
+        diagnostic=True,
+    )
+
+    # Structured audit event
+    from app.audit import emit_command_policy_decision as _emit_diag
+
+    _emit_diag(
+        event_logger=_state.event_audit_logger,
+        command=command_str,
+        session_id=req.session_id,
+        effective_profile=gate.effective_profile,
+        decision_allowed=gate.allowed,
+        decision_reason=gate.reason,
+        command_root=gate.command_root,
+        source_ip=request.client.host if request.client else "unknown",
+        route="POST /api/ssh/execute-diagnostic",
+        actor_fingerprint=_identity.fingerprint[:12] if _identity else "",
+        request_id=getattr(request.state, "request_id", ""),
+    )
+
+    if not gate.allowed:
+        await _persist_command_audit(
+            session_id=req.session_id,
+            command=command_str,
+            exit_code=None,
+            duration_ms=0,
+            actor_type=_identity.token_type,
+            actor_name=_identity.name or "",
+            actor_fingerprint=_identity.fingerprint[:12],
+            source_ip=request.client.host if request.client else "unknown",
+            route="POST /api/ssh/execute-diagnostic",
+            request_id=getattr(request.state, "request_id", ""),
+            decision="denied",
+            reason=gate.reason,
+            event_type="command.deny",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=_err(403, f"Command denied by policy: {gate.reason}"),
+        )
+
+    _state.audit_logger.log_command(req.session_id, command_str, request.client.host)
+
+    # Wait for a pre-warmed connection if this session is still connecting
+    await _await_prewarm(req.session_id)
+
+    session = await _state.manager.get_session(req.session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=_err(404, "Session not found"))
+    ensure_session_owner(session, _identity)
+
+    result = await _state.manager.execute_argv(
+        session_id=req.session_id,
+        command_str=command_str,
+        stdin_data=b"",
+        timeout=req.timeout_s,
+    )
+    record_allowed(profile=gate.effective_profile, command_root=gate.command_root)
+
+    max_output = 10 * 1024 * 1024
+    stdout = result["stdout"][:max_output]
+    stderr = result["stderr"][:max_output]
+
+    await _persist_command_audit(
+        session_id=req.session_id,
+        command=command_str,
+        exit_code=result["exit_code"],
+        duration_ms=int(round(result.get("duration", 0.0) * 1000)),
+        actor_type=_identity.token_type,
+        actor_name=_identity.name or "",
+        actor_fingerprint=_identity.fingerprint[:12],
+        source_ip=request.client.host if request.client else "unknown",
+        route="POST /api/ssh/execute-diagnostic",
         request_id=getattr(request.state, "request_id", ""),
         decision="allowed",
         event_type="command.execute",
