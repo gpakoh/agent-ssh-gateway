@@ -10,7 +10,16 @@ services:
       internal_net: {}
     volumes:
       - mcp_postgres_data:/var/lib/postgresql/data
-      - ./mcp-postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      # Long syntax with create_host_path: false: short syntax would let
+      # Docker auto-create a directory at the host path when the project
+      # directory resolves to a stale checkout, and the entrypoint then
+      # exits 127 (issue #1297). Fail the compose up instead.
+      - type: bind
+        source: ./mcp-postgres/init.sql
+        target: /docker-entrypoint-initdb.d/init.sql
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     restart: unless-stopped

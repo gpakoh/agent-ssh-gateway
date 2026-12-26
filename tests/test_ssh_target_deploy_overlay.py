@@ -79,7 +79,7 @@ def _run(tmp_path: Path, **settings: str) -> subprocess.CompletedProcess[str]:
 def test_default_is_base_compose(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert "RESULT=docker compose -p web-ssh-gateway -f docker/docker-compose.yml\n" in result.stdout
+    assert "RESULT=docker compose --project-directory /tmp/docker -p web-ssh-gateway -f docker/docker-compose.yml\n" in result.stdout
     assert "ssh-targets.example" not in result.stdout
 
 

@@ -55,7 +55,11 @@ if $ACTIVATE_VERIFIER_OVERLAY && [ -n "${COMPOSE:-}" ]; then
   echo "Verifier overlay activation requires the standard Compose project" >&2
   exit 1
 fi
-BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
+# Pin the Compose project directory to this checkout's docker/ so relative
+# binds (notably ./mcp-postgres/init.sql) resolve here, never under an
+# external COMPOSE_PROJECT_DIRECTORY / stale worktree (issue #1297).
+unset COMPOSE_PROJECT_DIRECTORY
+BASE_COMPOSE="docker compose --project-directory $ROOT/docker -p web-ssh-gateway -f docker/docker-compose.yml"
 # ComfyUI is a host-specific, optional checkout. Keep its mount out of the
 # generic public Compose and preserve the overlay in every rollback path.
 COMFYUI_CONFIG_OVERLAY_ENABLED="${COMFYUI_CONFIG_OVERLAY_ENABLED:-false}"
@@ -438,7 +442,20 @@ smoke() {
   # inspect`, which is the same signal without the cross-namespace problem.
   # 120s: the gateway HEALTHCHECK is interval 30s / retries 3, so a cold
   # first boot can legitimately take ~60-90s before reporting healthy.
+  # PostgreSQL first: the gateway depends on mcp-postgres being healthy
+  # for persistent sessions and the command plane. A DB-down deploy must
+  # fail here, not pass on gateway health alone (issue #1297).
+  wait_docker_health "mcp-postgres" mcp-postgres 120 || ok=false
   wait_docker_health "web-ssh-gateway" web-ssh-gateway 120 || ok=false
+  if $ok; then
+    echo -n "  web-ssh-gateway (/health readiness): "
+    if docker exec web-ssh-gateway python3 -c \
+        "import json, sys, urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8085/health', timeout=4)); sys.exit(0 if d.get('status') == 'ok' and d.get('postgres') is True and d.get('persistent_sessions') is True and d.get('ready') is True and d.get('command_plane', {}).get('state') == 'ready' else 1)"; then
+      echo "OK"
+    else
+      echo "FAIL"; ok=false
+    fi
+  fi
   # The dedicated executor has its own hostname. Strict KnownHostsPolicy
   # intentionally rejects any hostname that has not been explicitly trusted,
   # so merely starting a healthy agent-sshd is not enough to make it usable.
@@ -860,6 +877,20 @@ if $ACTIVATE_VERIFIER_OVERLAY; then
 fi
 
 log "=== deploy-from-registry: checking for a new image (tag: $DEPLOY_TAG) ==="
+
+# Preflight: fail closed before any pull/up if the init script is missing or
+# resolves outside this checkout (e.g. a directory planted by an earlier
+# auto-created bind). Never let Docker create it; the volume
+# web-ssh-gateway_mcp_postgres_data must never be reset to re-init.
+if ! test -f "$ROOT/docker/mcp-postgres/init.sql"; then
+  echo "mcp-postgres init.sql missing or not a regular file: $ROOT/docker/mcp-postgres/init.sql" >&2
+  exit 1
+fi
+INIT_REALPATH="$(realpath "$ROOT/docker/mcp-postgres/init.sql")"
+case "$INIT_REALPATH" in
+  "$ROOT"/docker/*) ;;
+  *) echo "mcp-postgres init.sql resolves outside $ROOT/docker: $INIT_REALPATH" >&2; exit 1 ;;
+esac
 
 # Pull the exact tag we're about to check/deploy directly -- not via
 # `$COMPOSE pull`, which follows docker-compose.yml's own (env-substituted,

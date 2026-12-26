@@ -3474,3 +3474,91 @@ class TestMasterCapacitySettingsWiredToGateway:
                     f"master capacity setting {key} must not be granted to "
                     f"unrelated service {name}"
                 )
+
+
+class TestMcpPostgresInitBindIssue1297:
+    """Issue #1297: mcp-postgres exited 127 when the Compose project
+    directory resolved to a stale worktree where docker/mcp-postgres/init.sql
+    was a directory auto-created by Docker. The bind must be long syntax
+    with create_host_path: false so Docker cannot create a directory in
+    place of the file, and the deploy scripts must pin the project
+    directory to this checkout and fail closed before any up.
+    """
+
+    def test_init_sql_bind_is_long_syntax_without_host_path_creation(self):
+        postgres = _load_compose()["services"]["mcp-postgres"]
+        mounts = [
+            mount for mount in postgres["volumes"] if isinstance(mount, dict)
+        ]
+        assert len(mounts) == 1, mounts
+        mount = mounts[0]
+        assert mount["type"] == "bind"
+        assert mount["source"] == "./mcp-postgres/init.sql"
+        assert mount["target"] == "/docker-entrypoint-initdb.d/init.sql"
+        assert mount["read_only"] is True
+        assert mount["bind"]["create_host_path"] is False
+        # The short-syntax form must be gone (it auto-creates host paths).
+        assert "./mcp-postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro" not in postgres["volumes"]
+
+    def test_init_sql_file_exists_in_checkout(self):
+        assert (ROOT / "docker" / "mcp-postgres" / "init.sql").is_file()
+
+    def test_registry_deploy_pins_project_directory_and_ignores_external_env(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        assert "unset COMPOSE_PROJECT_DIRECTORY" in text
+        assert (
+            'BASE_COMPOSE="docker compose --project-directory $ROOT/docker '
+            '-p web-ssh-gateway -f docker/docker-compose.yml"' in text
+        )
+
+    def test_local_deploy_pins_project_directory_and_ignores_external_env(self):
+        text = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+        assert "unset COMPOSE_PROJECT_DIRECTORY" in text
+        assert (
+            'docker compose --project-directory "$ROOT/docker" '
+            "-p web-ssh-gateway -f docker/docker-compose.yml" in text
+        )
+
+    def test_registry_deploy_preflight_fails_closed_before_first_pull(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        preflight = text.index('test -f "$ROOT/docker/mcp-postgres/init.sql"')
+        assert 'realpath "$ROOT/docker/mcp-postgres/init.sql"' in text
+        assert '"$ROOT"/docker/*' in text
+        first_pull = text.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
+        assert preflight < first_pull, "preflight must run before any docker pull/up"
+
+    def test_local_deploy_preflight_fails_closed_before_up(self):
+        text = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+        preflight = text.index('test -f "$ROOT/docker/mcp-postgres/init.sql"')
+        assert 'realpath "$ROOT/docker/mcp-postgres/init.sql"' in text
+        assert '"$ROOT"/docker/*' in text
+        assert preflight < text.index("docker compose --project-directory")
+
+    def test_smoke_waits_for_mcp_postgres_before_gateway(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        smoke = text.split("smoke() {", 1)[1].split("\n}\n", 1)[0]
+        assert 'wait_docker_health "mcp-postgres" mcp-postgres 120' in smoke
+        assert smoke.index('wait_docker_health "mcp-postgres"') < smoke.index(
+            'wait_docker_health "web-ssh-gateway"'
+        )
+
+    def test_smoke_asserts_gateway_health_readiness_fields(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        smoke = text.split("smoke() {", 1)[1].split("\n}\n", 1)[0]
+        for field in (
+            "d.get('postgres') is True",
+            "d.get('persistent_sessions') is True",
+            "d.get('ready') is True",
+            "d.get('command_plane', {}).get('state') == 'ready'",
+        ):
+            assert field in smoke, f"smoke must assert {field}"
+
+    def test_host_smoke_covers_postgres_readiness(self):
+        path = ROOT / "tests" / "test_postgres_readiness_host_smoke.py"
+        assert path.is_file()
+        text = path.read_text(encoding="utf-8")
+        assert "pytest.mark.host_smoke" in text
+        assert "mcp-postgres" in text
+        assert "postgres" in text and "persistent_sessions" in text
+        assert "command_plane" in text and '"ready"' in text
+        assert "pytest.skip" in text
