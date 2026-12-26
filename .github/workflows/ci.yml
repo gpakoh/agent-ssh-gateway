@@ -452,10 +452,20 @@ jobs:
         # distribution of slow tests can move when test files are added.
         run: make test-unit PYTEST_UNIT_TARGETS="$(cat shard-files.txt)" PYTEST_UNIT_COV_FAIL_UNDER=0 PYTEST_UNIT_ARGS="--junitxml=test-results-${{ matrix.shard }}.xml -v -o faulthandler_timeout=300"
 
-      - name: Upload coverage data
+      - name: Upload coverage data (GitHub)
+        # GitHub rejects upload-artifact@v3 at "Set up job" (deprecated) and
+        # the runner prepares every uses: action before evaluating `if`, so
+        # a server_url-gated v3/v4 pair cannot work either. Upload via the
+        # GitHub API instead (scripts/ci_github_artifacts.py).
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_github_artifacts.py upload "coverage-${{ matrix.python-version }}-${{ matrix.shard }}" "coverage.${{ matrix.python-version }}.${{ matrix.shard }}"
+      - name: Upload coverage data (Gitea)
         # upload-artifact@v4 aborts on Gitea (detected as GHES) with
         # GHESNotSupportedError; the v3 line is the supported path on this
         # runner pool.
+        if: github.server_url != 'https://github.com'
         uses: actions/upload-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-${{ matrix.shard }}
@@ -1049,35 +1059,54 @@ jobs:
           fi
           exit 1
 
+      # GitHub rejects download-artifact@v3 at "Set up job" (deprecated)
+      # and the runner prepares every uses: action before evaluating `if`,
+      # so a server_url-gated v3/v4 pair cannot work either. Download via
+      # the GitHub API instead (scripts/ci_github_artifacts.py).
+      - name: Download coverage data (GitHub)
+        if: github.server_url == 'https://github.com'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for shard in 0 1 2 3 4 5; do
+            python3 scripts/ci_github_artifacts.py download "coverage-${{ matrix.python-version }}-${shard}" covdata
+          done
       # download-artifact@v4 aborts on Gitea (GHES) and its `pattern` /
       # `merge-multiple` inputs do not exist in v3, so each shard artifact is
       # fetched explicitly by name into one flat directory.
       - name: Download coverage data (shard 0)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-0
           path: covdata
       - name: Download coverage data (shard 1)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-1
           path: covdata
       - name: Download coverage data (shard 2)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-2
           path: covdata
       - name: Download coverage data (shard 3)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-3
           path: covdata
       - name: Download coverage data (shard 4)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-4
           path: covdata
       - name: Download coverage data (shard 5)
+        if: github.server_url != 'https://github.com'
         uses: actions/download-artifact@v3
         with:
           name: coverage-${{ matrix.python-version }}-5
