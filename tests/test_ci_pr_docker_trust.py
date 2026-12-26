@@ -28,8 +28,9 @@ def test_origin_gate_precedes_all_pr_checkout_or_shell_steps() -> None:
     assert SAME_HEAD in scope["if"]
     assert SAME_BASE in scope["if"]
     assert " || " in scope["if"]
-    # First step is the GitHub-mirror checkout (actions/checkout, no
-    # GITEA_TOKEN); the Gitea exact-SHA fetch follows, gated by server_url.
+    # First step is the GitHub-mirror checkout (exact-SHA fetch with
+    # github.token, no GITEA_TOKEN); the Gitea exact-SHA fetch follows,
+    # gated by server_url.
     assert scope["steps"][0]["name"] == "Checkout exact event commit from GitHub"
     assert scope["steps"][1]["name"] == "Checkout exact event commit from Gitea"
 
@@ -44,11 +45,11 @@ def test_origin_gate_precedes_all_pr_checkout_or_shell_steps() -> None:
             assert "scope" in job["needs"]
 
 
-def test_github_mirror_checkout_uses_actions_checkout_without_gitea_token() -> None:
+def test_github_mirror_checkout_uses_exact_sha_fetch_without_gitea_token() -> None:
     """The GitHub mirror has no GITEA_TOKEN secret and no Gitea runner pool.
 
     Every ``ubuntu-latest`` job that needs the event commit must therefore
-    check out via ``actions/checkout`` (public repo, ``github.token``) when
+    fetch the exact event SHA with ``github.token`` (public repo) when
     ``github.server_url == 'https://github.com'`` and keep the exact-SHA
     Gitea fetch otherwise. Without this, every GitHub run fails in ~10s:
     ``scope`` exits on the unset ``GITEA_TOKEN`` and every dependent job
@@ -90,6 +91,22 @@ def test_github_mirror_checkout_uses_actions_checkout_without_gitea_token() -> N
         assert gitea_checkout is not None, name
         assert gitea_checkout.get("if") == "github.server_url != 'https://github.com'", name
         assert gitea_checkout.get("env") == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}, name
+
+
+def test_workflows_have_no_empty_expression_placeholders() -> None:
+    """GitHub rejects the whole workflow file at parse time on an empty
+    ``${{ }}`` expression, even inside a ``run:`` comment: the run is
+    recorded as ``completed``/``failure`` with zero jobs and no log
+    (observed on every push from 2026-12-24 through 2026-12-25, run
+    51656817653 and successors). The expression scanner sees raw text,
+    not shell comments, so placeholders must never be written literally.
+    """
+    workflows = WORKFLOW.parent.glob("*.yml")
+    for path in sorted(workflows):
+        text = path.read_text(encoding="utf-8")
+        assert "${{ }}" not in text, path
+        assert "${{\t}}" not in text, path
+        assert "${{}}" not in text, path
 
 
 def test_docker_jobs_require_exact_same_repo_pr_origin() -> None:

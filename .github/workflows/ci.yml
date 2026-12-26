@@ -1971,8 +1971,8 @@ jobs:
           # Temporary #985 acceptance window: only this exact same-repo PR.
           # Never pause a release. EXIT cleanup remains enabled if no fault
           # is injected; container-local lifetime remains bounded at 900s.
-          # The ${{ }} expression is evaluated by the Actions runner, so the
-          # shell sees a literal true/false. Keep the test as a plain
+          # The runner-evaluated expression is substituted before the shell
+          # runs, so the shell sees a literal true/false. Keep the test as a plain
           # equality check: the smoke prefix harness (test_deploy_config_seams)
           # executes this block with an empty env and must fall through.
           if [[ "${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'test/smoke-runner-loss-985' }}" == "true" ]]; then
@@ -2331,7 +2331,7 @@ jobs:
         shell: bash
         # DEPLOY_SHA pins deploy-from-registry.sh to the exact commit that
         # triggered this run (build-and-push already tagged images with
-        # both :latest and :${{ github.sha }}) instead of letting it
+        # both :latest and the run's github.sha tag) instead of letting it
         # re-resolve :latest fresh at pull time. The top-level
         # `concurrency:` block now serializes master runs of this whole
         # workflow (deploy jobs from two close-together pushes can no
@@ -2403,7 +2403,7 @@ jobs:
     #      could PASS against a stack still running the previous BUILD_SHA
     #      while the triggering commit's own deploy had not even started.
     #   2. Fail-closed pre-smoke check: the live BUILD_SHA of all three
-    #      runtime containers must equal ${{ github.sha }} before any
+    #      runtime containers must equal the run's github.sha before any
 # smoke runs -- a stale/unset SHA aborts (exit 1, no `|| true`).
       #   3. The OAuth black-box testcase must be EXACTLY 1 PASS, never
       #      SKIP -- a skip here means the live OAuth->Gateway->SSH chain
