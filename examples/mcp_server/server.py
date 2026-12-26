@@ -243,9 +243,17 @@ def _tools_list_cache_key_parts() -> tuple[str | None, str | None, str | None]:
 
     The build id comes from the canonical ``app.build_info`` source; the
     plane state is probed from the live Gateway health endpoint with the
-    same 2s deadline as ``gateway_catalog``. Any failure (no gateway client,
-    health error, non-ready plane) yields None parts, which forces a fresh
+    same 2s deadline as ``gateway_catalog``. The parts are returned
+    independently: a health failure or a non-ready plane yields
+    ``plane_state=None`` (and only that part), while a valid build id and
+    toolset hash are still reported. Any part that is missing or unusable
+    makes the cache key invalid, so ``cached_tools_list`` forces a fresh
     server-side list instead of serving a cached one.
+
+    Known limitation: the health probe is synchronous and runs on the
+    event loop, so a slow Gateway can block other requests for up to the
+    2s deadline. This matches ``gateway_catalog`` and is accepted for now;
+    moving the probe off the loop is a separate change.
     """
     try:
         plane_state = None
@@ -262,7 +270,7 @@ def _tools_list_cache_key_parts() -> tuple[str | None, str | None, str | None]:
         return None, None, None
 
 
-def _cached_list_tools() -> Any:
+async def _cached_list_tools() -> Any:
     """Serve the native ``tools/list`` contract through the session cache.
 
     FastMCP registers ``tools/list`` in ``FastMCP.__init__`` via
@@ -275,13 +283,18 @@ def _cached_list_tools() -> Any:
     unaffected: the SDK's auth middleware runs before this handler, and
     the cache only decides whether a fresh server-side list may be
     reused — it never filters tools or grants access.
+
+    This handler must stay async: the lowlevel dispatcher awaits the
+    wrapped callable, and ``FastMCP.list_tools`` is a coroutine function.
+    A synchronous handler would return an un-awaited coroutine that the
+    cache would store and hand back on the next hit.
     """
     build_id, plane_state, toolset_hash = _tools_list_cache_key_parts()
 
-    def _build() -> Any:
-        return FastMCP.list_tools(mcp)
+    async def _build() -> Any:
+        return await FastMCP.list_tools(mcp)
 
-    tools, _reused = cached_tools_list(
+    tools, _reused = await cached_tools_list(
         _current_mcp_session(),
         build_id=build_id,
         plane_state=plane_state,

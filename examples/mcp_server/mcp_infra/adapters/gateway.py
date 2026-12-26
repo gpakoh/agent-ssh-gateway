@@ -72,6 +72,7 @@ from tool_results import (
 )
 from write_modes import WriteModeError, WritePermissionError
 
+from app import build_info
 from examples.mcp_server.fleet_runtime import get_fleet_runtime
 from examples.mcp_server.latency_metrics import get_tracker
 from examples.mcp_server.mcp_audit import McpAuditEvent
@@ -264,8 +265,12 @@ def gateway_health() -> dict[str, Any]:
     """Check gateway + MCP health with build metadata and toolset hash."""
     from datetime import UTC, datetime
 
-    mcp_build_sha = os.environ.get("BUILD_SHA", "").strip() or "unknown"
-    mcp_build_time = os.environ.get("BUILD_TIME", "").strip()
+    # Canonical source: app/build_info resolves env -> git -> "unknown"
+    # once at import. current_build_sha() maps the "unknown"/empty sentinel
+    # to None (uncacheable); this health report is display-only, so fall
+    # back to the literal "unknown" for display instead of None.
+    mcp_build_sha = build_info.current_build_sha() or "unknown"
+    mcp_build_time = build_info.BUILD_TIME
 
     # Fallback: read git HEAD from source tree (MCP server runs on host, not in Docker)
     if mcp_build_sha == "unknown" or not mcp_build_time:

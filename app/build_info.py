@@ -88,7 +88,7 @@ def current_build_sha() -> str | None:
     build id. Resolved once at import time, so the value is stable for the
     process lifetime.
     """
-    return None if BUILD_SHA == "unknown" else BUILD_SHA
+    return None if BUILD_SHA in ("", "unknown") else BUILD_SHA
 
 
 def get_build_metadata() -> dict[str, str]:

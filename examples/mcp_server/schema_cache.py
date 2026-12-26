@@ -13,7 +13,8 @@ import json
 import re
 import secrets
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from inspect import isawaitable
 from threading import Lock
 from typing import Any
 
@@ -35,6 +36,15 @@ _SESSION_STATE_LOCK = Lock()
 # This cache never gates authorization: it only decides whether a *fresh*
 # server-side list may be reused, and any doubt (missing/invalid key parts,
 # unknown build, non-ready plane) drops the entry and forces a rebuild.
+#
+# Known limitations (intentional, documented rather than fixed here):
+# - Auth identity is deliberately NOT part of the key: ``tools/list`` is a
+#   metadata-only listing (names/schemas), and authorization is enforced in
+#   ``call_tool``. The key must not be read as an authorization decision.
+# - There is no singleflight: two parallel misses for the same owner may
+#   both build. The write-back nonce check below keeps the last build
+#   from overwriting a newer reservation, so the result is at most a
+#   duplicate build, never a stale entry.
 _TOOLS_LIST_CACHE: weakref.WeakKeyDictionary[object, tuple[bytes, tuple[str | None, ...], Any]] = (
     weakref.WeakKeyDictionary()
 )
@@ -145,23 +155,26 @@ def tools_list_cache_key(
     )
 
 
-def cached_tools_list(
+async def cached_tools_list(
     lifecycle_owner: object | None,
     *,
     build_id: str | None,
     plane_state: str | None,
     toolset_hash: str | None,
-    builder: Callable[[], Any],
+    builder: Callable[[], Any | Awaitable[Any]],
 ) -> tuple[Any, bool]:
     """Return ``(tools, reused)`` for the native ``tools/list`` contract.
 
     The builder runs on a miss (first sight, key change, explicit
     invalidation, or an unusable key) and its result is stored only for a
-    valid key. A hit returns the stored object without calling the builder,
-    but only while the key is unchanged; any change — build, plane, or
-    toolset — rebuilds. Auth is never consulted here: callers must still
-    run their normal authorization before/around this helper, and an
-    unauthenticated or unbound owner always rebuilds.
+    valid key. A hit returns a shallow copy of the stored list without
+    calling the builder, but only while the key is unchanged; any change —
+    build, plane, or toolset — rebuilds. Auth is never consulted here:
+    ``tools/list`` is metadata-only and authorization is enforced in
+    ``call_tool``; an unauthenticated or unbound owner always rebuilds.
+    The write-back is guarded by the reservation nonce captured under the
+    lock: if the entry was invalidated or superseded while the builder
+    ran, the stale result is discarded instead of resurrecting it.
     """
     key = tools_list_cache_key(
         build_id=build_id, plane_state=plane_state, toolset_hash=toolset_hash
@@ -175,7 +188,7 @@ def cached_tools_list(
                 and prior[2] is not None
                 and _valid_cache_key(build_id=key[0], plane_state=key[1], toolset_hash=key[2])
             ):
-                return prior[2], True
+                return (list(prior[2]) if isinstance(prior[2], list) else prior[2]), True
             if prior is None or prior[1] != key:
                 nonce = secrets.token_bytes(32)
                 _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, None)
@@ -184,12 +197,31 @@ def cached_tools_list(
             _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, None)
     except TypeError:
         # Non-weakrefable/unhashable lifecycle cannot receive a safe entry.
-        return builder(), False
+        result = builder()
+        if isawaitable(result):
+            result = await result
+        return result, False
     result = builder()
+    if isawaitable(result):
+        result = await result
     if _valid_cache_key(build_id=key[0], plane_state=key[1], toolset_hash=key[2]):
         try:
             with _TOOLS_LIST_CACHE_LOCK:
-                _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, result)
+                # Fencing: write back only if the reservation taken under
+                # the lock at entry is still the live entry (same nonce,
+                # same key). An invalidation or a newer reservation during
+                # the unlocked build must not be overwritten by this
+                # stale result; the next call rebuilds from the live
+                # registry instead.
+                current = _TOOLS_LIST_CACHE.get(lifecycle_owner)
+                if current is not None and current[0] == nonce and current[1] == key:
+                    # Store a copy so callers never hold the cached object
+                    # itself; hits return a copy for the same reason.
+                    _TOOLS_LIST_CACHE[lifecycle_owner] = (
+                        nonce,
+                        key,
+                        list(result) if isinstance(result, list) else result,
+                    )
         except TypeError:
             pass
     return result, False

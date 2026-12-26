@@ -69,6 +69,7 @@ TOOL_SCOPES: dict[str, list[str]] = {
     "tools_manifest": ["mcp:read"],
     "gateway_catalog": ["mcp:read"],
     "gateway_skill": ["mcp:read"],
+    "invalidate_schema_cache": ["mcp:read"],
     "project_list": ["mcp:read"],
     "scan_command": ["mcp:read", "mcp:project"],
     "scan_file": ["mcp:read", "mcp:project"],
