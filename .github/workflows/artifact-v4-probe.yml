@@ -1,0 +1,21 @@
+name: Artifact v4 probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make payload
+        run: printf 'probe-payload\n' > probe.txt
+      - name: Upload with v4
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-v4
+          path: probe.txt
+      - name: Download with v4
+        uses: actions/download-artifact@v4
+        with:
+          name: probe-v4
+          path: downloaded
+      - name: Verify
+        run: test "$(cat downloaded/probe.txt)" = "probe-payload"
