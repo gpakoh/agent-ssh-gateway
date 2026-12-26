@@ -93,6 +93,37 @@ def test_github_mirror_checkout_uses_exact_sha_fetch_without_gitea_token() -> No
         assert gitea_checkout.get("env") == {"GITEA_TOKEN": "${{ secrets.GITEA_TOKEN }}"}, name
 
 
+def test_coverage_artifacts_use_api_helper_on_github_and_v3_on_gitea() -> None:
+    """GitHub rejects upload/download-artifact@v3 at "Set up job" and the
+    runner prepares every ``uses:`` action before evaluating ``if``, so a
+    server_url-gated v3/v4 pair cannot work. The GitHub path must use the
+    API helper (no ``uses:``) and the Gitea path must keep v3.
+    """
+    jobs = _jobs()
+    upload_steps = jobs["test"]["steps"]
+    github_upload = next(s for s in upload_steps if s.get("name") == "Upload coverage data (GitHub)")
+    assert github_upload.get("if") == "github.server_url == 'https://github.com'"
+    assert "uses" not in github_upload
+    assert "scripts/ci_github_artifacts.py upload" in github_upload["run"]
+    assert github_upload.get("env") == {"GITHUB_TOKEN": "${{ github.token }}"}
+    gitea_upload = next(s for s in upload_steps if s.get("name") == "Upload coverage data (Gitea)")
+    assert gitea_upload.get("if") == "github.server_url != 'https://github.com'"
+    assert gitea_upload["uses"] == "actions/upload-artifact@v3"
+
+    download_steps = jobs["coverage"]["steps"]
+    github_download = next(s for s in download_steps if s.get("name") == "Download coverage data (GitHub)")
+    assert github_download.get("if") == "github.server_url == 'https://github.com'"
+    assert "uses" not in github_download
+    assert "scripts/ci_github_artifacts.py download" in github_download["run"]
+    gitea_downloads = [
+        s for s in download_steps if s.get("name", "").startswith("Download coverage data (shard")
+    ]
+    assert len(gitea_downloads) == 6
+    for step in gitea_downloads:
+        assert step.get("if") == "github.server_url != 'https://github.com'"
+        assert step["uses"] == "actions/download-artifact@v3"
+
+
 def test_workflows_have_no_empty_expression_placeholders() -> None:
     """GitHub rejects the whole workflow file at parse time on an empty
     ``${{ }}`` expression, even inside a ``run:`` comment: the run is
