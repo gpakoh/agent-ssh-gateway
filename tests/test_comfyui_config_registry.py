@@ -155,7 +155,7 @@ def test_deploy_selects_overlay_only_on_valid_explicit_opt_in(env, expected, ena
     start = source.index('BASE_COMPOSE="docker compose')
     end = source.index('SITE_MEDIA_OVERLAY_ENABLED=', start)
     script = (
-        "set -euo pipefail\n" + source[start:end]
+        "set -euo pipefail\nROOT=/tmp\n" + source[start:end]
         + 'printf "%s\\n" "$BASE_COMPOSE" "${COMFYUI_REGISTRY_ARGS[@]}"\n'
     )
     result = subprocess.run(
