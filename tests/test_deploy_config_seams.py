@@ -3521,18 +3521,37 @@ class TestMcpPostgresInitBindIssue1297:
 
     def test_registry_deploy_preflight_fails_closed_before_first_pull(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-        preflight = text.index('test -f "$ROOT/docker/mcp-postgres/init.sql"')
-        assert 'realpath "$ROOT/docker/mcp-postgres/init.sql"' in text
-        assert '"$ROOT"/docker/*' in text
+        preflight = text.index('check_bind_file "$ROOT/docker/mcp-postgres/init.sql"')
+        assert 'check_bind_file() {' in text
+        assert 'if ! test -f "$path"; then' in text
+        assert 'resolved="$(realpath "$path")"' in text
+        assert '"$ROOT"/docker/*|"$ROOT"/projects.yaml' in text
         first_pull = text.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
         assert preflight < first_pull, "preflight must run before any docker pull/up"
 
+    def test_registry_deploy_preflight_covers_projects_yaml_default(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        assert 'check_bind_file "$ROOT/projects.yaml"' in text
+        assert '[ -z "${PROJECTS_YAML_PATH:-}" ]' in text
+
     def test_local_deploy_preflight_fails_closed_before_up(self):
         text = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
-        preflight = text.index('test -f "$ROOT/docker/mcp-postgres/init.sql"')
-        assert 'realpath "$ROOT/docker/mcp-postgres/init.sql"' in text
-        assert '"$ROOT"/docker/*' in text
+        preflight = text.index('check_bind_file "$ROOT/docker/mcp-postgres/init.sql"')
+        assert 'check_bind_file() {' in text
+        assert 'if ! test -f "$path"; then' in text
+        assert 'resolved="$(realpath "$path")"' in text
+        assert '"$ROOT"/docker/*|"$ROOT"/projects.yaml' in text
+        assert 'check_bind_file "$ROOT/projects.yaml"' in text
         assert preflight < text.index("docker compose --project-directory")
+
+    def test_registry_deploy_rejects_external_compose_override(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        assert 'if [ -n "${COMPOSE:-}" ]; then' in text
+        assert "custom COMPOSE override is not allowed" in text
+        # The rejection must precede the first assignment that could consume
+        # an external COMPOSE (site-media false branch / overlay appends).
+        rejection = text.index("custom COMPOSE override is not allowed")
+        assert rejection < text.index('COMPOSE="$BASE_COMPOSE"')
 
     def test_smoke_waits_for_mcp_postgres_before_gateway(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -3542,16 +3561,34 @@ class TestMcpPostgresInitBindIssue1297:
             'wait_docker_health "web-ssh-gateway"'
         )
 
+    def test_smoke_waits_for_redis_before_gateway(self):
+        text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        smoke = text.split("smoke() {", 1)[1].split("\n}\n", 1)[0]
+        assert 'wait_docker_health "ssh-gateway-redis" ssh-gateway-redis 120' in smoke
+        assert smoke.index('wait_docker_health "ssh-gateway-redis"') < smoke.index(
+            'wait_docker_health "web-ssh-gateway"'
+        )
+
     def test_smoke_asserts_gateway_health_readiness_fields(self):
         text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
         smoke = text.split("smoke() {", 1)[1].split("\n}\n", 1)[0]
         for field in (
+            "d.get('redis') is True",
             "d.get('postgres') is True",
             "d.get('persistent_sessions') is True",
             "d.get('ready') is True",
             "d.get('command_plane', {}).get('state') == 'ready'",
         ):
             assert field in smoke, f"smoke must assert {field}"
+
+    def test_gateway_depends_on_healthy_redis_and_postgres(self):
+        gateway = _load_compose()["services"]["web-ssh-gateway"]
+        depends_on = gateway["depends_on"]
+        assert depends_on["redis"]["condition"] == "service_healthy"
+        assert depends_on["mcp-postgres"]["condition"] == "service_healthy"
+        assert _load_compose()["services"]["redis"]["healthcheck"]["test"][
+            1
+        ].endswith("redis-cli ping | grep PONG")
 
     def test_host_smoke_covers_postgres_readiness(self):
         path = ROOT / "tests" / "test_postgres_readiness_host_smoke.py"
@@ -3562,3 +3599,10 @@ class TestMcpPostgresInitBindIssue1297:
         assert "postgres" in text and "persistent_sessions" in text
         assert "command_plane" in text and '"ready"' in text
         assert "pytest.skip" in text
+
+    def test_host_smoke_covers_redis_readiness(self):
+        path = ROOT / "tests" / "test_postgres_readiness_host_smoke.py"
+        text = path.read_text(encoding="utf-8")
+        assert "ssh-gateway-redis" in text
+        assert "REDIS_SMOKE_CONTAINER" in text
+        assert "health.get(\"redis\") is True" in text
