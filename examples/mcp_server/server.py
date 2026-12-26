@@ -66,11 +66,13 @@ from examples.mcp_server.mcp_infra import auth_setup, gateway_errors, runtime, t
 from examples.mcp_server.surface_parity import (
     ClientSurfaceAttestation,
     clear_session_attestation,
+    load_accumulated_client_visible_schemas,
     load_session_attestation,
     normalize_client_toolset_hash,
     normalize_client_visible_schemas,
     normalize_client_visible_tool_names,
     normalize_required_guard_tool_names,
+    record_client_visible_schemas,
     record_session_attestation,
     record_tool_list_refresh_notification,
     tool_list_refresh_notification_sent,
@@ -542,6 +544,29 @@ def gateway_tools_manifest(
             if attestation is not None:
                 observation_status = "supplied_bound"
 
+        # Schema parity is evaluated against the session-bound accumulated
+        # set, so a full 208-tool attestation can be submitted in chunks
+        # under the per-call 64 KiB cap and still reach "ok".  Unbound
+        # calls (no lifecycle/identity) stay one-shot: only this call's
+        # chunk is compared.  A bound call with no chunk reuses the
+        # accumulated set; a bound chunk merges into it (invalidating any
+        # set bound to a previous toolset hash).
+        effective_client_visible_schemas = validated_client_visible_schemas
+        if validated_client_visible_schemas is not None and lifecycle_owner is not None:
+            if auth_identity is not None and toolset_hash:
+                effective_client_visible_schemas = record_client_visible_schemas(
+                    lifecycle_owner,
+                    auth_identity,
+                    toolset_hash,
+                    validated_client_visible_schemas,
+                )
+        elif validated_client_visible_schemas is None:
+            effective_client_visible_schemas = load_accumulated_client_visible_schemas(
+                lifecycle_owner,
+                auth_identity,
+                toolset_hash,
+            )
+
         return _build_manifest(
             registered_tools=mcp._tool_manager.list_tools(),
             scope_enforcement=_scope_enforcement,
@@ -558,7 +583,7 @@ def gateway_tools_manifest(
             required_guard_tools=required_guard_tools,
             client_catalog_toolset_hash=validated_client_catalog_hash,
             include_schemas=include_schemas,
-            client_visible_schemas=validated_client_visible_schemas,
+            client_visible_schemas=effective_client_visible_schemas,
         )
 
     return _run_gateway(tool="tools_manifest", fn=_manifest)
@@ -629,6 +654,7 @@ async def _gateway_tools_manifest_protocol(
     client_visible_tool_names: list[str] | None = None,
     client_visible_tool_names_complete: bool = False,
     required_guard_tool_names: list[str] | None = None,
+    client_catalog_toolset_hash: str | None = None,
     include_schemas: bool = False,
     client_visible_schemas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -644,6 +670,7 @@ async def _gateway_tools_manifest_protocol(
         client_visible_tool_names=client_visible_tool_names,
         client_visible_tool_names_complete=client_visible_tool_names_complete,
         required_guard_tool_names=required_guard_tool_names,
+        client_catalog_toolset_hash=client_catalog_toolset_hash,
         include_schemas=include_schemas,
         client_visible_schemas=client_visible_schemas,
     )

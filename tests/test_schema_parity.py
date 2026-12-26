@@ -18,11 +18,25 @@ import pytest
 
 from examples.mcp_server.mcp_infra.tool_registry import compute_toolset_hash
 from examples.mcp_server.surface_parity import (
+    MAX_CLIENT_VISIBLE_SCHEMA_BYTES,
+    MAX_CLIENT_VISIBLE_SCHEMAS,
     canonical_schema,
+    clear_all_attestations_for_tests,
+    clear_session_attestation,
     diff_client_schemas,
+    load_accumulated_client_visible_schemas,
+    normalize_client_visible_schemas,
+    record_client_visible_schemas,
     schema_parity_report,
 )
 from examples.mcp_server.tools_manifest import build_manifest
+
+
+@pytest.fixture(autouse=True)
+def _clear_schema_attestations() -> None:
+    clear_all_attestations_for_tests()
+    yield
+    clear_all_attestations_for_tests()
 
 
 class SchemaTool:
@@ -351,6 +365,300 @@ def test_live_manifest_detects_client_schema_drift(monkeypatch: pytest.MonkeyPat
         assert parity["status"] == "drift"
         assert parity["drift"][0]["tool"] == tool_name
         assert parity["drift"][0]["field"] == "missing_in_client"
+
+
+def _chunked_server_tools() -> list[SchemaTool]:
+    return [
+        SchemaTool("alpha_tool", {"type": "object", "properties": {"x": {"type": "string"}}}),
+        SchemaTool("beta_tool", {"type": "object", "properties": {"y": {"type": "integer"}}}),
+        SchemaTool("gamma_tool", {"type": "object", "properties": {"z": {"type": "boolean"}}}),
+    ]
+
+
+def _chunked_client_schemas() -> dict[str, Any]:
+    return {tool.name: tool.parameters for tool in _chunked_server_tools()}
+
+
+def test_record_client_visible_schemas_merges_chunks_and_reaches_ok() -> None:
+    owner = object()
+    schemas = _chunked_client_schemas()
+    first = record_client_visible_schemas(
+        owner, "auth", "hash-a", {"alpha_tool": schemas["alpha_tool"]}
+    )
+    assert first == {"alpha_tool": schemas["alpha_tool"]}
+    second = record_client_visible_schemas(
+        owner,
+        "auth",
+        "hash-a",
+        {"beta_tool": schemas["beta_tool"], "gamma_tool": schemas["gamma_tool"]},
+    )
+    assert second == schemas
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") == schemas
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
+    server = {tool.name: tool.parameters for tool in _chunked_server_tools()}
+    assert schema_parity_report(
+        server, load_accumulated_client_visible_schemas(owner, "auth", "hash-a")
+    ) == {
+        "status": "ok",
+        "checked_tools": ["alpha_tool", "beta_tool", "gamma_tool"],
+        "drift": [],
+    }
+
+
+def test_record_client_visible_schemas_chunked_drift_is_reported() -> None:
+    owner = object()
+    schemas = _chunked_client_schemas()
+    drifted = {"type": "object", "properties": {"y": {"type": "string"}}}
+    record_client_visible_schemas(owner, "auth", "hash-a", {"alpha_tool": schemas["alpha_tool"]})
+    accumulated = record_client_visible_schemas(
+        owner, "auth", "hash-a", {"beta_tool": drifted, "gamma_tool": schemas["gamma_tool"]}
+    )
+    server = {tool.name: tool.parameters for tool in _chunked_server_tools()}
+    report = schema_parity_report(server, accumulated)
+    assert report["status"] == "drift"
+    assert report["drift"] == [
+        {
+            "tool": "beta_tool",
+            "parameter": "y",
+            "field": "type",
+            "server": ["integer"],
+            "client": ["string"],
+        }
+    ]
+
+
+def test_record_client_visible_schemas_missing_tool_stays_unknown() -> None:
+    owner = object()
+    schemas = _chunked_client_schemas()
+    accumulated = record_client_visible_schemas(
+        owner, "auth", "hash-a", {"alpha_tool": schemas["alpha_tool"]}
+    )
+    server = {tool.name: tool.parameters for tool in _chunked_server_tools()}
+    report = schema_parity_report(server, accumulated)
+    assert report["status"] == "unknown"
+    assert report["checked_tools"] == ["alpha_tool"]
+    assert report["unknown_tools"] == ["beta_tool", "gamma_tool"]
+
+
+def test_record_client_visible_schemas_invalidated_on_toolset_hash_change() -> None:
+    owner = object()
+    schemas = _chunked_client_schemas()
+    record_client_visible_schemas(owner, "auth", "hash-a", {"alpha_tool": schemas["alpha_tool"]})
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is not None
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
+    accumulated = record_client_visible_schemas(
+        owner, "auth", "hash-b", {"beta_tool": schemas["beta_tool"]}
+    )
+    assert accumulated == {"beta_tool": schemas["beta_tool"]}
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is None
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") == accumulated
+
+
+def test_record_client_visible_schemas_invalidated_on_auth_change() -> None:
+    owner = object()
+    schemas = _chunked_client_schemas()
+    record_client_visible_schemas(owner, "auth-a", "hash", {"alpha_tool": schemas["alpha_tool"]})
+    accumulated = record_client_visible_schemas(
+        owner, "auth-b", "hash", {"beta_tool": schemas["beta_tool"]}
+    )
+    assert accumulated == {"beta_tool": schemas["beta_tool"]}
+    assert load_accumulated_client_visible_schemas(owner, "auth-a", "hash") is None
+
+
+def test_record_client_visible_schemas_clear_session_attestation_forgets_accumulated() -> None:
+    owner = object()
+    record_client_visible_schemas(
+        owner, "auth", "hash", {"alpha_tool": _chunked_client_schemas()["alpha_tool"]}
+    )
+    clear_session_attestation(owner)
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash") is None
+
+
+def test_record_client_visible_schemas_accumulated_count_bound() -> None:
+    owner = object()
+    chunk = {
+        f"tool_{i:03d}": {"type": "object", "properties": {}}
+        for i in range(MAX_CLIENT_VISIBLE_SCHEMAS)
+    }
+    assert (
+        len(record_client_visible_schemas(owner, "auth", "hash", chunk))
+        == MAX_CLIENT_VISIBLE_SCHEMAS
+    )
+    with pytest.raises(ValueError, match="accumulated"):
+        record_client_visible_schemas(
+            owner, "auth", "hash", {"tool_extra": {"type": "object", "properties": {}}}
+        )
+    assert (
+        len(load_accumulated_client_visible_schemas(owner, "auth", "hash") or {})
+        == MAX_CLIENT_VISIBLE_SCHEMAS
+    )
+
+
+def test_per_call_schema_cap_still_rejects_oversized_chunk() -> None:
+    big = {
+        "type": "object",
+        "properties": {
+            "pad": {"type": "string", "description": "x" * (MAX_CLIENT_VISIBLE_SCHEMA_BYTES + 1)}
+        },
+    }
+    with pytest.raises(ValueError, match="exceed"):
+        normalize_client_visible_schemas({"big_tool": big})
+
+
+def _gateway_tools_manifest_chunked(
+    monkeypatch: pytest.MonkeyPatch, **overrides: Any
+) -> dict[str, Any]:
+    import examples.mcp_server.server as srv
+
+    importlib.reload(srv)
+    owner = object()
+    monkeypatch.setattr(srv, "_current_mcp_lifecycle_owner", lambda: owner)
+    monkeypatch.setattr(srv, "_current_auth_reuse_key", lambda: "auth")
+    hash_holder = {"value": "hash-a"}
+    monkeypatch.setattr(srv, "compute_toolset_hash", lambda _mcp: hash_holder["value"])
+    return (
+        srv.gateway_tools_manifest(include_descriptions=False, **overrides),
+        owner,
+        hash_holder,
+        srv,
+    )
+
+
+def test_gateway_tools_manifest_chunked_submission_reaches_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, owner, _hashes, srv = _gateway_tools_manifest_chunked(monkeypatch)
+    assert response["ok"] is True
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    names = sorted(live)
+    assert names, "live registry must not be empty"
+    first, rest = names[: len(names) // 2], names[len(names) // 2 :]
+    first_response = srv.gateway_tools_manifest(
+        client_visible_schemas={name: live[name].parameters for name in first},
+        include_descriptions=False,
+    )
+    assert first_response["ok"] is True
+    parity = first_response["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "unknown"
+    assert parity["unknown_tools"] == rest
+    second_response = srv.gateway_tools_manifest(
+        client_visible_schemas={name: live[name].parameters for name in rest},
+        include_descriptions=False,
+    )
+    assert second_response["ok"] is True
+    parity = second_response["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "ok"
+    assert parity["checked_tools"] == names
+    assert parity["drift"] == []
+    # A later schema-less call reuses the accumulated set.
+    again = srv.gateway_tools_manifest(include_descriptions=False)
+    assert again["result"]["operator_surface_contract"]["schema_parity"]["status"] == "ok"
+
+
+def test_gateway_tools_manifest_chunked_drift_and_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    _response, _owner, _hashes, srv = _gateway_tools_manifest_chunked(monkeypatch)
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    names = sorted(live)
+    drifted_name = next(name for name in names if (live[name].parameters or {}).get("properties"))
+    server_schema = live[drifted_name].parameters
+    client_schema = {
+        "type": "object",
+        "properties": {
+            name: spec
+            for name, spec in server_schema["properties"].items()
+            if name != sorted(server_schema["properties"])[0]
+        },
+        "required": server_schema.get("required", []),
+    }
+    first = srv.gateway_tools_manifest(
+        client_visible_schemas={drifted_name: client_schema},
+        include_descriptions=False,
+    )
+    assert first["ok"] is True
+    parity = first["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "drift"
+    assert parity["drift"][0]["tool"] == drifted_name
+    assert parity["drift"][0]["field"] == "missing_in_client"
+
+
+def test_gateway_tools_manifest_chunked_accumulation_invalidated_on_hash_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _response, _owner, hash_holder, srv = _gateway_tools_manifest_chunked(monkeypatch)
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    names = sorted(live)
+    first = srv.gateway_tools_manifest(
+        client_visible_schemas={name: live[name].parameters for name in names[:2]},
+        include_descriptions=False,
+    )
+    assert first["ok"] is True
+    hash_holder["value"] = "hash-b"
+    second = srv.gateway_tools_manifest(
+        client_visible_schemas={name: live[name].parameters for name in names[2:4]},
+        include_descriptions=False,
+    )
+    assert second["ok"] is True
+    parity = second["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "unknown"
+    assert parity["checked_tools"] == names[2:4]
+    assert parity["unknown_tools"] == names[:2] + names[4:]
+
+
+def test_gateway_tools_manifest_unbound_chunk_is_one_shot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import examples.mcp_server.server as srv
+
+    importlib.reload(srv)
+    monkeypatch.setattr(srv, "_current_mcp_lifecycle_owner", lambda: None)
+    monkeypatch.setattr(srv, "_current_auth_reuse_key", lambda: "auth")
+    monkeypatch.setattr(srv, "compute_toolset_hash", lambda _mcp: "hash")
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    name = sorted(live)[0]
+    first = srv.gateway_tools_manifest(
+        client_visible_schemas={name: live[name].parameters},
+        include_descriptions=False,
+    )
+    assert first["result"]["operator_surface_contract"]["schema_parity"]["checked_tools"] == [name]
+    second = srv.gateway_tools_manifest(include_descriptions=False)
+    assert second["result"]["operator_surface_contract"]["schema_parity"] == {
+        "status": "not_supplied",
+        "checked_tools": [],
+        "drift": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_protocol_tools_manifest_passes_client_catalog_toolset_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import examples.mcp_server.server as srv
+
+    importlib.reload(srv)
+    owner = object()
+
+    class Session:
+        async def send_tool_list_changed(self) -> None:
+            pass
+
+    monkeypatch.setattr(srv, "_current_mcp_lifecycle_owner", lambda: owner)
+    monkeypatch.setattr(srv, "_current_mcp_session", lambda: Session())
+    monkeypatch.setattr(srv, "_current_auth_reuse_key", lambda: "auth")
+    monkeypatch.setattr(srv, "compute_toolset_hash", lambda _mcp: "sha256:" + "b" * 64)
+    response = await srv._gateway_tools_manifest_protocol(
+        client_catalog_toolset_hash="sha256:" + "b" * 64,
+        include_descriptions=False,
+    )
+    assert response["ok"] is True
+    refresh = response["result"]["operator_surface_contract"]["catalog_refresh"]
+    assert refresh["catalog_state"] == "current"
+    assert refresh["client_catalog_toolset_hash"] == "sha256:" + "b" * 64
+    stale = await srv._gateway_tools_manifest_protocol(
+        client_catalog_toolset_hash="sha256:" + "c" * 64,
+        include_descriptions=False,
+    )
+    assert stale["ok"] is True
+    assert (
+        stale["result"]["operator_surface_contract"]["catalog_refresh"]["catalog_state"] == "stale"
+    )
 
 
 def test_live_manifest_rejects_malformed_client_schema(monkeypatch: pytest.MonkeyPatch) -> None:
