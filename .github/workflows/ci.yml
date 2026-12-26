@@ -453,10 +453,12 @@ jobs:
         run: make test-unit PYTEST_UNIT_TARGETS="$(cat shard-files.txt)" PYTEST_UNIT_COV_FAIL_UNDER=0 PYTEST_UNIT_ARGS="--junitxml=test-results-${{ matrix.shard }}.xml -v -o faulthandler_timeout=300"
 
       - name: Upload coverage data
-        # upload-artifact@v4 aborts on Gitea (detected as GHES) with
-        # GHESNotSupportedError; the v3 line is the supported path on this
-        # runner pool.
-        uses: actions/upload-artifact@v3
+        # v4 on both servers: GitHub rejects v3 at "Set up job" (deprecated),
+        # and the runner prepares every uses: action before evaluating `if`,
+        # so a server_url-gated v3/v4 pair cannot work. The v4 GHES
+        # abort noted in older comments is not reproduced on Gitea 28.5.0
+        # (see .github/workflows/artifact-v4-probe.yml).
+        uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ matrix.python-version }}-${{ matrix.shard }}
           path: coverage.${{ matrix.python-version }}.${{ matrix.shard }}
@@ -1049,38 +1051,13 @@ jobs:
           fi
           exit 1
 
-      # download-artifact@v4 aborts on Gitea (GHES) and its `pattern` /
-      # `merge-multiple` inputs do not exist in v3, so each shard artifact is
-      # fetched explicitly by name into one flat directory.
-      - name: Download coverage data (shard 0)
-        uses: actions/download-artifact@v3
+      # v4 on both servers (see the upload step above): one pattern fetch
+      # into a flat directory, replacing the six explicit v3 downloads.
+      - name: Download coverage data
+        uses: actions/download-artifact@v4
         with:
-          name: coverage-${{ matrix.python-version }}-0
-          path: covdata
-      - name: Download coverage data (shard 1)
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-${{ matrix.python-version }}-1
-          path: covdata
-      - name: Download coverage data (shard 2)
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-${{ matrix.python-version }}-2
-          path: covdata
-      - name: Download coverage data (shard 3)
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-${{ matrix.python-version }}-3
-          path: covdata
-      - name: Download coverage data (shard 4)
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-${{ matrix.python-version }}-4
-          path: covdata
-      - name: Download coverage data (shard 5)
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-${{ matrix.python-version }}-5
+          pattern: coverage-${{ matrix.python-version }}-*
+          merge-multiple: true
           path: covdata
 
       - name: Combine coverage and apply floor
@@ -1971,8 +1948,8 @@ jobs:
           # Temporary #985 acceptance window: only this exact same-repo PR.
           # Never pause a release. EXIT cleanup remains enabled if no fault
           # is injected; container-local lifetime remains bounded at 900s.
-          # The ${{ }} expression is evaluated by the Actions runner, so the
-          # shell sees a literal true/false. Keep the test as a plain
+          # The runner-evaluated expression is substituted before the shell
+          # runs, so the shell sees a literal true/false. Keep the test as a plain
           # equality check: the smoke prefix harness (test_deploy_config_seams)
           # executes this block with an empty env and must fall through.
           if [[ "${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'test/smoke-runner-loss-985' }}" == "true" ]]; then
@@ -2331,7 +2308,7 @@ jobs:
         shell: bash
         # DEPLOY_SHA pins deploy-from-registry.sh to the exact commit that
         # triggered this run (build-and-push already tagged images with
-        # both :latest and :${{ github.sha }}) instead of letting it
+        # both :latest and the run's github.sha tag) instead of letting it
         # re-resolve :latest fresh at pull time. The top-level
         # `concurrency:` block now serializes master runs of this whole
         # workflow (deploy jobs from two close-together pushes can no
@@ -2403,7 +2380,7 @@ jobs:
     #      could PASS against a stack still running the previous BUILD_SHA
     #      while the triggering commit's own deploy had not even started.
     #   2. Fail-closed pre-smoke check: the live BUILD_SHA of all three
-    #      runtime containers must equal ${{ github.sha }} before any
+    #      runtime containers must equal the run's github.sha before any
 # smoke runs -- a stale/unset SHA aborts (exit 1, no `|| true`).
       #   3. The OAuth black-box testcase must be EXACTLY 1 PASS, never
       #      SKIP -- a skip here means the live OAuth->Gateway->SSH chain
