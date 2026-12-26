@@ -3,7 +3,9 @@ on:
   workflow_dispatch:
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    # docker-e2e-ci is the free pool; the probe only needs bash + artifact
+    # actions, no Python toolchain.
+    runs-on: docker-e2e-ci
     steps:
       - name: Make payload
         run: printf 'probe-payload\n' > probe.txt
