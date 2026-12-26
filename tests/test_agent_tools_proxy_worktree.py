@@ -4077,9 +4077,15 @@ class TestRuntimeTimeout:
         assert "_opencode_capture_identity" in script
         assert "_opencode_terminate" in script
         assert "_opencode_identity_matches" in script
-        # /proc/<pid>/stat is parsed after comm: state=$1, pgrp=$3, starttime=$20.
-        assert "awk '{print $20}'" in script
-        assert "awk '{print $3}'" in script
+        # /proc/<pid>/stat is parsed after comm with shell builtins only
+        # (state=$1, pgrp=$3, starttime=$20): forking awk per /proc entry made
+        # _opencode_group_has_live_members take seconds under CPU contention,
+        # past the kill-grace deadline, so termination never escalated.
+        assert "set -- $_oc_rest" in script
+        assert 'OPENCODE_START_TIME="$20"' in script
+        assert '_oc_pgid="$3"' in script
+        assert "awk '{print $20}'" not in script
+        assert "awk '{print $3}'" not in script
         assert "_opencode_cancel_requested" in script
         assert "OPENCODE_START_TIME" in script
         assert "OPENCODE_PGID" in script
