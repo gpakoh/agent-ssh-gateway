@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import weakref
+from collections.abc import Callable
 from threading import Lock
 from typing import Any
 
@@ -21,10 +22,23 @@ _PROCESS_KEY = secrets.token_bytes(32)
 # Weak lifecycle keys keep historical session data bounded to active sessions.
 # A changed auth/build/toolset/plane observation rotates the nonce even if the
 # original value later returns (e.g. ready -> starting -> ready).
-_SESSION_STATES: weakref.WeakKeyDictionary[
-    object, tuple[bytes, tuple[str | None, ...]]
-] = weakref.WeakKeyDictionary()
+_SESSION_STATES: weakref.WeakKeyDictionary[object, tuple[bytes, tuple[str | None, ...]]] = (
+    weakref.WeakKeyDictionary()
+)
 _SESSION_STATE_LOCK = Lock()
+
+# Session-scoped cache of the native ``tools/list`` contract, keyed by the
+# same weak lifecycle owner as the ETag leases above. An entry is reusable
+# only while (build_id, plane_state, toolset_hash) is unchanged; any change
+# replaces the entry and rotates the nonce, so a lease observed before a
+# transition can never be reinstated by a later return to identical values.
+# This cache never gates authorization: it only decides whether a *fresh*
+# server-side list may be reused, and any doubt (missing/invalid key parts,
+# unknown build, non-ready plane) drops the entry and forces a rebuild.
+_TOOLS_LIST_CACHE: weakref.WeakKeyDictionary[object, tuple[bytes, tuple[str | None, ...], Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_TOOLS_LIST_CACHE_LOCK = Lock()
 
 
 def validate_conditional_etag(value: str | None) -> str | None:
@@ -100,3 +114,131 @@ def schema_etag(
         ensure_ascii=True,
     ).encode("utf-8")
     return "sha256:" + hmac.new(_PROCESS_KEY, payload, hashlib.sha256).hexdigest()
+
+
+def _valid_cache_key(
+    *, build_id: str | None, plane_state: str | None, toolset_hash: str | None
+) -> bool:
+    """A cache key is usable only for a proven, ready, fixed release."""
+    return (
+        isinstance(build_id, str)
+        and re.fullmatch(r"[0-9a-f]{40}", build_id) is not None
+        and plane_state == "ready"
+        and isinstance(toolset_hash, str)
+        and _ETAG_RE.fullmatch(toolset_hash) is not None
+    )
+
+
+def tools_list_cache_key(
+    *, build_id: str | None, plane_state: str | None, toolset_hash: str | None
+) -> tuple[str | None, str | None, str | None]:
+    """Return the normalized (build_id, plane_state, toolset_hash) key.
+
+    Non-string observations normalize to None, mirroring ``schema_etag``:
+    an invalid observation is still recorded, so a later return to a valid
+    value rotates the nonce instead of reviving the pre-transition entry.
+    """
+    return (
+        build_id if isinstance(build_id, str) else None,
+        plane_state if isinstance(plane_state, str) else None,
+        toolset_hash if isinstance(toolset_hash, str) else None,
+    )
+
+
+def cached_tools_list(
+    lifecycle_owner: object | None,
+    *,
+    build_id: str | None,
+    plane_state: str | None,
+    toolset_hash: str | None,
+    builder: Callable[[], Any],
+) -> tuple[Any, bool]:
+    """Return ``(tools, reused)`` for the native ``tools/list`` contract.
+
+    The builder runs on a miss (first sight, key change, explicit
+    invalidation, or an unusable key) and its result is stored only for a
+    valid key. A hit returns the stored object without calling the builder,
+    but only while the key is unchanged; any change — build, plane, or
+    toolset — rebuilds. Auth is never consulted here: callers must still
+    run their normal authorization before/around this helper, and an
+    unauthenticated or unbound owner always rebuilds.
+    """
+    key = tools_list_cache_key(
+        build_id=build_id, plane_state=plane_state, toolset_hash=toolset_hash
+    )
+    try:
+        with _TOOLS_LIST_CACHE_LOCK:
+            prior = _TOOLS_LIST_CACHE.get(lifecycle_owner) if lifecycle_owner is not None else None
+            if (
+                prior is not None
+                and prior[1] == key
+                and prior[2] is not None
+                and _valid_cache_key(build_id=key[0], plane_state=key[1], toolset_hash=key[2])
+            ):
+                return prior[2], True
+            if prior is None or prior[1] != key:
+                nonce = secrets.token_bytes(32)
+                _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, None)
+            else:
+                nonce = prior[0]
+            _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, None)
+    except TypeError:
+        # Non-weakrefable/unhashable lifecycle cannot receive a safe entry.
+        return builder(), False
+    result = builder()
+    if _valid_cache_key(build_id=key[0], plane_state=key[1], toolset_hash=key[2]):
+        try:
+            with _TOOLS_LIST_CACHE_LOCK:
+                _TOOLS_LIST_CACHE[lifecycle_owner] = (nonce, key, result)
+        except TypeError:
+            pass
+    return result, False
+
+
+def invalidate_schema_cache(
+    lifecycle_owner: object | None = None,
+    *,
+    build_id: str | None = None,
+    plane_state: str | None = None,
+    toolset_hash: str | None = None,
+) -> None:
+    """Explicitly invalidate cached schema state for a lifecycle.
+
+    This is the explicit counterpart to the implicit nonce rotation in
+    ``schema_etag`` / ``cached_tools_list``. With a lifecycle owner it drops
+    the session's ``tools/list`` entry (and rotates its ETag nonce by
+    recording a sentinel observation), so the next request rebuilds even if
+    the observed key is unchanged. Without an owner it drops every cached
+    ``tools/list`` entry (process-wide emergency invalidation); ETag leases
+    are per-lifecycle and are left to their own rotation.
+
+    When a current ``build_id`` / ``plane_state`` / ``toolset_hash`` is
+    supplied, the owner entry is recorded under that observation instead of
+    being dropped, so a subsequent call with the same observation is a
+    fresh (not revived) entry. Passing no observation drops the entry
+    outright. Invalidation never grants or removes authorization.
+    """
+    if lifecycle_owner is None:
+        with _TOOLS_LIST_CACHE_LOCK:
+            _TOOLS_LIST_CACHE.clear()
+        return
+    try:
+        with _TOOLS_LIST_CACHE_LOCK:
+            if build_id is None and plane_state is None and toolset_hash is None:
+                _TOOLS_LIST_CACHE.pop(lifecycle_owner, None)
+            else:
+                key = tools_list_cache_key(
+                    build_id=build_id, plane_state=plane_state, toolset_hash=toolset_hash
+                )
+                _TOOLS_LIST_CACHE[lifecycle_owner] = (secrets.token_bytes(32), key, None)
+        with _SESSION_STATE_LOCK:
+            observed = (
+                None,
+                build_id if isinstance(build_id, str) else None,
+                plane_state if isinstance(plane_state, str) else None,
+                toolset_hash if isinstance(toolset_hash, str) else None,
+            )
+            _SESSION_STATES[lifecycle_owner] = (secrets.token_bytes(32), observed)
+    except TypeError:
+        # Non-weakrefable/unhashable lifecycle has no cached state to drop.
+        return

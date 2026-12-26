@@ -6,6 +6,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from pydantic import ValidationError
 
+from app import build_info
 from examples.mcp_server.gateway_client import GatewayClient
 from examples.mcp_server.mcp_infra.adapters import catalog
 from examples.mcp_server.mcp_infra.tool_registry import compute_toolset_hash
@@ -57,7 +58,10 @@ def live_catalog(monkeypatch):
         "compute_toolset_hash": compute_toolset_hash,
     }
     monkeypatch.setattr(catalog, "server_attr", lambda name: mapping[name])
-    monkeypatch.setenv("BUILD_SHA", "a" * 40)
+    # Build id is read through the canonical app.build_info source, which
+    # resolves once at import; tests must patch the module attribute, not
+    # the process environment, to simulate a different baked build.
+    monkeypatch.setattr(build_info, "BUILD_SHA", "a" * 40)
     return instance, gateway, session
 
 
@@ -167,10 +171,10 @@ def test_auth_or_lifecycle_change_cannot_reuse_old_schema(live_catalog):
 def test_build_schema_or_availability_change_invalidates(live_catalog, monkeypatch):
     instance, gateway, session = live_catalog
     cached = _schema()["result"]["schema_cache"]["etag"]
-    monkeypatch.setenv("BUILD_SHA", "b" * 40)
+    monkeypatch.setattr(build_info, "BUILD_SHA", "b" * 40)
     result = _schema(if_schema_etag=cached)["result"]
     assert result["schema_cache"]["state"] == "fresh"
-    monkeypatch.setenv("BUILD_SHA", "a" * 40)
+    monkeypatch.setattr(build_info, "BUILD_SHA", "a" * 40)
 
     def other() -> str:
         return "ok"
@@ -222,9 +226,9 @@ def test_auth_or_build_round_trip_does_not_revive_old_etag(live_catalog, monkeyp
     assert result["schema_cache"]["etag"] != old
 
     second = result["schema_cache"]["etag"]
-    monkeypatch.setenv("BUILD_SHA", "b" * 40)
+    monkeypatch.setattr(build_info, "BUILD_SHA", "b" * 40)
     assert _schema(if_schema_etag=second)["result"]["schema_cache"]["state"] == "fresh"
-    monkeypatch.setenv("BUILD_SHA", "a" * 40)
+    monkeypatch.setattr(build_info, "BUILD_SHA", "a" * 40)
     restored = _schema(if_schema_etag=second)["result"]
     assert restored["schema_cache"]["state"] == "fresh"
     assert restored["schema_cache"]["etag"] != second
@@ -297,7 +301,7 @@ async def test_actual_registered_fastmcp_conditional_schema_roundtrip(monkeypatc
 
     owner = Owner()
     gateway = Gateway()
-    monkeypatch.setenv("BUILD_SHA", "d" * 40)
+    monkeypatch.setattr(build_info, "BUILD_SHA", "d" * 40)
     monkeypatch.setattr(server, "_current_mcp_lifecycle_owner", lambda: owner)
     monkeypatch.setattr(server, "_current_mcp_session", lambda: owner)
     monkeypatch.setattr(server, "_current_auth_reuse_key", lambda: "principal-protocol")

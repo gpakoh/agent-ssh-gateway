@@ -35,6 +35,7 @@ from mcp_client_tools import (
     read_file,  # noqa: F401 (facade: tests patch this name)
 )
 
+from app import build_info
 from examples.mcp_client_remote.fleet.context7_server import (
     _call_upstream as _call_context7_upstream,  # noqa: F401  (facade: tests monkeypatch this name)
 )
@@ -63,6 +64,7 @@ from examples.mcp_server.mcp_audit import (
     get_audit_logger,  # noqa: F401 (facade: tests patch this name)
 )
 from examples.mcp_server.mcp_infra import auth_setup, gateway_errors, runtime, tool_registry
+from examples.mcp_server.schema_cache import cached_tools_list
 from examples.mcp_server.surface_parity import (
     ClientSurfaceAttestation,
     clear_session_attestation,
@@ -231,6 +233,74 @@ def _current_auth_reuse_key() -> str | None:
         return hashlib.sha256(material).hexdigest()
     except Exception:
         return None
+
+
+def _tools_list_cache_key_parts() -> tuple[str | None, str | None, str | None]:
+    """Return (build_id, plane_state, toolset_hash) for the tools/list cache.
+
+    The build id comes from the canonical ``app.build_info`` source; the
+    plane state is probed from the live Gateway health endpoint with the
+    same 2s deadline as ``gateway_catalog``. Any failure (no gateway client,
+    health error, non-ready plane) yields None parts, which forces a fresh
+    server-side list instead of serving a cached one.
+    """
+    try:
+        plane_state = None
+        try:
+            health = get_gateway_client().health(timeout=2)
+        except Exception:
+            health = None
+        if isinstance(health, dict) and health.get("ready") is True:
+            plane = health.get("command_plane")
+            if isinstance(plane, dict) and isinstance(plane.get("state"), str):
+                plane_state = plane["state"]
+        return build_info.current_build_sha(), plane_state, compute_toolset_hash(mcp)
+    except Exception:
+        return None, None, None
+
+
+def _cached_list_tools() -> Any:
+    """Serve the native ``tools/list`` contract through the session cache.
+
+    FastMCP registers ``tools/list`` in ``FastMCP.__init__`` via
+    ``_setup_handlers``; there is no public override hook, so this wraps
+    the underlying lowlevel handler after construction (see
+    ``_install_tools_list_cache``). The cache is keyed by
+    (build_id, plane_state, toolset_hash) per authenticated session and
+    only reuses a list while that key is unchanged; a build or plane
+    change rebuilds from the live tool registry. Authorization is
+    unaffected: the SDK's auth middleware runs before this handler, and
+    the cache only decides whether a fresh server-side list may be
+    reused — it never filters tools or grants access.
+    """
+    build_id, plane_state, toolset_hash = _tools_list_cache_key_parts()
+
+    def _build() -> Any:
+        return FastMCP.list_tools(mcp)
+
+    tools, _reused = cached_tools_list(
+        _current_mcp_session(),
+        build_id=build_id,
+        plane_state=plane_state,
+        toolset_hash=toolset_hash,
+        builder=_build,
+    )
+    return tools
+
+
+def _install_tools_list_cache() -> None:
+    """Re-register the lowlevel ``tools/list`` handler through the cache.
+
+    Called once, after ``mcp`` is constructed and before any transport
+    starts. Re-registering replaces the handler FastMCP installed in
+    ``_setup_handlers``; the underlying ``FastMCP.list_tools`` still
+    builds from the live ``_tool_manager`` on every miss.
+    """
+
+    mcp._mcp_server.list_tools()(_cached_list_tools)
+
+
+_install_tools_list_cache()
 
 
 def get_gateway_client() -> Any:

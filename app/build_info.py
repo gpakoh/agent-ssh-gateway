@@ -77,6 +77,20 @@ def get_started_at() -> float | None:
     return _started_at
 
 
+def current_build_sha() -> str | None:
+    """Return the canonical build SHA, or None when it is truly unknown.
+
+    This is the single source of truth for callers that must distinguish a
+    baked release SHA from a development checkout. ``_resolve_build_sha``
+    returns the literal ``"unknown"`` when neither the environment nor git
+    can provide a SHA; callers that need a fixed release identifier (e.g.
+    schema ETag leases) must treat that sentinel as absent, not as a
+    build id. Resolved once at import time, so the value is stable for the
+    process lifetime.
+    """
+    return None if BUILD_SHA == "unknown" else BUILD_SHA
+
+
 def get_build_metadata() -> dict[str, str]:
     """Return build metadata as an ISO-8601 dict suitable for JSON serialization."""
     started_iso = ""
