@@ -82,10 +82,7 @@ def _run_bounded_shell_tree(
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_process_tree(process.pid)
             # Bounded drain: never wait indefinitely for an inherited pipe.
             try:
                 process.communicate(timeout=5)
@@ -99,12 +96,66 @@ def _run_bounded_shell_tree(
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
+def _kill_process_tree(root_pid: int) -> None:
+    """SIGKILL a process and every descendant, deepest first.
+
+    ``killpg(root_pid)`` alone misses descendants that called ``setsid``
+    (the runner launches opencode that way, so its process group differs
+    from the shell's): a timed-out cancel test then leaves an orphaned
+    ``sleep 3600`` fake opencode holding the inherited pipes. Descendants
+    are collected before any signal so a reparented child is not missed
+    between the two passes. When the root is already dead (``communicate``
+    timed out on an inherited pipe after the shell exited), fall back to
+    the session id: tests run with ``start_new_session=True``, so the
+    session still contains the ``setsid``'d opencode group.
+    """
+    descendants: list[int] = []
+    queue = [root_pid]
+    seen = {root_pid}
+    while queue:
+        parent = queue.pop()
+        try:
+            children = os.listdir(f"/proc/{parent}/task/{parent}/children")
+        except OSError:
+            continue
+        for entry in children:
+            try:
+                child = int(entry)
+            except ValueError:
+                continue
+            if child not in seen:
+                seen.add(child)
+                descendants.append(child)
+                queue.append(child)
+    if not descendants and not os.path.exists(f"/proc/{root_pid}"):
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as fh:
+                        stat = fh.read()
+                    fields = stat[stat.rfind(b")") + 2 :].split()
+                    if int(fields[3]) == root_pid:  # session id == root pid
+                        descendants.append(int(entry))
+                except (OSError, ValueError, IndexError):
+                    continue
+        except OSError:
+            pass
+    for pid in reversed(descendants):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        os.killpg(root_pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _terminate_bounded_shell_tree(process: subprocess.Popen[str]) -> None:
     """Kill the isolated shell process group and never block on inherited pipes."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _kill_process_tree(process.pid)
     try:
         process.communicate(timeout=5)
     except subprocess.TimeoutExpired:
@@ -4046,6 +4097,44 @@ class TestRuntimeTimeout:
         assert "RC=82" in script
         assert "opencode-cancelled" in script
 
+    def test_group_live_members_parses_proc_stat_after_comm(self, monkeypatch):
+        """Regression: the /proc/<pid>/stat tail must be cut at ``) `` (single
+        space). A double-space pattern (``* ) ``) never matches, leaving the
+        whole stat line in ``_oc_rest`` so state/pgrp are read from the wrong
+        fields and the group is reported dead while members are alive.
+        """
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
+        start = script.index("_opencode_group_has_live_members() {")
+        end = script.index("\n}", start)
+        helper = script[start:end + 2]
+        # All three stat parsers must use the identical single-space cut.
+        assert script.count('_oc_rest="${_oc_stat##*) }"') == 3
+        assert '* ) }' not in helper
+        child = subprocess.Popen(
+            ["sleep", "30"], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            pgid = os.getpgid(child.pid)
+            probe = f"{helper}\n_opencode_group_has_live_members {pgid}"
+            assert subprocess.run(
+                ["sh", "-c", probe], capture_output=True, text=True, timeout=10
+            ).returncode == 0
+            assert subprocess.run(
+                ["sh", "-c", f"{helper}\n_opencode_group_has_live_members {pgid + 100000}"],
+                capture_output=True, text=True, timeout=10,
+            ).returncode != 0
+        finally:
+            try:
+                os.killpg(os.getpgid(child.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
     def test_watchdog_without_attempt_id_never_honors_stale_cancel_file(self, monkeypatch):
         monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
         script = _build_opencode_script(TD, TASK_ID, None, project_root="/srv/proj")
@@ -4239,28 +4328,29 @@ class TestCancellationLifecycle:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
-        try:
-            # Wait until the fake opencode is running (progress marker).
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if (artifacts / "agent-runtime.json").exists():
-                    break
-                if process.poll() is not None:
-                    break
-                time.sleep(0.2)
-            assert (artifacts / "agent-runtime.json").exists(), "opencode never reached runtime phase"
-            # Write the attempt-fenced cancel file as cancel_agent_task would.
-            (artifacts / "opencode-cancel.json").write_text(
-                json.dumps(
-                    {"version": 1, "attempt_id": attempt_id, "job_id": "job-1"},
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
-            stdout, stderr = process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            _terminate_bounded_shell_tree(process)
-            raise
+        # Wait until the fake opencode is running (progress marker).
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if (artifacts / "agent-runtime.json").exists():
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.2)
+        assert (artifacts / "agent-runtime.json").exists(), "opencode never reached runtime phase"
+        # Write the attempt-fenced cancel file as cancel_agent_task would.
+        (artifacts / "opencode-cancel.json").write_text(
+            json.dumps(
+                {"version": 1, "attempt_id": attempt_id, "job_id": "job-1"},
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        # Bounded tree wait (killpg + bounded drain, redacted timeout):
+        # the heartbeat loop and the setsid'd opencode group inherit
+        # these pipes, so a raw communicate() can block past the shell
+        # exit under load. 60s: the watchdog polls with python3 heredocs
+        # and _opencode_terminate waits out the 2s grace window.
+        stdout, stderr = _communicate_bounded_shell_tree(process, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS)
         assert process.returncode == 82, stderr or stdout
         report = (artifacts / "agent-report.md").read_text(encoding="utf-8")
         assert "Failure reason: opencode-cancelled" in report
@@ -4296,25 +4386,92 @@ class TestCancellationLifecycle:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
-        try:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if (artifacts / "agent-runtime.json").exists():
-                    break
-                if process.poll() is not None:
-                    break
-                time.sleep(0.2)
-            # Foreign attempt's cancel file must NOT stop this attempt.
-            (artifacts / "opencode-cancel.json").write_text(
-                json.dumps({"version": 1, "attempt_id": "b" * 32, "job_id": "other-job"}),
-                encoding="utf-8",
-            )
-            stdout, stderr = process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            _terminate_bounded_shell_tree(process)
-            raise
-        # Runtime timeout (79), not cancellation (82).
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if (artifacts / "agent-runtime.json").exists():
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.2)
+        # Foreign attempt's cancel file must NOT stop this attempt.
+        (artifacts / "opencode-cancel.json").write_text(
+            json.dumps({"version": 1, "attempt_id": "b" * 32, "job_id": "other-job"}),
+            encoding="utf-8",
+        )
+        # Bounded tree wait: same inherited-pipe hazard as the exit-82
+        # test above; the 3s runtime timeout fires well inside 60s.
+        stdout, stderr = _communicate_bounded_shell_tree(process, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS)
         assert process.returncode == 79, stderr or stdout
+
+    def test_stale_cancel_marker_does_not_fence_out_current_attempt(self, tmp_path, monkeypatch):
+        """Attempt fencing must be discriminating, not just inert.
+
+        A leftover marker for a superseded attempt (``b`` * 32) must not
+        terminate the current attempt (``a`` * 32), and must not poison the
+        attempt either: a subsequent marker carrying the current attempt id
+        still cancels it with exit 82. Guards against a predicate that
+        simply never matches (which would also pass the foreign-attempt
+        test while breaking real cancellation).
+        """
+        source = tmp_path / "cancel-stale-source"
+        source.mkdir()
+        _init_git_repo(source)
+        artifacts = tmp_path / "cancel-stale-artifacts"
+        artifacts.mkdir()
+        (artifacts / "current-plan.md").write_text("# noop\n", encoding="utf-8")
+        fake_bin = tmp_path / "cancel-stale-bin"
+        fake_bin.mkdir()
+        self._fake_opencode_hanging(fake_bin)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+        monkeypatch.delenv("OPENCODE_PROXY_PROVIDER_URL", raising=False)
+        monkeypatch.setenv("OPENCODE_PROXY_REQUIRED", "false")
+        monkeypatch.setenv("OPENCODE_RUN_TIMEOUT_SECONDS", "60")
+        monkeypatch.setenv("OPENCODE_RUNTIME_IDLE_TIMEOUT_SECONDS", "60")
+        monkeypatch.setenv("OPENCODE_STARTUP_KILL_GRACE_SECONDS", "2")
+
+        attempt_id = "a" * 32
+        script = _build_opencode_script(
+            str(artifacts), TASK_ID, None, project_root=str(source), attempt_id=attempt_id
+        )
+        process = subprocess.Popen(
+            ["sh", "-c", script],
+            cwd=source,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if (artifacts / "agent-runtime.json").exists():
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.2)
+        assert (artifacts / "agent-runtime.json").exists(), "opencode never reached runtime phase"
+        # Stale marker from a superseded attempt: must be ignored, and
+        # the attempt must stay alive (no premature exit).
+        (artifacts / "opencode-cancel.json").write_text(
+            json.dumps(
+                {"version": 1, "attempt_id": "b" * 32, "job_id": "superseded-job"},
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        time.sleep(3)
+        assert process.poll() is None, "stale attempt marker terminated the current attempt"
+        # Correct marker for the current attempt still cancels.
+        (artifacts / "opencode-cancel.json").write_text(
+            json.dumps(
+                {"version": 1, "attempt_id": attempt_id, "job_id": "job-1"},
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        stdout, stderr = _communicate_bounded_shell_tree(process, timeout=RUNTIME_TIMEOUT_HARNESS_TIMEOUT_SECONDS)
+        assert process.returncode == 82, stderr or stdout
+        assert (artifacts / "agent-status.md").read_text(encoding="utf-8").strip() == "Status: cancelled"
+        assert not (artifacts / "opencode-cancel.json").exists()
 
     def test_term_ignoring_opencode_escalates_to_kill(self, tmp_path, monkeypatch):
         source = tmp_path / "kill-source"
