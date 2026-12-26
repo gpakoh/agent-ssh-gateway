@@ -141,10 +141,37 @@ def validate_diagnostic_python_code(code: str) -> str | None:
                     root = root.value
                 if not isinstance(root, ast.Name) or root.id not in imported_names:
                     return "version attribute access must root at an imported name"
+            # Plain attribute reads are only allowed on imported names, and
+            # only for version probes: arbitrary reads like `os.environ` or
+            # `sys.path` leak environment/state and must not be reachable.
+            root = node
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if not isinstance(root, ast.Name) or root.id not in imported_names:
+                return "attribute access must root at an imported name"
+            if node.attr not in {"__version__", "version", "version_info"}:
+                return f"attribute read {node.attr!r} is not allowed"
+            # A bare imported Name is the root, not a reference to check.
+            if isinstance(node.value, ast.Name):
+                return None
             return _check_expr(node.value)
         if isinstance(node, ast.Name):
             if node.id.startswith("_") or node.id in _DIAGNOSTIC_DENIED_NAMES:
                 return f"name {node.id!r} is not allowed"
+            # Bare module references leak the module object itself; only
+            # version probes and sanctioned calls may touch imported names.
+            # `from X import name` bindings are covered by the call/attribute
+            # checks (bare `version` is a Name, not a module object).
+            if node.id in imported_modules and "." not in imported_modules[node.id]:
+                # `import json as j` / `import sys` — a module object.
+                # `from sys import version` binds `version` to `sys.version`,
+                # which is a version probe, not a module object.
+                if node.id in imported_names and any(
+                    isinstance(n, ast.Import) and (a.asname or a.name.split(".")[0]) == node.id
+                    for n in tree.body
+                    for a in n.names
+                ):
+                    return f"bare module reference {node.id!r} is not allowed"
             return None
         if isinstance(node, ast.Constant):
             return None
@@ -160,6 +187,25 @@ def validate_diagnostic_python_code(code: str) -> str | None:
                     return "dunder/private attribute access is not allowed"
                 if func.attr not in {"load", "version", "version_info", "get", "keys"}:
                     return f"attribute call {func.attr!r} is not allowed"
+                if func.attr in {"get", "keys"} and not isinstance(func.value, ast.Dict):
+                    return f"{func.attr}() is only allowed on a dict literal"
+                if func.attr in {"get", "keys"}:
+                    # Dict-literal receivers do not root at an import; check
+                    # the receiver contents and return early.
+                    reason = _check_expr(func.value)
+                    if reason:
+                        return reason
+                    for arg in node.args:
+                        reason = _check_expr(arg)
+                        if reason:
+                            return reason
+                    for keyword in node.keywords:
+                        if keyword.arg is None:
+                            return "** unpacking is not allowed"
+                        reason = _check_expr(keyword.value)
+                        if reason:
+                            return reason
+                    return None
                 # Attribute calls must root at an imported name and resolve
                 # (through aliases) to a sanctioned module: ``j.load`` with
                 # ``import json as j`` is json.load; a bare ``load`` from a
@@ -194,6 +240,10 @@ def validate_diagnostic_python_code(code: str) -> str | None:
                     return None
                 if func.attr == "version" and resolved_module != "importlib.metadata":
                     return "only importlib.metadata.version() is allowed"
+                if func.attr == "version_info":
+                    return "version_info() calls are not allowed"
+                if func.attr == "load" and resolved_module != "json":
+                    return "only json.load() is allowed"
             else:
                 return "unsupported call target"
             for arg in node.args:
@@ -306,6 +356,10 @@ def validate_diagnostic_argv(argv: Any, *, timeout_s: Any, stdin: Any) -> str | 
         if argv[1:] == ["--version"] or argv[1:] == ["-V"]:
             return None
         if len(argv) == 3 and argv[1] == "-c":
+            # Shell metacharacters inside the -c string are inert: the route
+            # serializes argv with shlex.join, so the code reaches the shell
+            # as a single quoted argument (Gate 1 is quote-aware). The AST
+            # validator below is the real guard for the code itself.
             return validate_diagnostic_python_code(argv[2])
         return "python diagnostics only allow '--version', '-V' or '-c <code>'"
     if root == "test":
