@@ -407,3 +407,577 @@ def test_async_submit_failure_is_terminal_and_retryable(adapter_fixture, monkeyp
     assert final["error"]["code"] == "SOURCE_REPO_STALE"
     assert final["error"]["retryable"] is True
     supervisor._reset_candidate_preparation_jobs()
+
+
+class _FakeReceipt:
+    """Minimal stand-in for CandidateCloneReceipt for blocking mocks."""
+
+    def __init__(self, project_id: str):
+        self._project_id = project_id
+
+    def as_dict(self) -> dict:
+        return {
+            "project_id": self._project_id,
+            "source_project": "source-project",
+            "branch": "candidate/test",
+            "base_ref": "test",
+            "base_sha": "test",
+            "head": "test",
+            "root": "/tmp/fake",
+            "recovered": False,
+            "registered": True,
+            "clean": True,
+            "git_identity": {},
+            "recovery_policy": "test",
+        }
+
+
+def test_resubmit_after_cancel_before_registration_creates_new_job(adapter_fixture, monkeypatch):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    calls = {"count": 0}
+
+    def _blocking(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            entered.set()
+            release.wait(timeout=10)
+            raise AssertionError("cancelled job must not complete preparation")
+        entered2.set()
+        release2.wait(timeout=10)
+        return _FakeReceipt("fake-candidate-resubmit")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-cancel", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelled"
+    assert cancelled["result"]["cancelled_before_registration"] is True
+
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-cancel", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True
+    assert resubmitted["result"]["job_id"] != job_id
+    assert resubmitted["result"]["status"] == "running"
+    assert entered2.wait(timeout=10)
+
+    release.set()
+    release2.set()
+    final = _poll_status(job_id)
+    assert final["status"] == "cancelled"
+    assert final["cancelled_before_registration"] is True
+    new_final = _poll_status(resubmitted["result"]["job_id"])
+    assert new_final["status"] == "completed"
+    assert new_final["result"]["project_id"] == "fake-candidate-resubmit"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_after_failed_creates_new_job(adapter_fixture, monkeypatch):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+
+    def _raise(*_args, **_kwargs):
+        raise supervisor.CandidateCloneError(
+            "SOURCE_REPO_STALE",
+            "source repository cannot resolve the requested base commit",
+            retryable=True,
+            details={"base_ref": base},
+        )
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _raise)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-failed", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    final = _poll_status(job_id)
+    assert final["status"] == "failed"
+
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-failed", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True
+    assert resubmitted["result"]["job_id"] != job_id
+    new_final = _poll_status(resubmitted["result"]["job_id"])
+    assert new_final["status"] == "failed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_after_cancelled_after_registration_creates_new_job(adapter_fixture, monkeypatch):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def _blocking(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            on_phase = _kwargs.get("on_phase")
+            if on_phase is not None:
+                on_phase("registering")
+            entered.set()
+            release.wait(timeout=10)
+            return _FakeReceipt("fake-candidate-late")
+        return _FakeReceipt("fake-candidate-resubmit-late")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-late", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelled_after_registration"
+    assert cancelled["result"]["cancelled_before_registration"] is False
+
+    release.set()
+    assert _wait_for(
+        lambda: supervisor.candidate_preparation_status(job_id)["result"].get("result") is not None
+    )
+    final = _poll_status(job_id)
+    assert final["status"] == "cancelled_after_registration"
+    assert final["cancelled_before_registration"] is False
+    assert final["result"]["project_id"] == "fake-candidate-late"
+    assert final["project_id"] == "fake-candidate-late"
+
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-late", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True
+    assert resubmitted["result"]["job_id"] != job_id
+    new_final = _poll_status(resubmitted["result"]["job_id"])
+    assert new_final["status"] == "completed"
+    assert new_final["result"]["project_id"] == "fake-candidate-resubmit-late"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_during_running_prep_returns_same_job_with_real_phase(
+    adapter_fixture, monkeypatch
+):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking(*_args, **_kwargs):
+        on_phase = _kwargs.get("on_phase")
+        if on_phase is not None:
+            on_phase("fetching")
+        entered.set()
+        release.wait(timeout=10)
+        return _FakeReceipt("fake-candidate-running")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-running", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-running", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True
+    assert resubmitted["result"]["job_id"] == job_id
+    assert resubmitted["result"]["status"] == "running"
+    assert resubmitted["result"]["phase"] == "fetching"
+    assert "fetching" in resubmitted["result"]["phases"]
+
+    release.set()
+    final = _poll_status(job_id)
+    assert final["status"] == "completed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_cancel_after_registration_via_public_cancel_while_blocked_in_registering(
+    adapter_fixture, monkeypatch
+):
+    workspace, config_dir, _journal_root, base = adapter_fixture
+    real = supervisor._prepare_candidate_clone
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _wrap(*args, **kwargs):
+        original_on_phase = kwargs.get("on_phase")
+
+        def _on_phase(phase: str) -> None:
+            if original_on_phase is not None:
+                original_on_phase(phase)
+            if phase == "registering":
+                entered.set()
+                release.wait(timeout=10)
+
+        kwargs["on_phase"] = _on_phase
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _wrap)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/cancel-registering", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelled_after_registration"
+    assert cancelled["result"]["cancelled_before_registration"] is False
+
+    release.set()
+    assert _wait_for(
+        lambda: supervisor.candidate_preparation_status(job_id)["result"].get("result") is not None
+    )
+    final = _poll_status(job_id)
+    assert final["status"] == "cancelled_after_registration"
+    assert final["cancelled_before_registration"] is False
+    assert final["result"]["registered"] is True
+    assert final["result"]["project_id"] in _registry_text(config_dir)
+    assert (workspace / ".mcp-candidate-clones" / final["result"]["project_id"]).is_dir()
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_with_different_base_ref_after_cancel_creates_new_job(
+    adapter_fixture, monkeypatch
+):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def _blocking(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            entered.set()
+            release.wait(timeout=10)
+            raise AssertionError("cancelled job must not complete preparation")
+        return _FakeReceipt("fake-candidate-other-ref")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-other-ref", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["result"]["status"] == "cancelled"
+    release.set()
+    assert _poll_status(job_id)["status"] == "cancelled"
+
+    other = "0" * 40
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-other-ref", other, async_submit=True
+    )
+    assert resubmitted["ok"] is True, resubmitted
+    assert resubmitted["result"]["job_id"] != job_id
+    assert _poll_status(resubmitted["result"]["job_id"])["status"] == "completed"
+    assert _poll_status(job_id)["status"] == "cancelled"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_with_different_base_ref_after_completion_conflicts_immediately(
+    adapter_fixture, monkeypatch
+):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    monkeypatch.setattr(
+        supervisor,
+        "_prepare_candidate_clone",
+        lambda *_args, **_kwargs: _FakeReceipt("fake-candidate-done"),
+    )
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-done-other-ref", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert _poll_status(job_id)["status"] == "completed"
+
+    # A completed job holds a durable candidate, so a different base_ref
+    # must fail immediately with CANDIDATE_PREPARATION_CONFLICT instead
+    # of starting a worker that dies asynchronously with
+    # CANDIDATE_LINEAGE_EXISTS.
+    other = "0" * 40
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-done-other-ref", other, async_submit=True
+    )
+    assert resubmitted["ok"] is False, resubmitted
+    assert resubmitted["error"]["code"] == "CANDIDATE_PREPARATION_CONFLICT"
+    assert resubmitted["error"]["details"]["job_id"] == job_id
+    assert _poll_status(job_id)["status"] == "completed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_with_different_base_ref_after_cancelled_after_registration_conflicts(
+    adapter_fixture, monkeypatch
+):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def _blocking(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            on_phase = _kwargs.get("on_phase")
+            if on_phase is not None:
+                on_phase("registering")
+            entered.set()
+            release.wait(timeout=10)
+            return _FakeReceipt("fake-candidate-late-ref")
+        return _FakeReceipt("fake-candidate-late-ref-new")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-late-other-ref", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["result"]["status"] == "cancelled_after_registration"
+    release.set()
+    assert _poll_status(job_id)["status"] == "cancelled_after_registration"
+
+    # cancelled_after_registration keeps the registered candidate, so a
+    # different base_ref still conflicts immediately.
+    other = "0" * 40
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-late-other-ref", other, async_submit=True
+    )
+    assert resubmitted["ok"] is False, resubmitted
+    assert resubmitted["error"]["code"] == "CANDIDATE_PREPARATION_CONFLICT"
+    assert resubmitted["error"]["details"]["job_id"] == job_id
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_with_different_base_ref_after_failed_real_core_creates_new_job(
+    adapter_fixture, monkeypatch
+):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    calls = {"count": 0}
+
+    def _fail_first(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise supervisor.CandidateCloneError(
+                "SOURCE_REPO_STALE",
+                "source repository cannot resolve the requested base commit",
+                retryable=True,
+                details={"base_ref": base},
+            )
+        return _FakeReceipt("fake-candidate-failed-other-ref")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _fail_first)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-failed-other-ref", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert _poll_status(job_id)["status"] == "failed"
+
+    # failed leaves no durable candidate, so a different base_ref is a
+    # legitimate resubmit and starts a fresh job.
+    other = "0" * 40
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-failed-other-ref", other, async_submit=True
+    )
+    assert resubmitted["ok"] is True, resubmitted
+    assert resubmitted["result"]["job_id"] != job_id
+    assert _poll_status(resubmitted["result"]["job_id"])["status"] == "completed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_resubmit_after_cancel_while_old_worker_still_alive_succeeds_real_core(
+    adapter_fixture, monkeypatch
+):
+    # Real core: cancel during the cloning phase, then resubmit the same
+    # (project, branch, base_ref) before the old worker thread finishes
+    # unwinding. The new job must complete, not fail with
+    # CANDIDATE_LOCK_TIMEOUT from contending for the lineage lock the
+    # old worker still holds.
+    _workspace, config_dir, _journal_root, base = adapter_fixture
+    real = supervisor._prepare_candidate_clone
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+    calls_lock = threading.Lock()
+
+    def _wrap(*args, **kwargs):
+        with calls_lock:
+            calls["count"] += 1
+            first = calls["count"] == 1
+        if first:
+            original_on_phase = kwargs.get("on_phase")
+
+            def _on_phase(phase: str) -> None:
+                if original_on_phase is not None:
+                    original_on_phase(phase)
+                if phase == "cloning":
+                    entered.set()
+                    release.wait(timeout=10)
+
+            kwargs["on_phase"] = _on_phase
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _wrap)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-while-alive", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["result"]["status"] == "cancelled"
+    assert cancelled["result"]["cancelled_before_registration"] is True
+
+    # Resubmit while the old worker is still blocked in cloning.
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/resubmit-while-alive", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True, resubmitted
+    assert resubmitted["result"]["job_id"] != job_id
+    assert resubmitted["result"]["status"] == "running"
+
+    release.set()
+    old_final = _poll_status(job_id)
+    assert old_final["status"] == "cancelled"
+    assert old_final["cancelled_before_registration"] is True
+    new_final = _poll_status(resubmitted["result"]["job_id"])
+    assert new_final["status"] == "completed", new_final
+    assert new_final["result"]["registered"] is True
+    assert new_final["result"]["project_id"] in _registry_text(config_dir)
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_concurrent_identical_submits_create_single_job(adapter_fixture, monkeypatch):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+    calls_lock = threading.Lock()
+
+    def _blocking(*_args, **_kwargs):
+        with calls_lock:
+            calls["count"] += 1
+        entered.set()
+        release.wait(timeout=10)
+        return _FakeReceipt("fake-candidate-concurrent")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    results: list[dict] = []
+    errors: list[Exception] = []
+
+    def _submit() -> None:
+        try:
+            results.append(
+                supervisor.prepare_candidate_clone(
+                    "source-project", "candidate/concurrent", base, async_submit=True
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - surface thread failures
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_submit) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 8
+    assert {result["result"]["job_id"] for result in results} == {results[0]["result"]["job_id"]}
+    assert calls["count"] == 1
+    release.set()
+    final = _poll_status(results[0]["result"]["job_id"])
+    assert final["status"] == "completed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_cancel_during_cleanup_keeps_cancelled_and_is_idempotent(adapter_fixture, monkeypatch):
+    _workspace, _config_dir, _journal_root, base = adapter_fixture
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+
+    def _blocking(*_args, **_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            entered.set()
+            release.wait(timeout=10)
+            raise AssertionError("cancelled job must not complete preparation")
+        return _FakeReceipt("fake-candidate-cleanup-resubmit")
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _blocking)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/cancel-cleanup", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelled"
+    assert cancelled["result"]["cancelled_before_registration"] is True
+    # Repeat cancel while the worker is still blocked (cleanup not settled).
+    again = supervisor.candidate_preparation_cancel(job_id)
+    assert again["ok"] is True
+    assert again["result"]["status"] == "cancelled"
+    assert again["result"]["cancelled_before_registration"] is True
+
+    release.set()
+    final = _poll_status(job_id)
+    assert final["status"] == "cancelled"
+    assert final["cancelled_before_registration"] is True
+
+    resubmitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/cancel-cleanup", base, async_submit=True
+    )
+    assert resubmitted["ok"] is True
+    assert resubmitted["result"]["job_id"] != job_id
+    assert _poll_status(resubmitted["result"]["job_id"])["status"] == "completed"
+    supervisor._reset_candidate_preparation_jobs()
+
+
+def test_cancel_during_cleanup_after_registration_keeps_candidate(adapter_fixture, monkeypatch):
+    workspace, config_dir, _journal_root, base = adapter_fixture
+    real = supervisor._prepare_candidate_clone
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _wrap(*args, **kwargs):
+        original_on_phase = kwargs.get("on_phase")
+
+        def _on_phase(phase: str) -> None:
+            if original_on_phase is not None:
+                original_on_phase(phase)
+            if phase == "registering":
+                entered.set()
+                release.wait(timeout=10)
+
+        kwargs["on_phase"] = _on_phase
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "_prepare_candidate_clone", _wrap)
+    submitted = supervisor.prepare_candidate_clone(
+        "source-project", "candidate/cancel-cleanup-late", base, async_submit=True
+    )
+    job_id = submitted["result"]["job_id"]
+    assert entered.wait(timeout=10)
+    cancelled = supervisor.candidate_preparation_cancel(job_id)
+    assert cancelled["ok"] is True
+    assert cancelled["result"]["status"] == "cancelled_after_registration"
+    assert cancelled["result"]["cancelled_before_registration"] is False
+    # Repeat cancel while registration is still in flight.
+    again = supervisor.candidate_preparation_cancel(job_id)
+    assert again["ok"] is True
+    assert again["result"]["status"] == "cancelled_after_registration"
+    assert again["result"]["cancelled_before_registration"] is False
+
+    release.set()
+    assert _wait_for(
+        lambda: supervisor.candidate_preparation_status(job_id)["result"].get("result") is not None
+    )
+    final = _poll_status(job_id)
+    assert final["status"] == "cancelled_after_registration"
+    assert final["result"]["registered"] is True
+    assert final["result"]["project_id"] in _registry_text(config_dir)
+    assert (workspace / ".mcp-candidate-clones" / final["result"]["project_id"]).is_dir()
+    supervisor._reset_candidate_preparation_jobs()
