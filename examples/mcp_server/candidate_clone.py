@@ -3130,8 +3130,11 @@ def prepare_candidate_clone(
     ``registering``. ``cancel_event`` is honoured at phase boundaries:
     cancellation before ``registering`` raises a ``CANCELLED`` error and
     leaves no registry entry (partial staging is removed by the existing
-    inode-pinned cleanup); cancellation at or after registration raises
-    ``CANCELLED_AFTER_REGISTRATION`` and the registered candidate is kept.
+    inode-pinned cleanup). Cancellation at or after ``registering`` does
+    not raise: registration is the point of no return, so the receipt is
+    returned and the registered candidate is kept; async callers map a
+    late cancel to their own ``cancelled_after_registration`` status
+    (this function never raises ``CANCELLED_AFTER_REGISTRATION``).
     Both default to the previous synchronous behaviour.
     """
     if not isinstance(project, str) or not project.strip():

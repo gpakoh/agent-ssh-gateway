@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -264,13 +265,21 @@ _PREPARATION_JOBS: dict[str, dict[str, Any]] = {}
 # from the dedup map. ``_PREPARATION_JOBS`` only holds jobs that may still
 # dedup a resubmit: ``running`` and ``completed``. Terminal
 # ``cancelled``/``failed``/``cancelled_after_registration`` jobs are evicted
-# lazily (on submit / lineage check) so a resubmit starts a fresh job.
+# lazily on submit so a resubmit starts a fresh job; the lineage check
+# reads the dedup map but never evicts. The archive grows without bound
+# for the process lifetime (follow-up: cap/prune terminal entries).
 _PREPARATION_JOB_ARCHIVE: dict[str, dict[str, Any]] = {}
 _PREPARATION_JOBS_LOCK = threading.Lock()
 _PREPARATION_DEDUP_STATUSES = frozenset({"running", "completed"})
-_TERMINAL_PREPARATION_STATUSES = frozenset(
-    {"completed", "failed", "cancelled", "cancelled_after_registration"}
-)
+# Statuses whose job may hold a durable candidate in the registry, so a
+# submit for the same (project, branch) with a different ``base_ref``
+# must fail immediately with ``CANCELLED``-free conflict instead of
+# failing asynchronously in the worker with ``CANDIDATE_LINEAGE_EXISTS``.
+# Only ``cancelled`` (before registration) and ``failed`` leave no
+# durable candidate and may be resubmitted with a different ``base_ref``.
+# ``cancelled_after_registration`` keeps the registered candidate, so it
+# blocks lineage just like ``completed``.
+_LINEAGE_BLOCKING_STATUSES = frozenset({"running", "completed", "cancelled_after_registration"})
 
 
 def _preparation_job_key(project: str, branch: str, base_ref: str | None) -> str:
@@ -301,14 +310,52 @@ def _evict_terminal_preparation_jobs_locked() -> None:
         del _PREPARATION_JOBS[key]
 
 
+def _join_alive_worker_threads_locked(deadline: float, *, project: str, branch: str) -> None:
+    """Bounded wait for evicted worker threads (caller holds the lock).
+
+    A terminal job's worker may still be unwinding cleanup after the
+    status flipped to ``cancelled``/``failed``; starting a new worker
+    for the same lineage while the old one still holds the core lineage
+    lock would burn the core's 30s lock timeout and fail with
+    ``CANDIDATE_LOCK_TIMEOUT``. Wait (without holding the lock, so the
+    worker can settle its terminal state) until each alive thread of
+    this lineage dies or the deadline passes; the new worker's own
+    lock wait then covers any remaining gap. Only this lineage is
+    joined so unrelated stuck workers never delay other submits.
+    """
+    while True:
+        alive = [
+            job["thread"]
+            for job in _PREPARATION_JOB_ARCHIVE.values()
+            if job["project"] == project
+            and job["branch"] == branch
+            and isinstance(job.get("thread"), threading.Thread)
+            and job["thread"].is_alive()
+        ]
+        if not alive:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        _PREPARATION_JOBS_LOCK.release()
+        try:
+            for thread in alive:
+                thread.join(timeout=min(remaining, 0.5))
+        finally:
+            _PREPARATION_JOBS_LOCK.acquire()
+
+
 def _preparation_job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    # ``outcome`` is only set on a freshly started submit ("started");
+    # status polls return the snapshot without it, so the field is
+    # submit-only by design and must not be read from status results.
     snapshot = {
         "job_id": job["job_id"],
         "status": job["status"],
         "project": job["project"],
         "branch": job["branch"],
         "base_ref": job["base_ref"],
-        "phase": job.get("phase"),
+        "phase": job["phase"],
         "phases": list(job.get("phases", [])),
     }
     if job.get("result") is not None:
@@ -356,16 +403,10 @@ def _run_candidate_preparation_job(job: dict[str, Any]) -> None:
                 # Cancellation already settled the job; do not overwrite
                 # the cancellation outcome with the worker's error.
                 return
-            if exc.code == "CANCELLED_AFTER_REGISTRATION":
-                job["status"] = "cancelled_after_registration"
-                job["cancelled_before_registration"] = False
-                job["error"] = {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "retryable": exc.retryable,
-                    "details": exc.details,
-                }
-            elif exc.code == "CANCELLED":
+            # The core never raises CANCELLED_AFTER_REGISTRATION: at the
+            # ``registering`` phase it returns the receipt instead, and
+            # the adapter maps a late cancel to that status below.
+            if exc.code == "CANCELLED":
                 job["status"] = "cancelled"
                 job["cancelled_before_registration"] = True
                 job["project_id"] = None
@@ -399,6 +440,22 @@ def _run_candidate_preparation_job(job: dict[str, Any]) -> None:
                 "details": None,
             }
         return
+    except BaseException as exc:  # pragma: no cover - defensive terminal state
+        # KeyboardInterrupt/SystemExit in the worker must still settle
+        # the job; otherwise it stays "running" forever and dedups every
+        # resubmit. The core catches these around cleanup only, so this
+        # is a last-resort guard, not the primary path.
+        with _PREPARATION_JOBS_LOCK:
+            if job["status"] in {"completed", "cancelled", "cancelled_after_registration"}:
+                return
+            job["status"] = "failed"
+            job["error"] = {
+                "code": "TOOL_EXECUTION_FAILED",
+                "message": str(exc),
+                "retryable": True,
+                "details": None,
+            }
+        return
 
     _reset_project_registry_caches()
     result = receipt.as_dict()
@@ -422,18 +479,55 @@ def _run_candidate_preparation_job(job: dict[str, Any]) -> None:
         job["project_id"] = result["project_id"]
 
 
+def _lineage_conflict_for_locked(
+    project: str, branch: str, base_ref: str | None
+) -> dict[str, Any] | None:
+    """Return the lineage-conflicting job (caller holds the lock).
+
+    Only statuses in ``_LINEAGE_BLOCKING_STATUSES`` block: ``completed``
+    and ``cancelled_after_registration`` hold a durable candidate, so a
+    different ``base_ref`` must conflict immediately instead of failing
+    asynchronously with ``CANDIDATE_LINEAGE_EXISTS``. ``cancelled`` and
+    ``failed`` leave no durable candidate and may be resubmitted.
+    """
+    for job in _PREPARATION_JOBS.values():
+        if (
+            job["project"] == project
+            and job["branch"] == branch
+            and job["status"] in _LINEAGE_BLOCKING_STATUSES
+            and job["base_ref"] != base_ref
+        ):
+            return job
+    return None
+
+
 def _submit_candidate_preparation_job(
     project: str, branch: str, base_ref: str | None
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Submit (or dedup-return) one async preparation job.
+
+    Returns ``None`` when the lineage check finds a blocking job with a
+    different ``base_ref``; the caller turns that into
+    ``CANDIDATE_PREPARATION_CONFLICT``. The lineage check runs under
+    the same lock acquisition as eviction/dedup/insert, so a concurrent
+    submit cannot slip a same-lineage job between check and insert.
 
     Only ``running`` and ``completed`` jobs dedup a resubmit of the same
     (project, branch, base_ref) key. Terminal ``cancelled``/``failed``/
     ``cancelled_after_registration`` jobs are evicted so a resubmit starts
     a fresh job with a new ``job_id`` and fresh cancel event/thread.
+    Before starting the new worker, any evicted worker thread still
+    alive is joined with a bounded wait (the core's lineage-lock
+    timeout) so the new worker does not contend for a lock the old
+    worker still holds.
     """
     key = _preparation_job_key(project, branch, base_ref)
     with _PREPARATION_JOBS_LOCK:
+        # Lineage check before eviction: ``cancelled_after_registration``
+        # is evicted below but still blocks lineage (durable candidate),
+        # so it must be visible to the check.
+        if _lineage_conflict_for_locked(project, branch, base_ref) is not None:
+            return None
         _evict_terminal_preparation_jobs_locked()
         existing = _PREPARATION_JOBS.get(key)
         if existing is not None:
@@ -450,16 +544,29 @@ def _submit_candidate_preparation_job(
             "result": None,
             "error": None,
             "project_id": None,
+            "thread": None,
         }
         _PREPARATION_JOBS[key] = job
         _PREPARATION_JOB_ARCHIVE[job["job_id"]] = job
-    thread = threading.Thread(
-        target=_run_candidate_preparation_job,
-        args=(job,),
-        name=f"candidate-prep-{job['job_id']}",
-        daemon=True,
-    )
-    thread.start()
+        # Bounded wait for evicted workers still unwinding; the lock is
+        # released inside the helper so they can settle their state.
+        _join_alive_worker_threads_locked(time.monotonic() + 30.0, project=project, branch=branch)
+        thread = threading.Thread(
+            target=_run_candidate_preparation_job,
+            args=(job,),
+            name=f"candidate-prep-{job['job_id']}",
+            daemon=True,
+        )
+        job["thread"] = thread
+        try:
+            thread.start()
+        except BaseException:
+            # Roll back the half-registered job under the lock so a
+            # failed start never dedups or blocks future submits.
+            if _PREPARATION_JOBS.get(key) is job:
+                del _PREPARATION_JOBS[key]
+            _PREPARATION_JOB_ARCHIVE.pop(job["job_id"], None)
+            raise
     return job
 
 
@@ -894,18 +1001,22 @@ def prepare_candidate_clone(
                     retryable=exc.retryable,
                     details=exc.details,
                 )
-            with _PREPARATION_JOBS_LOCK:
-                lineage_existing = next(
-                    (
-                        job
-                        for job in _PREPARATION_JOBS.values()
-                        if job["project"] == project
-                        and job["branch"] == branch
-                        and job["status"] not in _TERMINAL_PREPARATION_STATUSES
-                    ),
-                    None,
-                )
-            if lineage_existing is not None and lineage_existing["base_ref"] != base_ref:
+            # The lineage check runs inside _submit under the same lock
+            # as eviction/dedup/insert; a concurrent submit cannot slip
+            # a same-lineage job between check and insert. The core
+            # lineage lock remains the second line of defence.
+            job = _submit_candidate_preparation_job(project, branch, base_ref)
+            if job is None:
+                # Lineage conflict: re-read the blocking job under the
+                # lock for the error details.
+                with _PREPARATION_JOBS_LOCK:
+                    conflict = _lineage_conflict_for_locked(project, branch, base_ref)
+                details: dict[str, Any] = {}
+                if conflict is not None:
+                    details = {
+                        "job_id": conflict["job_id"],
+                        "status": conflict["status"],
+                    }
                 return tool_error(
                     tool="prepare_candidate_clone",
                     code="CANDIDATE_PREPARATION_CONFLICT",
@@ -914,15 +1025,12 @@ def prepare_candidate_clone(
                         "already exists with a different base_ref"
                     ),
                     retryable=False,
-                    details={
-                        "job_id": lineage_existing["job_id"],
-                        "status": lineage_existing["status"],
-                    },
+                    details=details,
                 )
-            job = _submit_candidate_preparation_job(project, branch, base_ref)
-            if job["status"] != "running":
-                return _preparation_job_snapshot(job)
-            snapshot = _preparation_job_snapshot(job)
+            with _PREPARATION_JOBS_LOCK:
+                snapshot = _preparation_job_snapshot(job)
+            if snapshot["status"] != "running":
+                return snapshot
             snapshot["outcome"] = "started"
             return snapshot
         config_dir = _resolve_registry_config_dir()
