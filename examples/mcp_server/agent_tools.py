@@ -1394,7 +1394,7 @@ def _opencode_startup_watchdog_script_lines(
         '      [ -r "$_oc_entry/stat" ] || continue',
         '      IFS= read -r _oc_stat < "$_oc_entry/stat" 2>/dev/null || continue',
         '      [ -n "$_oc_stat" ] || continue',
-        '      _oc_rest="${_oc_stat##* ) }"',
+        '      _oc_rest="${_oc_stat##*) }"',
         '      set -- $_oc_rest',
         '      [ "$1" = "Z" ] && continue',
         '      [ "$3" = "$_oc_pgid" ] && return 0',
