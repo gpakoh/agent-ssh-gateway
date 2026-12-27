@@ -246,6 +246,18 @@ def _resolve_registry_config_dir() -> Path:
 # re-submit of the same (project, branch, base_ref) returns the existing
 # job instead of starting a duplicate clone; the core's lineage lock and
 # registry check remain the second line of defence.
+#
+# Deliberately not durable: the maps live only in this process, so a
+# restart drops every tracked job — in-flight jobs lose their cancel
+# event and ``candidate_preparation_status``/``_cancel`` report
+# ``JOB_NOT_FOUND`` for pre-restart ids. This is safe because the
+# filesystem effects are the durable source of truth: a clone that
+# reached ``registering`` is registered and recoverable via
+# ``prepare_candidate_clone`` (same project/branch/base), while a clone
+# interrupted before registration leaves only an inode-pinned staging
+# directory that the next preparation for the lineage reclaims or
+# rejects fail-closed under the lineage lock. Job ids are therefore
+# process-local handles, not durable identifiers.
 _PREPARATION_JOBS: dict[str, dict[str, Any]] = {}
 # Archive of every preparation job by ``job_id`` so terminal jobs stay
 # queryable via ``candidate_preparation_status`` after they are evicted
@@ -863,7 +875,9 @@ def prepare_candidate_clone(
     ``candidate_preparation_cancel`` to request cancellation. Re-submitting
     the same (project, branch, base_ref) returns the existing job while it
     is running or completed; after a terminal cancellation or failure a
-    new job is started.
+    new job is started. Job ids are process-local: a restart drops all
+    tracked jobs and pre-restart ids report ``JOB_NOT_FOUND``; resubmit
+    to recover (see the comment above ``_PREPARATION_JOBS``).
     """
 
     def _fn() -> dict[str, Any]:
@@ -943,7 +957,11 @@ def prepare_candidate_clone(
 
 
 def candidate_preparation_status(job_id: str) -> dict[str, Any]:
-    """Return phase progress and terminal result for one preparation job."""
+    """Return phase progress and terminal result for one preparation job.
+
+    Job ids are process-local: ids issued before a process restart are
+    not tracked and report ``JOB_NOT_FOUND``.
+    """
 
     def _fn() -> dict[str, Any]:
         job = _find_candidate_preparation_job(job_id)
