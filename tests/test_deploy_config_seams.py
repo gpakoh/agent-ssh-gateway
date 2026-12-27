@@ -2340,10 +2340,10 @@ class TestPrBuildsAndSmokeTestsDockerArtifact:
         )
         # Execute the real creation/trap prefix with a fake Engine. It must
         # not stop a name collision, remove volumes, or probe a foreign ID.
-        # The #985 acceptance window is gated on a ${{ }} expression the
-        # Actions runner evaluates before the shell sees it; substitute a
-        # literal false so this harness exercises the fall-through path
-        # exactly as a non-window run would.
+        # The #985 acceptance window is gated on a runner-evaluated
+        # expression the Actions runner evaluates before the shell sees it;
+        # substitute a literal false so this harness exercises the
+        # fall-through path exactly as a non-window run would.
         prefix = (
             smoke.split("fail=false", 1)[0]
             .replace("${{ github.run_id }}", "12345")
