@@ -162,16 +162,17 @@ def validate_diagnostic_python_code(code: str) -> str | None:
             # version probes and sanctioned calls may touch imported names.
             # `from X import name` bindings are covered by the call/attribute
             # checks (bare `version` is a Name, not a module object).
-            if node.id in imported_modules and "." not in imported_modules[node.id]:
-                # `import json as j` / `import sys` — a module object.
-                # `from sys import version` binds `version` to `sys.version`,
-                # which is a version probe, not a module object.
-                if node.id in imported_names and any(
-                    isinstance(n, ast.Import) and (a.asname or a.name.split(".")[0]) == node.id
-                    for n in tree.body
-                    for a in n.names
-                ):
-                    return f"bare module reference {node.id!r} is not allowed"
+            # `import json as j` / `import sys` binds a module object;
+            # `from sys import version` binds `sys.version`, a version probe.
+            # Only the former is a bare module reference.
+            if node.id in imported_names and any(
+                isinstance(stmt, ast.Import)
+                and (alias.asname or alias.name.split(".")[0]) == node.id
+                for stmt in tree.body
+                if isinstance(stmt, ast.Import)
+                for alias in stmt.names
+            ):
+                return f"bare module reference {node.id!r} is not allowed"
             return None
         if isinstance(node, ast.Constant):
             return None
