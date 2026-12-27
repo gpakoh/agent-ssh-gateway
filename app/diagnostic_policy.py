@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from typing import Any
 
 DIAGNOSTIC_MAX_ARGS = 8
@@ -26,6 +27,21 @@ _DIAGNOSTIC_METACHARS = frozenset("|&;`$<>()*?~#\n\r")
 _DIAGNOSTIC_VERSION_TOOLS = frozenset({"uv", "ruff", "mypy", "pytest"})
 _DIAGNOSTIC_PYTHON_NAMES = frozenset({"python", "python3"})
 _DIAGNOSTIC_SAFE_IMPORTS = frozenset({"sys", "pkgutil", "importlib.metadata", "json", "os.path"})
+# SSOT for the jq filter grammar. A filter is a ``|``-separated chain of
+# path segments; each segment starts with ``.`` and then any number of
+# ``.field`` accesses, ``[N]`` integer indexes and ``[]`` iterators. Field
+# names are jq identifiers (``[A-Za-z_][A-Za-z0-9_]*``). Everything else is
+# denied by construction: builtins (``env``, ``to_entries``), variables
+# (``$ENV``), literals, operators (``//``, ``?``, ``..``, ``@csv``) and
+# function calls cannot be expressed in this grammar.
+_DIAGNOSTIC_JQ_FIELD = r"[A-Za-z_][A-Za-z0-9_]*"
+_DIAGNOSTIC_JQ_SEGMENT = (
+    rf"\.(?:{_DIAGNOSTIC_JQ_FIELD}(?:\.{_DIAGNOSTIC_JQ_FIELD}|\[[0-9]+\]|\[\])*"
+    rf"|\[[0-9]+\]|\[\])?"
+)
+_DIAGNOSTIC_JQ_FILTER_RE = re.compile(
+    rf"^{_DIAGNOSTIC_JQ_SEGMENT}(?:\s*\|\s*{_DIAGNOSTIC_JQ_SEGMENT})*$"
+)
 # SSOT for diagnostic python -c validation. The validator resolves import
 # aliases (``import json as j``) to their real module before checking any
 # name, attribute or call, so these sets are the only place the allow/deny
@@ -59,6 +75,22 @@ _DIAGNOSTIC_DENIED_NAMES = frozenset(
         "open",
     }
 )
+
+
+def validate_diagnostic_jq_filter(filter_: str) -> str | None:
+    """Return a denial reason unless ``filter_`` is a pure path expression.
+
+    Allowlist only: a ``|``-separated chain of ``.field`` / ``[N]`` / ``[]``
+    path segments rooted at ``.``. This permits JSON field extraction from a
+    project-relative file and nothing else -- no builtins (``env``,
+    ``$ENV.*``, ``input``, ``getpath``, ``to_entries``), no literals, no
+    operators, no function calls.
+    """
+    if not isinstance(filter_, str) or not filter_.strip():
+        return "jq filter must be a non-empty string"
+    if _DIAGNOSTIC_JQ_FILTER_RE.match(filter_):
+        return None
+    return "jq filter must be a path expression of field accesses and indexes only"
 
 
 def validate_diagnostic_relative_path(path: str) -> str | None:
@@ -373,6 +405,9 @@ def validate_diagnostic_argv(argv: Any, *, timeout_s: Any, stdin: Any) -> str | 
         if rest and rest[0] in flags:
             rest = rest[1:]
         if len(rest) == 2 and rest[0] and not rest[0].startswith("-"):
+            reason = validate_diagnostic_jq_filter(rest[0])
+            if reason:
+                return reason
             return validate_diagnostic_relative_path(rest[1])
         return "jq diagnostics only allow an optional -r/-c flag, a filter and a relative file"
     return f"command {root!r} is not in the diagnostic allowlist"

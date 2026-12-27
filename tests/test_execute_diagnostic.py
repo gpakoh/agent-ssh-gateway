@@ -93,6 +93,9 @@ ALLOW_CASES = [
     ["jq", ".name", "pyproject.json"],
     ["jq", "-r", ".name", "data/config.json"],
     ["jq", "-c", ".items[]", "data/items.json"],
+    ["jq", ".", "pyproject.json"],
+    ["jq", ".a.b[0]", "data/config.json"],
+    ["jq", ".a[] | .b", "data/config.json"],
 ]
 
 
@@ -204,6 +207,17 @@ DENY_CASES = [
     (["jq", ".name", "/etc/passwd"], {}),
     (["jq", ".name", "../secret.json"], {}),
     (["jq", "-r", ".name"], {}),
+    # jq filter allowlist (#1119): only path expressions are allowed.
+    (["jq", "-r", "env", "pyproject.json"], {}),
+    (["jq", "$ENV.HOME", "pyproject.json"], {}),
+    (["jq", ". | env", "pyproject.json"], {}),
+    (["jq", "to_entries", "pyproject.json"], {}),
+    (["jq", '.a // "x"', "pyproject.json"], {}),
+    (["jq", ".a?", "pyproject.json"], {}),
+    (["jq", "input", "pyproject.json"], {}),
+    (["jq", ".a | @csv", "pyproject.json"], {}),
+    (["jq", ".a[0] | .b | length", "pyproject.json"], {}),
+    (["jq", "-r", "pyproject.json"], {}),
     (["./python", "--version"], {}),
     (["python"], {}),
     ([], {}),
