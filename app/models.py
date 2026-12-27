@@ -185,6 +185,38 @@ class ExecuteArgvResponse(BaseModel):
     duration: float = 0.0
 
 
+class ExecuteDiagnosticRequest(BaseModel):
+    """Request body for POST /api/ssh/execute-diagnostic (#1119).
+
+    Diagnostic-only: argv is re-validated server-side against the SSOT
+    diagnostic policy (app/diagnostic_policy.py) before execution. Caps
+    mirror that validator: at most 8 argv entries / 4096 bytes total,
+    timeout 1-10s, stdin always empty. ``cwd`` is not supported — the
+    command runs in the session's current directory.
+    """
+
+    session_id: str = Field(..., min_length=1)
+    argv: list[str] = Field(..., min_length=1, max_length=8)
+    stdin: str = Field(default="", max_length=0)
+    timeout_s: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("argv")
+    @classmethod
+    def validate_argv(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("argv must not be empty")
+        total = 0
+        for arg in v:
+            if not arg:
+                raise ValueError("argv entries must be non-empty strings")
+            if "\x00" in arg:
+                raise ValueError("NUL byte not allowed in argv")
+            total += len(arg.encode("utf-8"))
+        if total > 4096:
+            raise ValueError(f"Total argv UTF-8 length {total} exceeds 4096 bytes")
+        return v
+
+
 class PrewarmRequest(ConnectRequest):
     """Request body for pre-warming an SSH session.
 

@@ -1067,11 +1067,23 @@ def contains_dangerous_token(command: str) -> str | None:
 def _evaluate_enforce_decision(
     command: str,
     profile_value: str,
+    *,
+    diagnostic: bool = False,
 ) -> tuple[bool, str, str | None]:
     """Run the full enforce-mode decision pipeline.
 
     Returns (allowed, reason, blocked_by) where blocked_by is the gate that
     rejected the command (metachar / argument_shape / profile) or None.
+
+    ``diagnostic=True`` (explicit, default off) is only ever set by the
+    dedicated execute-diagnostic route after the argv has passed the SSOT
+    diagnostic validator (app/diagnostic_policy.py). It bypasses ONLY
+    Gate 2 (interpreter exec-flag shape — the diagnostic allowlist already
+    constrains ``python -c`` to a strict AST subset) and Gate 3 (profile
+    allowlist — e.g. ``python``/``jq`` are not readonly roots). Gate 1
+    (metachar), Gate 2b (heredoc/nested destructive scan) and the generic
+    denylist/dangerous-token checks still apply. Generic
+    ``evaluate_command_policy`` callers keep ``diagnostic=False``.
     """
     root = get_command_root(command)
 
@@ -1080,10 +1092,11 @@ def _evaluate_enforce_decision(
     if metachar:
         return False, f"Metacharacter '{metachar}' blocked by blanket denial", "metachar"
 
-    # Gate 2: argument-shape checks
-    is_dangerous, shape_reason = check_argument_shape(command)
-    if is_dangerous:
-        return False, shape_reason, "argument_shape"
+    # Gate 2: argument-shape checks (skipped for SSOT-validated diagnostics)
+    if not diagnostic:
+        is_dangerous, shape_reason = check_argument_shape(command)
+        if is_dangerous:
+            return False, shape_reason, "argument_shape"
 
     # Gate 2b: heredoc/inline script nested command scan
     # Extracts and recursively scans scripts inside python -c, bash -c,
@@ -1099,7 +1112,10 @@ def _evaluate_enforce_decision(
             f"{', '.join(names)}. {detail}"
         ), "heredoc"
 
-    # Gate 3: profile evaluation
+    # Gate 3: profile evaluation (skipped for SSOT-validated diagnostics)
+    if diagnostic:
+        return True, "Allowed by diagnostic policy (SSOT-validated argv)", None
+
     evaluators = {
         CommandPolicyProfile.READONLY.value: evaluate_readonly,
         CommandPolicyProfile.TESTLINT.value: evaluate_testlint,
@@ -1124,6 +1140,7 @@ def evaluate_command_policy(
     agent: str | None = None,
     project: str | None = None,
     user: str | None = None,
+    diagnostic: bool = False,
 ) -> CommandPolicyDecision:
     """Evaluate a command against the policy engine.
 
@@ -1195,7 +1212,7 @@ def evaluate_command_policy(
     # ASK mode: same pipeline, but non-critical gates can be escalated to operator
     if mode_value == CommandPolicyMode.ASK.value:
         allowed, reason, blocked_by = _evaluate_enforce_decision(
-            command, profile_value,
+            command, profile_value, diagnostic=diagnostic,
         )
         if allowed:
             return CommandPolicyDecision(
@@ -1252,7 +1269,7 @@ def evaluate_command_policy(
     # Enforce mode: run the full decision pipeline
     if mode_value == CommandPolicyMode.ENFORCE.value:
         allowed, reason, _blocked_by = _evaluate_enforce_decision(
-            command, profile_value,
+            command, profile_value, diagnostic=diagnostic,
         )
         return CommandPolicyDecision(
             allowed=allowed,
@@ -1266,7 +1283,7 @@ def evaluate_command_policy(
 
     # AUDIT mode: same pipeline, but always allow and report would_allow
     allowed, reason, _blocked_by = _evaluate_enforce_decision(
-        command, profile_value,
+        command, profile_value, diagnostic=diagnostic,
     )
     return CommandPolicyDecision(
         allowed=True,

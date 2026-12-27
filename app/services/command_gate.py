@@ -91,6 +91,7 @@ def evaluate_with_access_gate(
     *,
     source_ip: str | None = None,
     raise_on_deny: bool = True,
+    diagnostic: bool = False,
 ) -> CommandGateDecision:
     """Run access-control gate + policy evaluation + audit + metrics for one command.
 
@@ -109,6 +110,7 @@ def evaluate_with_access_gate(
         command,
         mode=settings.command_policy_mode,
         profile=effective_profile,
+        diagnostic=diagnostic,
     )
 
     audit_source_ip = source_ip

@@ -1083,6 +1083,29 @@ class GatewayClient:
             payload,
         )
 
+    @_retry_on_session_not_found
+    def execute_diagnostic(
+        self,
+        argv: list[str],
+        timeout_s: int = 5,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a bounded diagnostic argv via /api/ssh/execute-diagnostic.
+
+        Diagnostic-only endpoint: the server re-validates argv against the
+        SSOT diagnostic policy (app/diagnostic_policy.py) and caps timeout
+        to 1-10s with empty stdin. Callers must validate locally first
+        (gateway_execute_diagnostic does); this method only transports.
+        """
+        sid = session_id or self._require_session_id()
+        payload: dict[str, Any] = {
+            "session_id": sid,
+            "argv": argv,
+            "stdin": "",
+            "timeout_s": timeout_s,
+        }
+        return self._post("/api/ssh/execute-diagnostic", payload)
+
     def execute_script(
         self,
         script: str,
