@@ -17,6 +17,7 @@ from tool_results import validate_pagination
 from tool_scopes import ACCESS_PROFILES, get_required_scopes
 
 from examples.mcp_server.surface_parity import (
+    MAX_CLIENT_VISIBLE_SCHEMA_BYTES,
     ClientSurfaceAttestation,
     build_catalog_refresh_contract,
     evaluate_required_guards,
@@ -146,6 +147,7 @@ def build_manifest(
     client_catalog_toolset_hash: str | None = None,
     include_schemas: bool = False,
     client_visible_schemas: dict[str, Any] | None = None,
+    client_visible_schemas_max_bytes: int = MAX_CLIENT_VISIBLE_SCHEMA_BYTES,
 ) -> dict[str, Any]:
     """Build the tools manifest from registries.
 
@@ -290,7 +292,15 @@ def build_manifest(
         raise ValueError("invalid client_observation_status")
     if client_catalog_toolset_hash is not None:
         client_catalog_toolset_hash = normalize_client_toolset_hash(client_catalog_toolset_hash)
-    client_visible_schemas = normalize_client_visible_schemas(client_visible_schemas)
+    # Callers that pass a session-accumulated set (already per-chunk
+    # validated and bounded against the accumulated cap) must not be
+    # re-checked against the per-call cap: the accumulated total
+    # legitimately exceeds it.  They opt in via
+    # client_visible_schemas_max_bytes; direct callers keep the per-call
+    # cap by default.
+    client_visible_schemas = normalize_client_visible_schemas(
+        client_visible_schemas, max_bytes=client_visible_schemas_max_bytes
+    )
     server_schemas = {
         name: (getattr(tool, "parameters", None) or {}) for name, tool in name_to_tool.items()
     }

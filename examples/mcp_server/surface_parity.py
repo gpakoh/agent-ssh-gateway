@@ -8,7 +8,9 @@ mutation precondition.
 
 from __future__ import annotations
 
+import copy
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +21,12 @@ MAX_REQUIRED_GUARD_TOOL_NAMES = 32
 MAX_CLIENT_TOOLSET_HASH_BYTES = 128
 MAX_CLIENT_VISIBLE_SCHEMAS = 256
 MAX_CLIENT_VISIBLE_SCHEMA_BYTES = 64 * 1024
+# Per-call chunks stay capped at MAX_CLIENT_VISIBLE_SCHEMA_BYTES (the full
+# 208-tool client repr is ~82 KiB, so one call can never attest it), but the
+# session-bound accumulated set may exceed one chunk's cap so chunked
+# attestation can still reach "ok".  The accumulated total is still bounded
+# (count + bytes) so a client cannot grow server memory without limit.
+MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES = 1024 * 1024
 
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _TOOLSET_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -37,6 +45,17 @@ class ClientSurfaceAttestation:
 
 _SESSION_ATTESTATIONS: dict[object, ClientSurfaceAttestation] = {}
 _SESSION_TOOL_LIST_REFRESH_HASHES: dict[object, str] = {}
+# Session-bound accumulation of chunked client schema attestations.
+# Keyed by the server-created lifecycle owner; each entry records the
+# auth identity and server toolset hash the accumulated set was bound to.
+# A chunk arriving under a different identity or toolset hash invalidates
+# the previous set (the server surface it was compared against changed).
+_SESSION_SCHEMA_ATTESTATIONS: dict[object, tuple[str, str, dict[str, dict[str, Any]]]] = {}
+# Serializes read-modify-write on the schema-attestation stores above.
+# gateway_tools_manifest handlers run synchronously inside _run_gateway, but
+# distinct sessions (lifecycle owners) may be served on different threads;
+# the lock keeps chunk merges and stale-entry eviction atomic.
+_SESSION_SCHEMA_ATTESTATIONS_LOCK = threading.Lock()
 
 
 def _normalize_tool_names(names: list[str], *, max_names: int) -> tuple[str, ...]:
@@ -81,12 +100,18 @@ def normalize_required_guard_tool_names(names: list[str]) -> tuple[str, ...]:
 
 def normalize_client_visible_schemas(
     schemas: dict[str, Any] | None,
+    *,
+    max_bytes: int = MAX_CLIENT_VISIBLE_SCHEMA_BYTES,
 ) -> dict[str, dict[str, Any]] | None:
     """Validate bounded client-reported callable schemas.
 
     ``None`` means the client reported no schemas (parity stays
     ``not_supplied``).  Every entry must be a JSON object under a valid tool
     name, within count/aggregate-size bounds, mirroring the tool-name rules.
+    ``max_bytes`` is the per-call cap by default; callers re-validating an
+    already-validated session-accumulated set (which may legitimately exceed
+    the per-call cap) pass ``MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES``
+    instead.  The count cap is shared by both paths.
     """
 
     if schemas is None:
@@ -106,12 +131,87 @@ def normalize_client_visible_schemas(
             raise ValueError(f"client_visible_schemas[{name!r}] must be an object")
         encoded = repr(schema).encode("utf-8")
         total_bytes += len(encoded)
-        if total_bytes > MAX_CLIENT_VISIBLE_SCHEMA_BYTES:
-            raise ValueError(
-                f"client_visible_schemas exceed {MAX_CLIENT_VISIBLE_SCHEMA_BYTES} aggregate bytes"
-            )
+        if total_bytes > max_bytes:
+            raise ValueError(f"client_visible_schemas exceed {max_bytes} aggregate bytes")
         normalized[name] = schema
     return normalized
+
+
+def _schema_repr_bytes(schema: dict[str, Any]) -> int:
+    return len(repr(schema).encode("utf-8"))
+
+
+def record_client_visible_schemas(
+    lifecycle_owner: object,
+    auth_identity: str,
+    toolset_hash: str,
+    schemas: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Merge one validated schema chunk into the session-bound accumulated set.
+
+    Each chunk is already validated per-call by
+    :func:`normalize_client_visible_schemas` (count + 64 KiB caps); the
+    accumulated set is bounded separately by ``MAX_CLIENT_VISIBLE_SCHEMAS``
+    distinct tools and ``MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES`` bytes.
+    A chunk under a different auth identity or server toolset hash discards
+    the previous set first — schemas attested against a different server
+    surface must never be compared against the current one.  A chunk that
+    would breach the accumulated bounds raises before any state write.
+    Returns a copy of the full accumulated set.
+    """
+
+    if lifecycle_owner is None:
+        raise ValueError("lifecycle_owner is required")
+    if not isinstance(auth_identity, str) or not auth_identity:
+        raise ValueError("auth_identity is required")
+    if not isinstance(toolset_hash, str) or not toolset_hash:
+        raise ValueError("toolset_hash is required")
+    if not isinstance(schemas, dict) or not schemas:
+        raise ValueError("schemas must be a non-empty object")
+    with _SESSION_SCHEMA_ATTESTATIONS_LOCK:
+        existing = _SESSION_SCHEMA_ATTESTATIONS.get(lifecycle_owner)
+        if existing is not None and (existing[0] != auth_identity or existing[1] != toolset_hash):
+            existing = None
+        merged: dict[str, dict[str, Any]] = (
+            copy.deepcopy(existing[2]) if existing is not None else {}
+        )
+        merged.update(copy.deepcopy(schemas))
+        if len(merged) > MAX_CLIENT_VISIBLE_SCHEMAS:
+            raise ValueError(
+                f"accumulated client_visible_schemas exceed maximum count "
+                f"{MAX_CLIENT_VISIBLE_SCHEMAS}"
+            )
+        if sum(_schema_repr_bytes(schema) for schema in merged.values()) > (
+            MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES
+        ):
+            raise ValueError(
+                f"accumulated client_visible_schemas exceed "
+                f"{MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES} aggregate bytes"
+            )
+        _SESSION_SCHEMA_ATTESTATIONS[lifecycle_owner] = (auth_identity, toolset_hash, merged)
+        return copy.deepcopy(merged)
+
+
+def load_accumulated_client_visible_schemas(
+    lifecycle_owner: object | None,
+    auth_identity: str | None,
+    toolset_hash: str | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Load the accumulated schema set only if still bound to the current identity/toolset."""
+
+    if lifecycle_owner is None or auth_identity is None or toolset_hash is None:
+        return None
+    with _SESSION_SCHEMA_ATTESTATIONS_LOCK:
+        entry = _SESSION_SCHEMA_ATTESTATIONS.get(lifecycle_owner)
+        if entry is None:
+            return None
+        if entry[0] != auth_identity or entry[1] != toolset_hash:
+            # Stale entry: the identity/toolset it was bound to is gone.
+            # Drop it now so a hash/identity change without a new chunk
+            # does not leave an orphaned set behind.
+            _SESSION_SCHEMA_ATTESTATIONS.pop(lifecycle_owner, None)
+            return None
+        return copy.deepcopy(entry[2])
 
 
 def _canonical_type(spec: Any) -> Any:
@@ -492,6 +592,8 @@ def clear_session_attestation(lifecycle_owner: object) -> None:
 
     _SESSION_ATTESTATIONS.pop(lifecycle_owner, None)
     _SESSION_TOOL_LIST_REFRESH_HASHES.pop(lifecycle_owner, None)
+    with _SESSION_SCHEMA_ATTESTATIONS_LOCK:
+        _SESSION_SCHEMA_ATTESTATIONS.pop(lifecycle_owner, None)
 
 
 def clear_all_attestations_for_tests() -> None:
@@ -499,6 +601,8 @@ def clear_all_attestations_for_tests() -> None:
 
     _SESSION_ATTESTATIONS.clear()
     _SESSION_TOOL_LIST_REFRESH_HASHES.clear()
+    with _SESSION_SCHEMA_ATTESTATIONS_LOCK:
+        _SESSION_SCHEMA_ATTESTATIONS.clear()
 
 
 def evaluate_required_guards(
