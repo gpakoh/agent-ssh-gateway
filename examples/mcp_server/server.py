@@ -64,6 +64,7 @@ from examples.mcp_server.mcp_audit import (
 )
 from examples.mcp_server.mcp_infra import auth_setup, gateway_errors, runtime, tool_registry
 from examples.mcp_server.surface_parity import (
+    MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES,
     ClientSurfaceAttestation,
     clear_session_attestation,
     load_accumulated_client_visible_schemas,
@@ -584,6 +585,11 @@ def gateway_tools_manifest(
             client_catalog_toolset_hash=validated_client_catalog_hash,
             include_schemas=include_schemas,
             client_visible_schemas=effective_client_visible_schemas,
+            # effective_client_visible_schemas is either a per-call chunk
+            # (already validated above) or a session-accumulated set that
+            # legitimately exceeds the per-call cap; validate against the
+            # accumulated cap so the final chunk does not fail.
+            client_visible_schemas_max_bytes=MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES,
         )
 
     return _run_gateway(tool="tools_manifest", fn=_manifest)

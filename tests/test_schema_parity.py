@@ -394,7 +394,6 @@ def test_record_client_visible_schemas_merges_chunks_and_reaches_ok() -> None:
     )
     assert second == schemas
     assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") == schemas
-    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
     server = {tool.name: tool.parameters for tool in _chunked_server_tools()}
     assert schema_parity_report(
         server, load_accumulated_client_visible_schemas(owner, "auth", "hash-a")
@@ -403,6 +402,9 @@ def test_record_client_visible_schemas_merges_chunks_and_reaches_ok() -> None:
         "checked_tools": ["alpha_tool", "beta_tool", "gamma_tool"],
         "drift": [],
     }
+    # A mismatched load returns None and evicts the stale entry.
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is None
 
 
 def test_record_client_visible_schemas_chunked_drift_is_reported() -> None:
@@ -445,13 +447,14 @@ def test_record_client_visible_schemas_invalidated_on_toolset_hash_change() -> N
     schemas = _chunked_client_schemas()
     record_client_visible_schemas(owner, "auth", "hash-a", {"alpha_tool": schemas["alpha_tool"]})
     assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is not None
-    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
     accumulated = record_client_visible_schemas(
         owner, "auth", "hash-b", {"beta_tool": schemas["beta_tool"]}
     )
     assert accumulated == {"beta_tool": schemas["beta_tool"]}
-    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is None
     assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") == accumulated
+    # A mismatched load returns None and evicts the stale entry.
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-a") is None
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
 
 
 def test_record_client_visible_schemas_invalidated_on_auth_change() -> None:
@@ -503,6 +506,52 @@ def test_per_call_schema_cap_still_rejects_oversized_chunk() -> None:
     }
     with pytest.raises(ValueError, match="exceed"):
         normalize_client_visible_schemas({"big_tool": big})
+
+
+def _padded_schema(pad_bytes: int) -> dict[str, Any]:
+    """A schema whose repr is ~``pad_bytes`` bytes (description is canonical-non-key)."""
+
+    return {
+        "type": "object",
+        "properties": {"pad": {"type": "string", "description": "x" * pad_bytes}},
+    }
+
+
+def test_normalize_accumulated_cap_accepts_above_per_call_limit() -> None:
+    schemas = {"big_tool": _padded_schema(MAX_CLIENT_VISIBLE_SCHEMA_BYTES + 1)}
+    with pytest.raises(ValueError, match="exceed"):
+        normalize_client_visible_schemas(schemas)
+    from examples.mcp_server.surface_parity import MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES
+
+    assert (
+        normalize_client_visible_schemas(
+            schemas, max_bytes=MAX_ACCUMULATED_CLIENT_VISIBLE_SCHEMA_BYTES
+        )
+        == schemas
+    )
+
+
+def test_record_client_visible_schemas_deep_copies_caller_input_and_returns() -> None:
+    owner = object()
+    chunk = {"alpha_tool": _chunked_client_schemas()["alpha_tool"]}
+    returned = record_client_visible_schemas(owner, "auth", "hash", chunk)
+    chunk["alpha_tool"]["properties"]["x"]["type"] = "string"  # type: ignore[index]
+    returned["alpha_tool"]["properties"]["x"]["type"] = "mutated"  # type: ignore[index]
+    loaded = load_accumulated_client_visible_schemas(owner, "auth", "hash")
+    assert loaded == {"alpha_tool": _chunked_client_schemas()["alpha_tool"]}
+    assert loaded is not None
+    assert loaded["alpha_tool"]["properties"]["x"]["type"] == "string"
+
+
+def test_load_accumulated_evicts_stale_entry_on_hash_change_without_chunk() -> None:
+    owner = object()
+    record_client_visible_schemas(
+        owner, "auth", "hash-a", {"alpha_tool": _chunked_client_schemas()["alpha_tool"]}
+    )
+    assert load_accumulated_client_visible_schemas(owner, "auth", "hash-b") is None
+    from examples.mcp_server import surface_parity
+
+    assert owner not in surface_parity._SESSION_SCHEMA_ATTESTATIONS
 
 
 def _gateway_tools_manifest_chunked(
@@ -659,6 +708,157 @@ async def test_protocol_tools_manifest_passes_client_catalog_toolset_hash(
     assert (
         stale["result"]["operator_surface_contract"]["catalog_refresh"]["catalog_state"] == "stale"
     )
+
+
+def _gateway_tools_manifest_oversized(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any, Any]:
+    """Bind a session and pad live schemas so the accumulated total exceeds 64 KiB."""
+
+    import examples.mcp_server.server as srv
+
+    importlib.reload(srv)
+    owner = object()
+    monkeypatch.setattr(srv, "_current_mcp_lifecycle_owner", lambda: owner)
+    monkeypatch.setattr(srv, "_current_auth_reuse_key", lambda: "auth")
+    hash_holder = {"value": "hash-a"}
+    monkeypatch.setattr(srv, "compute_toolset_hash", lambda _mcp: hash_holder["value"])
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    assert live, "live registry must not be empty"
+    # Pad each live schema with a description (canonical-non-key, so parity
+    # stays "ok") until the accumulated repr total crosses the per-call cap.
+    names = sorted(live)
+    padded: dict[str, Any] = {}
+    total = 0
+    for name in names:
+        schema = dict(live[name].parameters or {})
+        padded[name] = schema
+        total += len(repr(schema).encode())
+    target = MAX_CLIENT_VISIBLE_SCHEMA_BYTES + 4096
+    pad = max(0, target - total)
+    if pad:
+        first = padded[names[0]]
+        first["description"] = "x" * pad
+        total += len(repr(first).encode())
+    assert total > MAX_CLIENT_VISIBLE_SCHEMA_BYTES
+    return srv, owner, hash_holder, padded
+
+
+def _submit_in_chunks(srv: Any, padded: dict[str, Any], chunk_bytes: int) -> list[dict[str, Any]]:
+    """Submit ``padded`` in per-call chunks under the 64 KiB cap; return responses."""
+
+    responses: list[dict[str, Any]] = []
+    chunk: dict[str, Any] = {}
+    size = 0
+    for name in sorted(padded):
+        schema = padded[name]
+        entry_size = len(repr(schema).encode())
+        if chunk and size + entry_size > chunk_bytes:
+            responses.append(
+                srv.gateway_tools_manifest(client_visible_schemas=chunk, include_descriptions=False)
+            )
+            chunk, size = {}, 0
+        chunk[name] = schema
+        size += entry_size
+    if chunk:
+        responses.append(
+            srv.gateway_tools_manifest(client_visible_schemas=chunk, include_descriptions=False)
+        )
+    return responses
+
+
+def test_gateway_tools_manifest_accumulated_over_per_call_cap_reaches_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    srv, _owner, _hashes, padded = _gateway_tools_manifest_oversized(monkeypatch)
+    responses = _submit_in_chunks(srv, padded, MAX_CLIENT_VISIBLE_SCHEMA_BYTES)
+    assert len(responses) > 1, "test must actually submit multiple chunks"
+    for response in responses:
+        assert response["ok"] is True, response
+    final = responses[-1]
+    parity = final["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "ok"
+    assert parity["checked_tools"] == sorted(padded)
+    assert parity["drift"] == []
+    # A schema-less call still reuses the >64 KiB accumulated set.
+    again = srv.gateway_tools_manifest(include_descriptions=False)
+    assert again["ok"] is True
+    assert again["result"]["operator_surface_contract"]["schema_parity"]["status"] == "ok"
+
+
+def test_gateway_tools_manifest_two_sessions_are_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import examples.mcp_server.server as srv
+
+    importlib.reload(srv)
+    owners = {"owner-a": object(), "owner-b": object()}
+    current = {"owner": "owner-a"}
+    monkeypatch.setattr(srv, "_current_mcp_lifecycle_owner", lambda: owners[current["owner"]])
+    monkeypatch.setattr(srv, "_current_auth_reuse_key", lambda: "auth")
+    monkeypatch.setattr(srv, "compute_toolset_hash", lambda _mcp: "hash")
+    live = {t.name: t for t in srv.mcp._tool_manager.list_tools()}
+    names = sorted(live)
+    assert len(names) >= 2
+    current["owner"] = "owner-a"
+    resp_a = srv.gateway_tools_manifest(
+        client_visible_schemas={names[0]: live[names[0]].parameters},
+        include_descriptions=False,
+    )
+    assert resp_a["ok"] is True
+    current["owner"] = "owner-b"
+    resp_b = srv.gateway_tools_manifest(
+        client_visible_schemas={names[1]: live[names[1]].parameters},
+        include_descriptions=False,
+    )
+    assert resp_b["ok"] is True
+    parity_b = resp_b["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity_b["checked_tools"] == [names[1]]
+    assert names[0] in parity_b["unknown_tools"]
+    # Session A still sees only its own set.
+    current["owner"] = "owner-a"
+    resp_a2 = srv.gateway_tools_manifest(include_descriptions=False)
+    parity_a = resp_a2["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity_a["checked_tools"] == [names[0]]
+    assert names[1] in parity_a["unknown_tools"]
+
+
+@pytest.mark.asyncio
+async def test_protocol_tools_manifest_chunked_accumulation_over_per_call_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    srv, _owner, _hashes, padded = _gateway_tools_manifest_oversized(monkeypatch)
+
+    class Session:
+        async def send_tool_list_changed(self) -> None:
+            pass
+
+    monkeypatch.setattr(srv, "_current_mcp_session", lambda: Session())
+    responses = []
+    chunk: dict[str, Any] = {}
+    size = 0
+    for name in sorted(padded):
+        schema = padded[name]
+        entry_size = len(repr(schema).encode())
+        if chunk and size + entry_size > MAX_CLIENT_VISIBLE_SCHEMA_BYTES:
+            responses.append(
+                await srv._gateway_tools_manifest_protocol(
+                    client_visible_schemas=chunk, include_descriptions=False
+                )
+            )
+            chunk, size = {}, 0
+        chunk[name] = schema
+        size += entry_size
+    if chunk:
+        responses.append(
+            await srv._gateway_tools_manifest_protocol(
+                client_visible_schemas=chunk, include_descriptions=False
+            )
+        )
+    assert len(responses) > 1
+    for response in responses:
+        assert response["ok"] is True, response
+    parity = responses[-1]["result"]["operator_surface_contract"]["schema_parity"]
+    assert parity["status"] == "ok"
+    assert parity["checked_tools"] == sorted(padded)
 
 
 def test_live_manifest_rejects_malformed_client_schema(monkeypatch: pytest.MonkeyPatch) -> None:
