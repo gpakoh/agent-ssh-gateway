@@ -45,6 +45,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._respond(200, b'{"ready":true}')
         elif self.path == "/error":
             self._respond(503, b"upstream-down")
+        elif self.path == "/redirect":
+            self._respond(302, b"", {"Location": f"http://127.0.0.1:{self.server.server_port}/ok"})
+        elif self.path == "/slow":
+            import time
+
+            time.sleep(2.5)
+            self._respond(200, b"slow")
         else:
             self._respond(404, b"not-found")
 
@@ -279,7 +286,7 @@ async def test_probe_http_https_self_signed_rejected_by_default(live_mcp, tls_se
     envelope = result.structuredContent
     assert envelope["ok"] is False
     assert envelope["error"]["code"] == "PROBE_UNAVAILABLE"
-    assert envelope["error"]["details"]["error_class"] == "transport_unavailable"
+    assert envelope["error"]["details"]["error_class"] == "tls"
     assert _Handler.hits == []
 
 
@@ -316,6 +323,147 @@ async def test_probe_tcp_refused_via_mcp_dispatch(live_mcp):
     assert envelope["ok"] is False
     assert envelope["error"]["code"] == "PROBE_UNAVAILABLE"
     assert envelope["error"]["details"]["error_class"] == "connection_refused"
+
+
+@pytest.mark.asyncio
+async def test_probe_http_head_via_mcp_dispatch(live_mcp, http_server):
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": f"{http_server}/ok", "method": "HEAD"}
+    )
+
+    assert result.isError is False
+    envelope = result.structuredContent
+    assert envelope["ok"] is True
+    value = envelope["result"]
+    assert value["outcome"] == "ok"
+    assert value["status"] == 200
+    assert value["method"] == "HEAD"
+    assert value["body"] == ""
+    assert _Handler.hits == ["/ok"]
+
+
+@pytest.mark.asyncio
+async def test_probe_http_redirect_reported_not_followed_via_mcp_dispatch(live_mcp, http_server):
+    result = await live_mcp.mcp.call_tool("probe_http", {"url": f"{http_server}/redirect"})
+
+    assert result.isError is False
+    envelope = result.structuredContent
+    assert envelope["ok"] is True
+    value = envelope["result"]
+    assert value["outcome"] == "failed"
+    assert value["status"] == 302
+    assert value["redirect"] is True
+    assert value["location"] == f"{http_server}/ok"
+    assert _Handler.hits == ["/redirect"]
+
+
+@pytest.mark.asyncio
+async def test_probe_http_timeout_via_mcp_dispatch(live_mcp, http_server):
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": f"{http_server}/slow", "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "PROBE_UNAVAILABLE"
+    assert envelope["error"]["details"]["error_class"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_probe_http_method_denied_via_mcp_dispatch(live_mcp, http_server):
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": f"{http_server}/ok", "method": "POST"}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
+
+
+@pytest.mark.asyncio
+async def test_probe_http_host_not_allowlisted_via_mcp_dispatch(live_mcp, monkeypatch):
+    monkeypatch.setenv("MCP_PROBE_ALLOWED_HOSTS", "localhost")
+
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": "http://127.0.0.1:9/health", "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+
+
+@pytest.mark.asyncio
+async def test_probe_http_port_out_of_range_via_mcp_dispatch(live_mcp):
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": "http://127.0.0.1:0/health", "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+
+
+@pytest.mark.asyncio
+async def test_probe_http_connection_refused_via_mcp_dispatch(live_mcp):
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": f"http://127.0.0.1:{port}/health", "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "PROBE_UNAVAILABLE"
+    assert envelope["error"]["details"]["error_class"] == "connection_refused"
+
+
+@pytest.mark.asyncio
+async def test_probe_tcp_host_not_allowlisted_via_mcp_dispatch(live_mcp, monkeypatch):
+    monkeypatch.setenv("MCP_PROBE_ALLOWED_HOSTS", "localhost")
+
+    result = await live_mcp.mcp.call_tool(
+        "probe_tcp", {"host": "127.0.0.1", "port": 9, "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+
+
+@pytest.mark.asyncio
+async def test_probe_tcp_port_out_of_range_via_mcp_dispatch(live_mcp):
+    result = await live_mcp.mcp.call_tool(
+        "probe_tcp", {"host": "127.0.0.1", "port": 0, "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+
+
+@pytest.mark.asyncio
+async def test_probe_http_path_traversal_denied_via_mcp_dispatch(live_mcp, http_server):
+    result = await live_mcp.mcp.call_tool(
+        "probe_http", {"url": f"{http_server}/%2e%2e%2fsecret", "timeout_s": 1}
+    )
+
+    assert result.isError is True
+    envelope = result.structuredContent
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
 
 
 def test_probes_registered_in_mcp_manifest_only_no_public_rest_bypass(live_mcp):

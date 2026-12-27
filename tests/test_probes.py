@@ -145,6 +145,93 @@ def test_http_custom_allowlist(monkeypatch, server):
     assert _Handler.hits == ["/ok"]  # only the first, allowed call
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:9/%2e%2e%2fsecret",
+        "http://127.0.0.1:9/..%2fsecret",
+        "http://127.0.0.1:9/..%5csecret",
+        "http://127.0.0.1:9/a%2fb",
+        "http://127.0.0.1:9/a%5cb",
+        "http://127.0.0.1:9/%252e%252e/secret",
+        "http://127.0.0.1:9/ok%2f..",
+        "http://127.0.0.1:9/ok%5c..",
+        "http://127.0.0.1:9/%2e/ok",
+        "http://127.0.0.1:9/./ok",
+        "http://127.0.0.1:9/a/../b",
+    ],
+)
+def test_http_path_traversal_encodings_denied_no_request(server, url):
+    result = probes.probe_http(url)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:0/health",
+        "http://127.0.0.1:65536/health",
+        "http://127.0.0.1:99999999999999999999/health",
+        "http://127.0.0.1:-1/health",
+    ],
+)
+def test_http_port_out_of_range_denied_no_request(server, url):
+    result = probes.probe_http(url)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[::1",
+        "http://127.0.0.1:9/ok\x00",
+        "http://127.0.0.1:9/ok\n",
+        "http://127.0.0.1:9/ok\x7f",
+    ],
+)
+def test_http_invalid_url_is_invalid_input_not_exception(server, url):
+    result = probes.probe_http(url)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
+
+
+def test_http_url_too_long_denied_no_request(server):
+    url = f"{server}/" + "a" * 2048
+    assert len(url) > 2048
+    result = probes.probe_http(url)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert _Handler.hits == []
+
+
+def test_http_hostname_resolving_to_non_loopback_denied(monkeypatch):
+    # Pinning: a hostname in the allowlist must only resolve to loopback.
+    monkeypatch.setenv("MCP_PROBE_ALLOWED_HOSTS", "example.com")
+    result = probes.probe_http("http://example.com/health", timeout_s=1)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+
+
+def test_tcp_hostname_resolving_to_non_loopback_denied(monkeypatch):
+    monkeypatch.setenv("MCP_PROBE_ALLOWED_HOSTS", "example.com")
+    result = probes.probe_tcp("example.com", 80, timeout_s=1)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "INVALID_INPUT"
+
+
+def test_http_missing_ca_bundle_is_typed_unavailable(monkeypatch, server):
+    monkeypatch.setenv("MCP_PROBE_CA_BUNDLE", "/nonexistent/ca-bundle.pem")
+    result = probes.probe_http(f"{server}/ok", timeout_s=1)
+    assert result["ok"] is False
+    assert result["error"]["code"] == "PROBE_UNAVAILABLE"
+    assert result["error"]["details"]["error_class"] == "transport_unavailable"
+
+
 def test_http_timeout_is_typed_unavailable(server):
     result = probes.probe_http(f"{server}/slow", timeout_s=1)
     assert result["ok"] is False

@@ -10,6 +10,20 @@ Transport failures are typed ``PROBE_UNAVAILABLE`` errors with a fixed
 ``error_class``; non-2xx HTTP responses are successful tool calls reporting
 ``outcome: "failed"``.
 
+Resolved-address pinning (SSRF / DNS-rebinding defence): the allowlist
+matches hostnames only, so before connecting the host is resolved once and
+every A/AAAA result is checked. Hostnames may only resolve to loopback
+addresses; an explicit IP literal in the allowlist is the only way to reach
+a non-loopback address. The request then connects to the validated IP
+while the ``Host`` header and TLS SNI keep the original hostname, so a
+rebinding DNS answer cannot steer the probe at a different target.
+
+Limits (documented, not enforced beyond this): ``probe_http`` has no
+overall deadline — each operation is bounded by ``timeout_s`` and the body
+by ``max_bytes``. MCP cancellation does not interrupt the synchronous
+worker (``abandon_on_cancel=False`` in the tool registry); a cancelled
+call may still run to completion in the background.
+
 Audit: every allow/deny decision is recorded best-effort through the
 server audit logger (same pattern as gateway diagnostics), in addition to
 the existing tool-call audit. Audit failure never changes tool behavior.
@@ -18,13 +32,16 @@ the existing tool-call audit. Audit failure never changes tool behavior.
 from __future__ import annotations
 
 import errno
+import ipaddress
 import os
 import socket
 import ssl
 import time
 import urllib.parse
+from collections.abc import Iterable
 from typing import Any
 
+import httpcore
 import httpx
 from tool_results import tool_error, tool_success
 
@@ -38,6 +55,10 @@ _MIN_TIMEOUT_S = 1
 _MAX_TIMEOUT_S = 30
 _MIN_MAX_BYTES = 1024
 _MAX_MAX_BYTES = 1048576
+_MAX_URL_LENGTH = 2048
+# Hostnames resolve only to loopback; an explicit IP literal in the
+# allowlist is the only way to reach a non-loopback address.
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def _allowed_hosts() -> frozenset[str]:
@@ -52,10 +73,11 @@ def _allowed_hosts() -> frozenset[str]:
     )
 
 
-def _tls_verify() -> bool | ssl.SSLContext:
+def _tls_verify() -> ssl.SSLContext:
+    """Verification is never disabled; a bad CA bundle fails closed."""
     ca_bundle = os.environ.get("MCP_PROBE_CA_BUNDLE", "").strip()
     if not ca_bundle:
-        return True
+        return ssl.create_default_context()
     return ssl.create_default_context(cafile=ca_bundle)
 
 
@@ -94,25 +116,300 @@ def _validate_timeout(tool: str, timeout_s: Any) -> dict[str, Any] | None:
     return None
 
 
-def _validate_http_url(tool: str, url: Any) -> urllib.parse.ParseResult | dict[str, Any]:
+def _validate_http_url(tool: str, url: Any) -> httpx.URL | dict[str, Any]:
     if not isinstance(url, str) or not url:
         return _invalid(tool, "url", "http/https URL with an allowlisted host")
+    if len(url) > _MAX_URL_LENGTH:
+        return _invalid(tool, "url", f"URL must be at most {_MAX_URL_LENGTH} characters")
     try:
-        parsed = urllib.parse.urlparse(url)
-        _ = parsed.port  # raises ValueError on an out-of-range port
-    except ValueError:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
         return _invalid(tool, "url", "http/https URL with an allowlisted host")
     if parsed.scheme not in ("http", "https"):
         return _invalid(tool, "scheme", ["http", "https"])
     if parsed.username or parsed.password:
         return _invalid(tool, "url", "URL must not contain credentials")
-    host = parsed.hostname
+    host = parsed.host
     if not host or host not in _allowed_hosts():
         return _invalid(tool, "host", sorted(_allowed_hosts()))
-    for segment in parsed.path.split("/"):
-        if urllib.parse.unquote(segment) == "..":
-            return _invalid(tool, "path", "path segments must not contain '..'")
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        return _invalid(tool, "port", {"min": 1, "max": 65535})
+    # Path check on the raw URL text: httpx normalizes dot segments away
+    # ("/a/../b" -> "/b"), so a decoded check on parsed.path would miss
+    # traversal that was present in the request as sent. Reject any raw
+    # segment whose percent-decoding (repeated, to catch double encoding
+    # such as %252e%252e) yields "..", ".", or contains a separator or
+    # ".." anywhere.
+    raw_path = urllib.parse.urlparse(url).path
+    for segment in raw_path.split("/"):
+        decoded = segment
+        for _ in range(3):
+            if decoded in (".", "..") or ".." in decoded or "/" in decoded or "\\" in decoded:
+                return _invalid(tool, "path", "path segments must not contain '..'")
+            nxt = urllib.parse.unquote(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
     return parsed
+
+
+def _resolve_addresses(host: str, port: int) -> list[tuple[int, tuple[Any, ...]]]:
+    """Resolve *host* once; return ``(family, sockaddr)`` pairs.
+
+    Raises ``socket.gaierror`` on DNS failure and ``ValueError`` when the
+    host yields no usable addresses.
+    """
+    results: list[tuple[int, tuple[Any, ...]]] = []
+    seen: set[tuple[int, tuple[Any, ...]]] = set()
+    for family, _type, _proto, _canon, sockaddr in socket.getaddrinfo(
+        host, port, proto=socket.IPPROTO_TCP
+    ):
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        key = (family, sockaddr)
+        if key not in seen:
+            seen.add(key)
+            results.append(key)
+    if not results:
+        raise ValueError("no usable addresses")
+    return results
+
+
+def _is_allowable_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Loopback only — unless the allowlist entry is an explicit IP literal."""
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return False
+
+
+def _validate_resolved_addresses(
+    host: str, port: int
+) -> list[tuple[int, tuple[Any, ...]]] | dict[str, Any]:
+    """Resolve *host* and reject if any result is not allowable.
+
+    Returns the validated ``(family, sockaddr)`` pairs, or a denial error.
+    An explicit IP literal in the allowlist may reach any address; a
+    hostname may only resolve to loopback.
+    """
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    try:
+        results = _resolve_addresses(host, port)
+    except socket.gaierror as exc:
+        return exc  # type: ignore[return-value]  # caller maps to unavailable
+    except ValueError:
+        return _invalid("probe_http", "host", sorted(_allowed_hosts()))
+    if literal is None and any(
+        not _is_allowable_ip(ipaddress.ip_address(sockaddr[0])) for _family, sockaddr in results
+    ):
+        return _invalid("probe_http", "host", sorted(_allowed_hosts()))
+    return results
+
+
+def _validate_tcp_host(host: str, port: int) -> list[tuple[int, tuple[Any, ...]]] | dict[str, Any]:
+    """Same resolved-address policy as HTTP, for ``probe_tcp``."""
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    try:
+        results = _resolve_addresses(host, port)
+    except socket.gaierror as exc:
+        return exc  # type: ignore[return-value]
+    except ValueError:
+        return _invalid("probe_tcp", "host", sorted(_allowed_hosts()))
+    if literal is None and any(
+        not _is_allowable_ip(ipaddress.ip_address(sockaddr[0])) for _family, sockaddr in results
+    ):
+        return _invalid("probe_tcp", "host", sorted(_allowed_hosts()))
+    return results
+
+
+class _TlsPreservingStream(httpcore.NetworkStream):
+    """``SyncStream`` wrapper that keeps TLS errors as ``ssl.SSLError``.
+
+    ``httpcore``'s ``SyncStream.start_tls`` wraps every ``OSError`` —
+    including certificate verification failures — in ``ConnectError``.
+    That would mask TLS failures as ``transport_unavailable``; here the
+    original ``ssl.SSLError`` propagates unchanged so ``_error_class``
+    can report ``tls``.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        try:
+            self._sock.settimeout(timeout)
+            return self._sock.recv(max_bytes)
+        except TimeoutError as exc:
+            raise httpcore.ReadTimeout(str(exc)) from exc
+        except OSError as exc:
+            raise httpcore.ReadError(str(exc)) from exc
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        try:
+            while buffer:
+                self._sock.settimeout(timeout)
+                sent = self._sock.send(buffer)
+                buffer = buffer[sent:]
+        except TimeoutError as exc:
+            raise httpcore.WriteTimeout(str(exc)) from exc
+        except OSError as exc:
+            raise httpcore.WriteError(str(exc)) from exc
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        try:
+            self._sock.settimeout(timeout)
+            sock = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
+        except ssl.SSLError:
+            self.close()
+            raise
+        except TimeoutError as exc:
+            self.close()
+            raise httpcore.ConnectTimeout(str(exc)) from exc
+        except OSError as exc:
+            self.close()
+            raise httpcore.ConnectError(str(exc)) from exc
+        return _TlsPreservingStream(sock)
+
+    def get_extra_info(self, info: str) -> Any:
+        if info == "ssl_object" and isinstance(self._sock, ssl.SSLSocket):
+            return self._sock._sslobj
+        if info == "client_addr":
+            return self._sock.getsockname()
+        if info == "server_addr":
+            return self._sock.getpeername()
+        if info == "socket":
+            return self._sock
+        if info == "is_readable":
+            return not self._sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        return None
+
+
+class _PinnedBackend(httpcore.NetworkBackend):
+    """httpcore backend that connects only to pre-validated addresses.
+
+    The origin (and therefore the ``Host`` header and TLS SNI) is left
+    untouched; only the TCP destination is replaced by a validated
+    address. ``connect_tcp`` is called with the origin hostname, so the
+    pinned list is keyed by it.
+    """
+
+    def __init__(
+        self,
+        pinned: dict[str, list[tuple[int, tuple[Any, ...]]]],
+        delegate: httpcore.NetworkBackend | None = None,
+    ) -> None:
+        self._pinned = pinned
+        self._delegate = delegate if delegate is not None else httpcore.SyncBackend()
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        # httpcore's SyncBackend.connect_tcp takes the hostname as its
+        # first argument; the pinned list is keyed by that hostname.
+        # Use the first validated address: httpcore's pool retries only
+        # on ConnectError/ConnectTimeout with the same backend, so a
+        # second address would need a fallback loop here.
+        pinned = self._pinned.get(host)
+        if not pinned:
+            raise httpcore.ConnectError(f"no validated address for {host!r}")
+        _family, sockaddr = pinned[0]
+        sock = socket.socket(_family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            if local_address:
+                sock.bind((local_address, 0))
+            sock.connect(sockaddr)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if socket_options:
+                for option in socket_options:
+                    sock.setsockopt(*option)
+        except TimeoutError as exc:
+            sock.close()
+            raise httpcore.ConnectTimeout(str(exc)) from exc
+        except OSError as exc:
+            sock.close()
+            raise httpcore.ConnectError(str(exc)) from exc
+        return _TlsPreservingStream(sock)
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        raise httpcore.ConnectError("unix sockets are not supported for probes")
+
+    def sleep(self, seconds: float) -> None:
+        self._delegate.sleep(seconds)
+
+
+def _pinned_transport(
+    pinned: dict[str, list[tuple[int, tuple[Any, ...]]]], ssl_context: ssl.SSLContext
+) -> httpx.BaseTransport:
+    """An httpx transport that pins connections to validated addresses."""
+    from httpx._transports.default import ResponseStream, map_httpcore_exceptions
+
+    pool = httpcore.ConnectionPool(
+        ssl_context=ssl_context,
+        network_backend=_PinnedBackend(pinned),
+        max_connections=1,
+        max_keepalive_connections=0,
+        keepalive_expiry=0,
+        http1=True,
+        http2=False,
+    )
+
+    class _PinnedTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert isinstance(request.stream, httpx.SyncByteStream)
+            httpcore_request = httpcore.Request(
+                method=request.method,
+                url=httpcore.URL(
+                    scheme=request.url.raw_scheme,
+                    host=request.url.raw_host,
+                    port=request.url.port,
+                    target=request.url.raw_path,
+                ),
+                headers=request.headers.raw,
+                content=request.stream,
+                extensions=request.extensions,
+            )
+            with map_httpcore_exceptions():
+                httpcore_response = pool.handle_request(httpcore_request)
+            assert isinstance(httpcore_response.stream, Iterable)
+            return httpx.Response(
+                status_code=httpcore_response.status,
+                headers=httpcore_response.headers,
+                stream=ResponseStream(httpcore_response.stream),
+                extensions=httpcore_response.extensions,
+            )
+
+        def close(self) -> None:
+            pool.close()
+
+    return _PinnedTransport()
 
 
 def _error_class(exc: BaseException) -> str:
@@ -123,6 +420,8 @@ def _error_class(exc: BaseException) -> str:
         if candidate is None or id(candidate) in seen:
             break
         seen.add(id(candidate))
+        if isinstance(candidate, ssl.SSLError):
+            return "tls"
         if isinstance(candidate, socket.gaierror):
             return "dns_resolution"
         if isinstance(candidate, ConnectionRefusedError) or (
@@ -176,7 +475,25 @@ def probe_http(
     if isinstance(parsed, dict):
         _audit(tool, "deny", "url not allowlisted", "INVALID_INPUT", {})
         return parsed
-    _audit(tool, "allow", "probe allowlisted", "", {"host": parsed.hostname, "method": method})
+    port = parsed.port if parsed.port is not None else _DEFAULT_PORTS[parsed.scheme]
+    resolved = _validate_resolved_addresses(parsed.host, port)
+    if isinstance(resolved, dict):
+        _audit(tool, "deny", "resolved address not allowlisted", "INVALID_INPUT", {})
+        return resolved
+    if isinstance(resolved, socket.gaierror):
+        _audit(tool, "deny", "dns resolution failed", "PROBE_UNAVAILABLE", {})
+        return _unavailable(
+            tool,
+            resolved,
+            elapsed_ms=0.0,
+            provenance={"tool": tool, "url": url},
+        )
+    try:
+        ssl_context = _tls_verify()
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        _audit(tool, "deny", "ca bundle unavailable", "PROBE_UNAVAILABLE", {})
+        return _unavailable(tool, exc, elapsed_ms=0.0, provenance={"tool": tool, "url": url})
+    _audit(tool, "allow", "probe allowlisted", "", {"host": parsed.host, "method": method})
 
     provenance = {"tool": tool, "url": url}
     started = time.monotonic()
@@ -187,7 +504,7 @@ def probe_http(
             timeout=httpx.Timeout(timeout_s),
             follow_redirects=False,
             trust_env=False,
-            verify=_tls_verify(),
+            transport=_pinned_transport({parsed.host: resolved}, ssl_context),
         ) as client:
             with client.stream(method, url) as response:
                 for chunk in response.iter_raw(chunk_size=8192):
@@ -203,7 +520,7 @@ def probe_http(
                 redirect = 300 <= status < 400
                 location = response.headers.get("location") if redirect else None
                 content_type = response.headers.get("content-type")
-    except (httpx.HTTPError, OSError) as exc:
+    except (httpx.HTTPError, OSError, httpx.InvalidURL) as exc:
         return _unavailable(
             tool, exc, elapsed_ms=(time.monotonic() - started) * 1000, provenance=provenance
         )
@@ -247,13 +564,36 @@ def probe_tcp(host: str, port: int, timeout_s: int = 5) -> dict[str, Any]:
     if invalid is not None:
         _audit(tool, "deny", "timeout_s out of range", "INVALID_INPUT", {})
         return invalid
+    resolved = _validate_tcp_host(host, port)
+    if isinstance(resolved, dict):
+        _audit(tool, "deny", "resolved address not allowlisted", "INVALID_INPUT", {})
+        return resolved
+    if isinstance(resolved, socket.gaierror):
+        _audit(tool, "deny", "dns resolution failed", "PROBE_UNAVAILABLE", {})
+        return _unavailable(
+            tool,
+            resolved,
+            elapsed_ms=0.0,
+            provenance={"tool": tool, "host": host, "port": port},
+        )
     _audit(tool, "allow", "probe allowlisted", "", {"host": host, "port": port})
 
     provenance = {"tool": tool, "host": host, "port": port}
     started = time.monotonic()
     try:
-        with socket.create_connection((host, port), timeout=timeout_s):
-            pass  # Connect only; no data sent.
+        for family, sockaddr in resolved:
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(timeout_s)
+                    sock.connect(sockaddr)
+                    break  # Connect only; no data sent.
+            except OSError as exc:
+                last_exc = exc
+                if exc.errno == errno.ECONNREFUSED:
+                    continue
+                raise
+        else:
+            raise last_exc  # type: ignore[misc]
     except OSError as exc:
         return _unavailable(
             tool, exc, elapsed_ms=(time.monotonic() - started) * 1000, provenance=provenance
