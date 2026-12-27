@@ -289,7 +289,12 @@ class _TlsPreservingStream(httpcore.NetworkStream):
 
     def get_extra_info(self, info: str) -> Any:
         if info == "ssl_object" and isinstance(self._sock, ssl.SSLSocket):
-            return self._sock._sslobj
+            # SSLSocket exposes the underlying SSL object only via the
+            # private ``_sslobj`` attribute (typeshed has no public
+            # accessor); httpcore's own SyncStream uses it the same way.
+            # ``getattr`` keeps mypy from flagging the private access and
+            # degrades to None if a future CPython renames it.
+            return getattr(self._sock, "_sslobj", None)
         if info == "client_addr":
             return self._sock.getsockname()
         if info == "server_addr":
