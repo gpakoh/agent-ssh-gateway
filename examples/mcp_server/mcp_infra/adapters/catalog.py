@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import StrictBool, StrictInt
 from tool_results import tool_error, tool_success
 
+from app import build_info
 from app.skill_pack import SkillPackError, read_skill
 from examples.mcp_server.gateway_catalog import build_catalog
 from examples.mcp_server.gateway_client import GatewayClientError
 from examples.mcp_server.mcp_infra._server_ref import server_attr
-from examples.mcp_server.schema_cache import schema_etag, validate_conditional_etag
+from examples.mcp_server.schema_cache import (
+    invalidate_schema_cache,
+    schema_etag,
+    validate_conditional_etag,
+)
 
 
 def _read_result(tool: str, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -94,13 +98,21 @@ def gateway_catalog(
             etag = schema_etag(
                 lifecycle_owner=owner,
                 auth_identity=identity,
-                build_sha=os.environ.get("BUILD_SHA"),
+                # Canonical source: app/build_info resolves env -> git ->
+                # "unknown" once at import. current_build_sha() maps the
+                # "unknown" sentinel to None so a truly unbaked build stays
+                # fail-closed (uncacheable) instead of minting a lease.
+                build_sha=build_info.current_build_sha(),
                 plane_state=plane,
                 toolset_hash=server_attr("compute_toolset_hash")(instance),
                 request={
-                    "group": group, "query": query, "tool_name": tool_name,
-                    "include_schema": include_schema, "role": role,
-                    "offset": offset, "limit": limit,
+                    "group": group,
+                    "query": query,
+                    "tool_name": tool_name,
+                    "include_schema": include_schema,
+                    "role": role,
+                    "offset": offset,
+                    "limit": limit,
                 },
                 catalog=catalog,
             )
@@ -109,15 +121,7 @@ def gateway_catalog(
             # Observe it in the same weak session state so an old ready ETag
             # cannot become valid again just because the service recovered.
             if owner is not None:
-                schema_etag(
-                    lifecycle_owner=owner,
-                    auth_identity=None,
-                    build_sha=None,
-                    plane_state=None,
-                    toolset_hash=None,
-                    request={},
-                    catalog={},
-                )
+                invalidate_schema_cache(owner)
             etag = None
 
         if etag is None:
@@ -150,6 +154,32 @@ def gateway_catalog(
     return _read_result("gateway_catalog", fn=_catalog)
 
 
+def invalidate_schema_cache_for_session() -> dict[str, Any]:
+    """Explicitly invalidate this session's cached tool-schema state.
+
+    Drops the session-scoped ``tools/list`` cache entry and rotates the
+    ``gateway_catalog`` ETag nonce for the current authenticated MCP
+    session, so the next discovery request rebuilds from the live server
+    registry. This is an invalidation only: it grants no scopes, skips no
+    authorization, and an unauthenticated or unbound caller invalidates
+    nothing (fail-closed no-op that still reports the invalidation).
+    """
+    try:
+        owner = server_attr("_current_mcp_session")()
+    except Exception:
+        owner = None
+    if owner is not None:
+        invalidate_schema_cache(owner)
+    return tool_success(
+        tool="invalidate_schema_cache",
+        result={
+            "invalidated": owner is not None,
+            "scope": "authenticated_mcp_session" if owner is not None else "none",
+        },
+        source="gateway",
+    )
+
+
 def gateway_skill(
     name: str,
     resource: str = "SKILL.md",
@@ -178,3 +208,4 @@ def register_all() -> None:
 
     register_tool("gateway_catalog")(gateway_catalog)
     register_tool("gateway_skill")(gateway_skill)
+    register_tool("invalidate_schema_cache")(invalidate_schema_cache_for_session)
