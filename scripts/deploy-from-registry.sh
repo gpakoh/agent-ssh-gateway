@@ -55,7 +55,20 @@ if $ACTIVATE_VERIFIER_OVERLAY && [ -n "${COMPOSE:-}" ]; then
   echo "Verifier overlay activation requires the standard Compose project" >&2
   exit 1
 fi
-BASE_COMPOSE="docker compose -p web-ssh-gateway -f docker/docker-compose.yml"
+# Pin the Compose project directory to this checkout's docker/ so relative
+# binds (notably ./mcp-postgres/init.sql) resolve here, never under an
+# external COMPOSE_PROJECT_DIRECTORY / stale worktree (issue #1297).
+unset COMPOSE_PROJECT_DIRECTORY
+BASE_COMPOSE="docker compose --project-directory $ROOT/docker -p web-ssh-gateway -f docker/docker-compose.yml"
+# A caller-supplied COMPOSE is operator-owned and would bypass the pinned
+# --project-directory above: relative binds would resolve against the
+# caller's cwd / COMPOSE_PROJECT_DIRECTORY instead of this checkout
+# (issue #1297). Every overlay in this script is built from BASE_COMPOSE,
+# so refuse any external override outright.
+if [ -n "${COMPOSE:-}" ]; then
+  echo "custom COMPOSE override is not allowed; overlays are built from the pinned BASE_COMPOSE" >&2
+  exit 1
+fi
 # ComfyUI is a host-specific, optional checkout. Keep its mount out of the
 # generic public Compose and preserve the overlay in every rollback path.
 COMFYUI_CONFIG_OVERLAY_ENABLED="${COMFYUI_CONFIG_OVERLAY_ENABLED:-false}"
@@ -85,10 +98,6 @@ esac
 SITE_MEDIA_OVERLAY_ENABLED="${SITE_MEDIA_OVERLAY_ENABLED:-false}"
 case "$SITE_MEDIA_OVERLAY_ENABLED" in
   true)
-    if [ -n "${COMPOSE:-}" ]; then
-      echo "Media overlay: NO-GO (custom COMPOSE override is not allowed)" >&2
-      exit 1
-    fi
     export MEDIA_API_BASE_URL=http://media-processing:8091
     COMPOSE="$BASE_COMPOSE -f docker/site-media.compose.yml"
     # Validates a redacted, exact Compose model before any image pull or
@@ -96,7 +105,7 @@ case "$SITE_MEDIA_OVERLAY_ENABLED" in
     python3 "$ROOT/scripts/site_media_preflight.py" || exit 1
     ;;
   false)
-    COMPOSE="${COMPOSE:-$BASE_COMPOSE}"
+    COMPOSE="$BASE_COMPOSE"
     ;;
   *)
     echo "Media overlay: NO-GO (SITE_MEDIA_OVERLAY_ENABLED must be true or false)" >&2
@@ -112,11 +121,6 @@ esac
 SSH_TARGETS_OVERLAY_ENABLED="${SSH_TARGETS_OVERLAY_ENABLED:-false}"
 case "$SSH_TARGETS_OVERLAY_ENABLED" in
   true)
-    if [ "$COMPOSE" != "$BASE_COMPOSE" ] &&
-       [ "$SITE_MEDIA_OVERLAY_ENABLED" = "false" ]; then
-      echo "SSH targets overlay: NO-GO (custom COMPOSE override is not allowed)" >&2
-      exit 1
-    fi
     # The CI deploy job runs inside its OWN container and intentionally
     # does not bind the operator's private host keys into that job. Thus
     # host paths in docker/.env cannot be stat'ed from this shell. Inspect
@@ -295,7 +299,8 @@ python3 "$ROOT/scripts/deploy_state.py" preflight "$STATE_DIR"
 # proxy-parser worker bridge. A missing/misnamed external network makes
 # Compose reject not just the new rollout but also the subsequent rollback.
 # Validate it before pulling images, changing containers, or migrations.
-# A separately supplied custom COMPOSE is operator-owned, not inferred.
+# COMPOSE is always derived from the pinned BASE_COMPOSE (external
+# overrides are rejected above), so the standard stack always applies.
 if [[ "$COMPOSE" == "$BASE_COMPOSE"* ]]; then
   bash "$ROOT/scripts/deploy-proxy-network-preflight.sh"
 fi
@@ -438,7 +443,24 @@ smoke() {
   # inspect`, which is the same signal without the cross-namespace problem.
   # 120s: the gateway HEALTHCHECK is interval 30s / retries 3, so a cold
   # first boot can legitimately take ~60-90s before reporting healthy.
+  # PostgreSQL first: the gateway depends on mcp-postgres being healthy
+  # for persistent sessions and the command plane. A DB-down deploy must
+  # fail here, not pass on gateway health alone (issue #1297).
+  wait_docker_health "mcp-postgres" mcp-postgres 120 || ok=false
+  # Redis is a mandatory dependency (REDIS_URL is required by the gateway
+  # and its healthcheck gates on it); a Redis-down deploy must fail here,
+  # not pass on gateway health alone (issue #1297).
+  wait_docker_health "ssh-gateway-redis" ssh-gateway-redis 120 || ok=false
   wait_docker_health "web-ssh-gateway" web-ssh-gateway 120 || ok=false
+  if $ok; then
+    echo -n "  web-ssh-gateway (/health readiness): "
+    if docker exec web-ssh-gateway python3 -c \
+        "import json, sys, urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8085/health', timeout=4)); sys.exit(0 if d.get('status') == 'ok' and d.get('redis') is True and d.get('postgres') is True and d.get('persistent_sessions') is True and d.get('ready') is True and d.get('command_plane', {}).get('state') == 'ready' else 1)"; then
+      echo "OK"
+    else
+      echo "FAIL"; ok=false
+    fi
+  fi
   # The dedicated executor has its own hostname. Strict KnownHostsPolicy
   # intentionally rejects any hostname that has not been explicitly trusted,
   # so merely starting a healthy agent-sshd is not enough to make it usable.
@@ -847,6 +869,37 @@ alembic_revision() {
   # "unknown", not as "unchanged".
   docker exec "$1" alembic current 2>&1 | tail -1 || true
 }
+
+# Preflight: fail closed before any pull/up — including the
+# verifier-overlay activation path below — if a bind source is missing or
+# has the wrong type (e.g. a directory planted by an earlier auto-created
+# bind). Never let Docker create it; the volume
+# web-ssh-gateway_mcp_postgres_data must never be reset to re-init.
+# $ROOT/docker is the pinned project directory, so relative sources in
+# docker/docker-compose.yml resolve here and nowhere else.
+# $ROOT is physical (cd -P / realpath), so the containment comparison
+# below cannot false-positive on symlinked ancestors.
+ROOT="$(realpath "$ROOT")"
+check_bind_file() {
+  local path="$1"
+  if ! test -f "$path"; then
+    echo "bind source missing or not a regular file: $path" >&2
+    exit 1
+  fi
+  local resolved
+  resolved="$(realpath "$path")"
+  case "$resolved" in
+    "$ROOT"/docker/*|"$ROOT"/projects.yaml) ;;
+    *) echo "bind source resolves outside this checkout: $resolved" >&2; exit 1 ;;
+  esac
+}
+check_bind_file "$ROOT/docker/mcp-postgres/init.sql"
+# projects.yaml is the default (PROJECTS_YAML_PATH unset) bind source for
+# mcp-server, mcp-oauth and web-ssh-gateway; an operator-supplied absolute
+# PROJECTS_YAML_PATH is host-owned and validated separately below.
+if [ -z "${PROJECTS_YAML_PATH:-}" ]; then
+  check_bind_file "$ROOT/projects.yaml"
+fi
 
 # Reuse the same deployment configuration and master concurrency, but do
 # not pull/rebuild any image, migrate the DB or rewrite last-known-good state.

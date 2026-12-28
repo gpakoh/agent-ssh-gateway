@@ -38,6 +38,27 @@ class ActivationUncertain(ActivationError):
     """The Compose mutation timed out; its outcome is not established."""
 
 
+def validate_compose_prefix(compose: str) -> list[str]:
+    """Require the standard deployment Compose project, optionally pinned.
+
+    deploy-from-registry.sh builds every overlay from BASE_COMPOSE, which
+    pins ``--project-directory $ROOT/docker`` before ``-p``/``-f`` (issue
+    #1297). Accept that optional prefix, then require the standard project
+    and compose file exactly; anything else fails closed.
+    """
+    parts = shlex.split(compose)
+    if parts[:2] != ["docker", "compose"]:
+        raise ActivationError("activation requires standard deployment Compose project")
+    rest = parts[2:]
+    if rest[:1] == ["--project-directory"]:
+        if len(rest) < 3 or not rest[1]:
+            raise ActivationError("activation requires standard deployment Compose project")
+        rest = rest[2:]
+    if rest != ["-p", "web-ssh-gateway", "-f", "docker/docker-compose.yml"]:
+        raise ActivationError("activation requires standard deployment Compose project")
+    return parts
+
+
 def activation_pins(image: str, digest: str, base: str) -> Pins:
     if (not DIGEST.fullmatch(digest) or not REF.fullmatch(base)
             or not base.endswith("@sha256:" + digest)
@@ -199,9 +220,7 @@ def activate(args: argparse.Namespace) -> None:
         ids[name] = image["Id"]
     base = refs[SERVICES[2]]
     desired = activation_pins(args.image, args.base_digest, base)
-    compose = shlex.split(args.compose)
-    if compose[:5] != ["docker", "compose", "-p", "web-ssh-gateway", "-f"]:
-        raise ActivationError("activation requires standard deployment Compose project")
+    compose = validate_compose_prefix(args.compose)
 
     def snapshot(*, oauth_health: bool = True) -> dict[str, dict[str, Any]]:
         containers = {name: _inspect("container", name) for name in refs}

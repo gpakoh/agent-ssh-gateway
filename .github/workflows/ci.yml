@@ -2647,6 +2647,29 @@ jobs:
             exit 1
           fi
 
+      - name: PostgreSQL/Redis readiness host-smoke (must be exactly 3 PASS, never SKIP)
+        # The readiness file only skips when the docker CLI itself is
+        # absent; with docker present a missing/unreachable container or
+        # an unavailable /health fails. pytest still reports skips with
+        # exit 0, so this dedicated step enforces "ran and passed"
+        # explicitly, mirroring the OAuth black-box gate above.
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp)"
+          if ! /media/1TB/Anaconda/bin/uv run pytest tests/test_postgres_readiness_host_smoke.py -v -rP --tb=short >"$log_file" 2>&1; then
+            cat "$log_file"
+            exit 1
+          fi
+          cat "$log_file"
+          if grep -Eq "skipped|SKIPPED" "$log_file"; then
+            echo "::error::PostgreSQL/Redis readiness host-smoke was SKIPPED, not run — the live DB/Redis chain was NOT exercised"
+            exit 1
+          fi
+          if ! grep -Eq "3 passed" "$log_file"; then
+            echo "::error::PostgreSQL/Redis readiness host-smoke must be exactly 3 PASS, never SKIP"
+            exit 1
+          fi
+
       - name: Fail-closed post-OAuth — containers still on this commit
         run: |
           set -euo pipefail

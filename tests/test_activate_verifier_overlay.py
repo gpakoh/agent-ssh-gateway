@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import shlex
+from pathlib import Path
+
 import pytest
 
 from scripts import activate_verifier_overlay as activation
@@ -49,6 +52,44 @@ def test_manual_overlay_job_cannot_fall_through_to_build():
     boundary = script.index("python3 -m scripts.activate_verifier_overlay")
     assert boundary < script.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')
     assert "exit $?" in script[boundary:script.index('docker pull "$GATEWAY_REPO:$DEPLOY_TAG"')]
+
+
+def _registry_base_compose(root):
+    """The exact BASE_COMPOSE value deploy-from-registry.sh passes in."""
+    import re
+
+    text = (root / "scripts" / "deploy-from-registry.sh").read_text(encoding="utf-8")
+    match = re.search(r'^BASE_COMPOSE="([^"]+)"$', text, re.MULTILINE)
+    assert match, "BASE_COMPOSE assignment not found in deploy-from-registry.sh"
+    return match.group(1).replace("$ROOT", str(root))
+
+
+@pytest.mark.parametrize("compose", [
+    # Exact BASE_COMPOSE from scripts/deploy-from-registry.sh (issue #1297
+    # pin): --project-directory must be accepted, not fail closed.
+    _registry_base_compose(Path(__file__).resolve().parents[1]),
+    "docker compose -p web-ssh-gateway -f docker/docker-compose.yml",
+    "docker compose --project-directory /checkout/docker -p web-ssh-gateway -f docker/docker-compose.yml",
+])
+def test_compose_prefix_validation_accepts_pinned_forms(compose):
+    assert activation.validate_compose_prefix(compose) == shlex.split(compose)
+
+
+@pytest.mark.parametrize("compose", [
+    "docker compose -p other -f docker/docker-compose.yml",
+    "docker compose -p web-ssh-gateway -f docker/other.yml",
+    "docker compose -p web-ssh-gateway -f docker/docker-compose.yml -f docker/extra.yml",
+    "docker compose --project-directory -p web-ssh-gateway -f docker/docker-compose.yml",
+    "docker compose --project-directory /checkout/docker -p web-ssh-gateway",
+    "docker compose --project-directory /checkout/docker --project-directory /other -p web-ssh-gateway -f docker/docker-compose.yml",
+    "podman compose -p web-ssh-gateway -f docker/docker-compose.yml",
+    "docker compose -p web-ssh-gateway -f docker/docker-compose.yml extra",
+    "",
+    "docker compose",
+])
+def test_compose_prefix_validation_rejects_nonstandard(compose):
+    with pytest.raises(activation.ActivationError):
+        activation.validate_compose_prefix(compose)
 
 
 def test_refuse_stale_base():
@@ -160,7 +201,8 @@ def test_full_activation_changes_only_oauth(monkeypatch, scenario):
     monkeypatch.setattr(activation, "_probe_overlay", lambda *_args: None)
     monkeypatch.setattr(activation.ci_manual_release_guard, "validate", lambda *_args: SHA)
     args = Namespace(state_dir="/state", expected_sha=SHA, image="disabled" if scenario == "disable" else IMAGE,
-                     base_digest="a" * 64, compose="docker compose -p web-ssh-gateway -f docker/docker-compose.yml",
+                     base_digest="a" * 64,
+                     compose="docker compose --project-directory /checkout/docker -p web-ssh-gateway -f docker/docker-compose.yml",
                      gateway_repo="registry.invalid/gateway", mcp_repo="registry.invalid/mcp",
                      sshd_repo="registry.invalid/sshd")
     if scenario in {"baseline-drift", "other-drift", "smoke-failure"}:

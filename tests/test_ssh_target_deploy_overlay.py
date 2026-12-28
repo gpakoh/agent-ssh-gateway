@@ -79,7 +79,7 @@ def _run(tmp_path: Path, **settings: str) -> subprocess.CompletedProcess[str]:
 def test_default_is_base_compose(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert "RESULT=docker compose -p web-ssh-gateway -f docker/docker-compose.yml\n" in result.stdout
+    assert "RESULT=docker compose --project-directory /tmp/docker -p web-ssh-gateway -f docker/docker-compose.yml\n" in result.stdout
     assert "ssh-targets.example" not in result.stdout
 
 
@@ -181,6 +181,16 @@ def test_opt_in_rejects_unapproved_custom_compose(tmp_path: Path) -> None:
     result = _run(tmp_path, SSH_TARGETS_OVERLAY_ENABLED="true", COMPOSE="docker compose -f other.yml")
     assert result.returncode != 0
     assert "custom COMPOSE override" in result.stderr
+
+
+def test_external_compose_rejected_even_when_all_overlays_disabled(tmp_path: Path) -> None:
+    # Regression (#1297 audit): an external COMPOSE bypassed the pinned
+    # --project-directory and resolved relative binds against the caller's
+    # cwd. It must be refused before any overlay selection.
+    result = _run(tmp_path, COMPOSE="docker compose -f other.yml")
+    assert result.returncode != 0
+    assert "custom COMPOSE override is not allowed" in result.stderr
+    assert "RESULT=" not in result.stdout
 
 
 def test_opt_in_rejects_unknown_toggle(tmp_path: Path) -> None:
