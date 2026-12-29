@@ -268,3 +268,86 @@ async def test_secret_source_status_rejects_unknown_source_before_file_read(monk
     monkeypatch.setattr(remote, "read_approved_secret_source", read_must_not_run)
     result = await remote.gitea_actions_secret_source_status("not-approved")
     _assert_invalid(result, "source_id")
+
+
+# --- #884: gitea_close_pull_request / gitea_delete_branch strict types ---
+# These two destructive tools used to coerce reason/superseding_ref and
+# cleanup_reason through str() and (for delete_branch) checked the cleanup
+# reason only after the token lookup. All of them must now fail with typed
+# INVALID_INPUT before GITEA_TOKEN is even consulted.
+
+
+@pytest.mark.asyncio
+async def test_close_pull_request_rejects_non_string_reason_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_close_pull_request(
+        "owner", "repo", 25, SHA, 123, superseding_ref="refs/heads/new"  # type: ignore[arg-type]
+    )
+    _assert_invalid(result, "reason")
+
+
+@pytest.mark.asyncio
+async def test_close_pull_request_rejects_non_string_superseding_ref_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_close_pull_request(
+        "owner", "repo", 25, SHA, "superseded", superseding_ref=123  # type: ignore[arg-type]
+    )
+    _assert_invalid(result, "superseding_ref")
+
+
+@pytest.mark.asyncio
+async def test_close_pull_request_rejects_bad_owner_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_close_pull_request(
+        "bad owner", "repo", 25, SHA, "superseded", superseding_ref="refs/heads/new"
+    )
+    _assert_invalid(result, "owner")
+
+
+@pytest.mark.asyncio
+async def test_close_pull_request_rejects_bad_superseding_shape_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_close_pull_request(
+        "owner", "repo", 25, SHA, "superseded", superseding_ref="refs/tags/v1"
+    )
+    _assert_invalid(result, "superseding_ref")
+
+
+@pytest.mark.asyncio
+async def test_delete_branch_rejects_bad_owner_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_delete_branch("bad owner", "repo", "feature/x", SHA)
+    _assert_invalid(result, "owner")
+
+
+@pytest.mark.asyncio
+async def test_delete_branch_rejects_non_string_branch_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_delete_branch("owner", "repo", 123, SHA)  # type: ignore[arg-type]
+    _assert_invalid(result, "branch")
+
+
+@pytest.mark.asyncio
+async def test_delete_branch_rejects_short_cleanup_reason_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_delete_branch(
+        "owner", "repo", "feature/x", SHA, closed_unmerged_cleanup_reason="too short"
+    )
+    _assert_invalid(result, "closed_unmerged_cleanup_reason")
+
+
+@pytest.mark.asyncio
+async def test_delete_branch_rejects_non_string_cleanup_reason_before_token(monkeypatch):
+    _forbid_client(monkeypatch)
+    monkeypatch.delenv("GITEA_TOKEN", raising=False)
+    result = await remote.gitea_delete_branch(
+        "owner", "repo", "feature/x", SHA, closed_unmerged_cleanup_reason=12345  # type: ignore[arg-type]
+    )
+    _assert_invalid(result, "closed_unmerged_cleanup_reason")
