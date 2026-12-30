@@ -3922,7 +3922,11 @@ async def gitea_close_pull_request(
     """
     # Reject malformed arguments before token lookup or remote I/O. In
     # particular, non-int pull_number / non-string SHA values must not raise
-    # a raw TypeError/AttributeError on the comparisons below.
+    # a raw TypeError/AttributeError on the comparisons below. Types are
+    # checked strictly (no str() coercion): a non-string reason or
+    # superseding_ref is a caller schema error, not a value to coerce.
+    if error := _gitea_read_repo_identity_error("gitea_close_pull_request", owner, repo):
+        return error
     if type(pull_number) is not int or pull_number < 1:
         return tool_error(
             tool="gitea_close_pull_request",
@@ -3947,14 +3951,27 @@ async def gitea_close_pull_request(
             tool="gitea_close_pull_request",
             code="INVALID_INPUT",
             message="expected_head_sha must be a 40-character SHA-1",
+            retryable=False,
+            details={"field": "expected_head_sha"},
             source="gitea",
         )
-    reason = str(reason or "").strip()
+    if not isinstance(reason, str):
+        return tool_error(
+            tool="gitea_close_pull_request",
+            code="INVALID_INPUT",
+            message="reason must be a string",
+            retryable=False,
+            details={"field": "reason"},
+            source="gitea",
+        )
+    reason = reason.strip()
     if not reason:
         return tool_error(
             tool="gitea_close_pull_request",
             code="INVALID_INPUT",
             message="reason is required to close a pull request",
+            retryable=False,
+            details={"field": "reason"},
             source="gitea",
         )
     if len(reason) > 500:
@@ -3962,6 +3979,8 @@ async def gitea_close_pull_request(
             tool="gitea_close_pull_request",
             code="INVALID_INPUT",
             message="reason must be 500 characters or fewer",
+            retryable=False,
+            details={"field": "reason", "max_length": 500},
             source="gitea",
         )
     if _contains_ascii_control(reason):
@@ -3969,16 +3988,29 @@ async def gitea_close_pull_request(
             tool="gitea_close_pull_request",
             code="INVALID_INPUT",
             message="reason must not contain control characters",
+            retryable=False,
+            details={"field": "reason"},
             source="gitea",
         )
     normalized_superseding_ref: str | None = superseding_ref
     if normalized_superseding_ref is not None:
-        normalized_superseding_ref = str(normalized_superseding_ref).strip() or None
+        if not isinstance(normalized_superseding_ref, str):
+            return tool_error(
+                tool="gitea_close_pull_request",
+                code="INVALID_INPUT",
+                message="superseding_ref must be a string",
+                retryable=False,
+                details={"field": "superseding_ref"},
+                source="gitea",
+            )
+        normalized_superseding_ref = normalized_superseding_ref.strip() or None
         if normalized_superseding_ref is not None and len(normalized_superseding_ref) > 255:
             return tool_error(
                 tool="gitea_close_pull_request",
                 code="INVALID_INPUT",
                 message="superseding_ref must be 255 characters or fewer",
+                retryable=False,
+                details={"field": "superseding_ref", "max_length": 255},
                 source="gitea",
             )
         if normalized_superseding_ref is not None and _contains_ascii_control(
@@ -3988,8 +4020,25 @@ async def gitea_close_pull_request(
                 tool="gitea_close_pull_request",
                 code="INVALID_INPUT",
                 message="superseding_ref must not contain control characters",
+                retryable=False,
+                details={"field": "superseding_ref"},
                 source="gitea",
             )
+        # Shape only (refs/heads/<branch> or a plain branch name): the
+        # feature-branch policy and the default-branch exception still need
+        # remote metadata, so they stay in the preflight below.
+        if normalized_superseding_ref is not None:
+            try:
+                _superseding_branch_name(normalized_superseding_ref)
+            except ValueError as exc:
+                return tool_error(
+                    tool="gitea_close_pull_request",
+                    code="INVALID_INPUT",
+                    message=str(exc),
+                    retryable=False,
+                    details={"field": "superseding_ref"},
+                    source="gitea",
+                )
 
     token = os.environ.get("GITEA_TOKEN", "")
     if not token:
@@ -4348,7 +4397,9 @@ def _validated_closed_unmerged_cleanup_reason(
     """
     if value is None:
         return None, None
-    reason = str(value).strip()
+    if not isinstance(value, str):
+        return None, "closed_unmerged_cleanup_reason must be a string"
+    reason = value.strip()
     if not reason:
         return None, (
             "closed_unmerged_cleanup_reason must be omitted or contain at least "
@@ -4490,10 +4541,14 @@ async def gitea_delete_branch(
     branch, head-SHA lease, push permission, identity or audit guards fail. A
     malformed reason is rejected as INVALID_INPUT before any remote call.
     """
-    # Reject malformed arguments before token lookup or remote I/O.
+    # Reject malformed arguments before token lookup or remote I/O. Types
+    # are checked strictly (no str() coercion): a non-string branch, SHA or
+    # cleanup reason is a caller schema error, not a value to coerce.
+    if error := _gitea_read_repo_identity_error("gitea_delete_branch", owner, repo):
+        return error
     try:
         branch = validate_feature_branch(branch)
-    except ValueError as exc:
+    except (ValueError, AttributeError, TypeError) as exc:
         return tool_error(
             tool="gitea_delete_branch",
             code="INVALID_INPUT",
@@ -4513,15 +4568,6 @@ async def gitea_delete_branch(
             details={"field": "expected_head_sha"},
             source="gitea",
         )
-    token = os.environ.get("GITEA_TOKEN", "")
-    if not token:
-        return tool_error(
-            tool="gitea_delete_branch",
-            code="DEPENDENCY_MISSING",
-            message="GITEA_TOKEN not configured",
-            source="gitea",
-        )
-
     cleanup_reason, cleanup_reason_error = _validated_closed_unmerged_cleanup_reason(
         closed_unmerged_cleanup_reason
     )
@@ -4530,13 +4576,23 @@ async def gitea_delete_branch(
             tool="gitea_delete_branch",
             code="INVALID_INPUT",
             message=cleanup_reason_error,
+            retryable=False,
             details={
+                "field": "closed_unmerged_cleanup_reason",
                 "branch": branch,
                 "expected_head_sha": expected_head_sha,
                 "min_chars": CLOSED_UNMERGED_CLEANUP_REASON_MIN_CHARS,
                 "max_chars": CLOSED_UNMERGED_CLEANUP_REASON_MAX_CHARS,
                 "mutation_occurred": False,
             },
+            source="gitea",
+        )
+    token = os.environ.get("GITEA_TOKEN", "")
+    if not token:
+        return tool_error(
+            tool="gitea_delete_branch",
+            code="DEPENDENCY_MISSING",
+            message="GITEA_TOKEN not configured",
             source="gitea",
         )
 
