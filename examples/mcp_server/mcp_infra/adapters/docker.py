@@ -34,6 +34,7 @@ from dotenv import dotenv_values
 from tool_results import tool_error, tool_success, validate_pagination
 
 from examples.mcp_client_remote.fleet.docker_client import (
+    ALLOWED_PRUNE_TYPES_ALL,
     SERVICE_NAME_RE,
     DockerCommandTimeout,
     RunResult,  # noqa: F401  (used in impl return annotations)
@@ -61,6 +62,48 @@ def _confirm_store():
 
 def _get_audit_logger():
     return server_attr("get_audit_logger")()
+
+
+def _docker_invalid_input(
+    tool: str, field: str, expected: str, **extra_details: Any
+) -> dict[str, Any]:
+    """Typed INVALID_INPUT for pure pre-validation, before any client I/O."""
+    return tool_error(
+        tool=tool,
+        code="INVALID_INPUT",
+        message="Invalid Docker argument",
+        details={"field": field, "expected": expected, **extra_details},
+        source="docker",
+    )
+
+
+def _validate_non_empty_str(tool: str, value: Any, field: str) -> dict[str, Any] | None:
+    if type(value) is not str or not value.strip():
+        return _docker_invalid_input(tool, field, "non-empty string")
+    return None
+
+
+def _validate_timeout(tool: str, timeout: Any, limit: int) -> dict[str, Any] | None:
+    if type(timeout) is not int or not 1 <= timeout <= limit:
+        return _docker_invalid_input(
+            tool, "timeout", f"integer from 1 to {limit} seconds"
+        )
+    return None
+
+
+def _validate_pagination_limit(
+    tool: str, limit: Any, *, max_value: int = 500
+) -> dict[str, Any] | None:
+    if type(limit) is not int:
+        return _docker_invalid_input(tool, "limit", f"integer from 1 to {max_value}")
+    try:
+        validate_pagination(limit, "limit", min_value=1, max_value=max_value)
+    except ValueError:
+        return _docker_invalid_input(
+            tool, "limit", f"integer from 1 to {max_value}",
+            min_value=1, max_value=max_value,
+        )
+    return None
 
 
 def _resolve_compose_project_dir(project_dir: str | None, client: Any) -> str | None:
@@ -505,9 +548,11 @@ async def docker_ps(all: bool = False, limit: int = 50) -> dict[str, Any]:
     Use all=True to include stopped containers. ``count`` is the number of rows
     returned after ``limit``; inventory metadata states daemon/host completeness.
     """
+    invalid = _validate_pagination_limit("docker_ps", limit)
+    if invalid is not None:
+        return invalid
     client = _docker_client()
     try:
-        validate_pagination(limit, "limit")
         rows = await client.ps(all=all, limit=limit)
     except ValueError as exc:
         return tool_error(tool="docker_ps", code="INVALID_INPUT", message=str(exc), source="docker")
@@ -527,9 +572,11 @@ async def docker_ps(all: bool = False, limit: int = 50) -> dict[str, Any]:
 
 async def docker_images(limit: int = 50) -> dict[str, Any]:
     """List Docker images on the host as structured rows. limit: max rows (default 50)."""
+    invalid = _validate_pagination_limit("docker_images", limit)
+    if invalid is not None:
+        return invalid
     client = _docker_client()
     try:
-        validate_pagination(limit, "limit")
         rows = await client.images(limit=limit)
     except ValueError as exc:
         return tool_error(tool="docker_images", code="INVALID_INPUT", message=str(exc), source="docker")
@@ -548,6 +595,15 @@ async def docker_images(limit: int = 50) -> dict[str, Any]:
 
 async def docker_network_ls(name: str | None = None, limit: int = 50) -> dict[str, Any]:
     """List verified Docker networks, bound to the configured daemon endpoint."""
+    if name is not None:
+        invalid = _validate_non_empty_str("docker_network_ls", name, "name")
+        if invalid is not None:
+            return invalid
+    # DockerClient.network_ls caps at 100; pre-validate against that bound
+    # so 101-500 are rejected before client construction, not after.
+    invalid = _validate_pagination_limit("docker_network_ls", limit, max_value=100)
+    if invalid is not None:
+        return invalid
     try:
         client = _docker_client()
         rows = await client.network_ls(name=name, limit=limit)
@@ -644,9 +700,11 @@ async def docker_logs(container: str, tail: int = 200) -> dict[str, Any]:
 async def docker_stats(limit: int = 50) -> dict[str, Any]:
     """Show live resource usage statistics for all running containers as
     structured rows. limit: max rows (default 50)."""
+    invalid = _validate_pagination_limit("docker_stats", limit)
+    if invalid is not None:
+        return invalid
     client = _docker_client()
     try:
-        validate_pagination(limit, "limit")
         rows = await client.stats(limit=limit)
     except ValueError as exc:
         return tool_error(tool="docker_stats", code="INVALID_INPUT", message=str(exc), source="docker")
@@ -902,6 +960,12 @@ async def docker_compose_logs(
 async def docker_stop(container: str, timeout: int = 10) -> dict[str, Any]:
     """Stop a running container. DANGEROUS: requires confirmation via confirm_operation(token).
     timeout: seconds before force kill (1-120, default 10)."""
+    invalid = _validate_non_empty_str("docker_stop", container, "container")
+    if invalid is not None:
+        return invalid
+    invalid = _validate_timeout("docker_stop", timeout, 120)
+    if invalid is not None:
+        return invalid
     _docker_client()._validate_container_name(container)
     summary = f"Stop container {container}"
     action = _confirm_store().create_action(
@@ -912,6 +976,12 @@ async def docker_stop(container: str, timeout: int = 10) -> dict[str, Any]:
 async def docker_restart(container: str, timeout: int = 10) -> dict[str, Any]:
     """Restart a container. DANGEROUS: requires confirmation via confirm_operation(token).
     timeout: seconds before force kill (1-120, default 10)."""
+    invalid = _validate_non_empty_str("docker_restart", container, "container")
+    if invalid is not None:
+        return invalid
+    invalid = _validate_timeout("docker_restart", timeout, 120)
+    if invalid is not None:
+        return invalid
     _docker_client()._validate_container_name(container)
     summary = f"Restart container {container}"
     action = _confirm_store().create_action(
@@ -7089,6 +7159,11 @@ def _confirmation_response(action: ConfirmAction) -> dict[str, Any]:
 
 async def docker_rm(container: str, force: bool = False) -> dict[str, Any]:
     """Remove a container. DANGEROUS: requires confirmation via confirm_operation(token)."""
+    invalid = _validate_non_empty_str("docker_rm", container, "container")
+    if invalid is not None:
+        return invalid
+    if type(force) is not bool:
+        return _docker_invalid_input("docker_rm", "force", "boolean")
     _docker_client()._validate_container_name(container)
     summary = f"Remove container {container}"
     action = _confirm_store().create_action(
@@ -7188,6 +7263,13 @@ async def docker_compose_down(
 async def docker_prune(type: str = "container") -> dict[str, Any]:
     """Prune Docker resources. DANGEROUS: requires confirmation. Allowed types: container, image, network.
     With mcp:docker:admin scope: also volume, system."""
+    if not isinstance(type, str) or type not in ALLOWED_PRUNE_TYPES_ALL:
+        return _docker_invalid_input(
+            "docker_prune",
+            "type",
+            "one of: " + ", ".join(sorted(ALLOWED_PRUNE_TYPES_ALL)),
+            allowed_values=sorted(ALLOWED_PRUNE_TYPES_ALL),
+        )
     scopes = _get_token_scopes()
     has_admin = "mcp:docker:admin" in scopes
     if type in ("volume", "system") and not has_admin:
@@ -7279,6 +7361,10 @@ async def docker_exec(
         )
     if mode is not None and mode != "classifier":
         return _classifier_input_denied(f"unsupported mode: {mode!r}")
+    if mode != "classifier":
+        invalid = _validate_timeout("docker_exec", timeout, 300)
+        if invalid is not None:
+            return invalid
     dc = _docker_client()
     if mode == "classifier":
         if command is not None:
@@ -7351,7 +7437,6 @@ async def docker_exec(
             hint="Use a narrower diagnostic command that does not dump environment variables, SSH keys, or shadow files.",
             source="docker",
         )
-    timeout = max(1, min(timeout, 300))
     summary = f"Exec in {container}: {' '.join(command)}"
     action = _confirm_store().create_action(
         "docker_exec",
@@ -7373,6 +7458,9 @@ async def docker_run(
     MCP_DOCKER_RUN_ISOLATED_IMAGES always run with Docker networking disabled.
     Container runs with --rm and is removed after completion.
     """
+    invalid = _validate_timeout("docker_run", timeout, 600)
+    if invalid is not None:
+        return invalid
     try:
         allowed_images, isolated_images, force_isolation = _docker_run_image_policy()
     except ValueError as error:
@@ -7451,8 +7539,6 @@ async def docker_run(
             message=str(e),
             source="docker",
         )
-    timeout = max(1, min(timeout, 600))
-
     summary = f"Run {image}: {' '.join(command)}"
     if container_name:
         summary += f" (name={container_name})"

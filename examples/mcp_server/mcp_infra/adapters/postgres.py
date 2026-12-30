@@ -36,6 +36,34 @@ def _postgres_not_configured(tool: str) -> dict[str, Any]:
     )
 
 
+_MAX_IDENTIFIER_LENGTH = 63  # PostgreSQL identifier limit.
+_MAX_SQL_LENGTH = 8192  # PostgresClient.MAX_SQL_LENGTH.
+
+
+def _postgres_invalid_input(tool: str, field: str, expected: str) -> dict[str, Any]:
+    return tool_error(
+        tool=tool,
+        code="INVALID_INPUT",
+        message="Invalid Postgres argument",
+        details={"field": field, "expected": expected},
+        retryable=False,
+        source="postgres",
+    )
+
+
+def _validate_identifier(tool: str, value: Any, field: str) -> dict[str, Any] | None:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > _MAX_IDENTIFIER_LENGTH
+        or "\x00" in value
+    ):
+        return _postgres_invalid_input(
+            tool, field, f"non-empty string up to {_MAX_IDENTIFIER_LENGTH} characters, no NUL"
+        )
+    return None
+
+
 async def postgres_health() -> dict[str, Any]:
     """Check Postgres connectivity. Returns DB name, user, version."""
     client = _get_pg_client()
@@ -77,6 +105,9 @@ async def postgres_list_schemas() -> dict[str, Any]:
 
 async def postgres_list_tables(schema: str = "public") -> dict[str, Any]:
     """List tables in a schema with type and row estimate."""
+    invalid = _validate_identifier("postgres_list_tables", schema, "schema")
+    if invalid is not None:
+        return invalid
     client = _get_pg_client()
     if client is None:
         return _postgres_not_configured("postgres_list_tables")
@@ -102,6 +133,12 @@ async def postgres_list_tables(schema: str = "public") -> dict[str, Any]:
 
 async def postgres_describe_table(table_name: str, schema: str = "public") -> dict[str, Any]:
     """Describe columns of a table."""
+    invalid = _validate_identifier("postgres_describe_table", table_name, "table_name")
+    if invalid is not None:
+        return invalid
+    invalid = _validate_identifier("postgres_describe_table", schema, "schema")
+    if invalid is not None:
+        return invalid
     client = _get_pg_client()
     if client is None:
         return _postgres_not_configured("postgres_describe_table")
@@ -141,6 +178,12 @@ async def postgres_describe_table(table_name: str, schema: str = "public") -> di
 async def postgres_select(sql: str) -> dict[str, Any]:
     """Execute a read-only SELECT or WITH query with enforced LIMIT 1000.
     Multi-statement not allowed, DDL/DML blocked."""
+    # PostgresClient.execute measures the stripped query; match it so
+    # whitespace-padded queries that were previously accepted still pass.
+    if type(sql) is not str or not sql or len(sql.strip()) > _MAX_SQL_LENGTH:
+        return _postgres_invalid_input(
+            "postgres_select", "sql", f"non-empty string up to {_MAX_SQL_LENGTH} characters"
+        )
     client = _get_pg_client()
     if client is None:
         return _postgres_not_configured("postgres_select")
