@@ -356,6 +356,12 @@ async def coord_inbox(
 ) -> dict[str, Any]:
     """Show open/closed project threads and the latest verified coordination state."""
     tool = "coord_inbox"
+    if type(project) is not str or not project:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message="project must be a non-empty string",
+            details={"field": "project", "expected": "non-empty string"},
+            retryable=False, source="gitea",
+        )
     try:
         if type(include_summary) is not bool:
             raise ValueError("include_summary must be a boolean")
@@ -403,6 +409,12 @@ async def coord_board(
 ) -> dict[str, Any]:
     """Read the project's Gitea-backed Kanban columns without changing issues."""
     tool = "coord_board"
+    if type(project) is not str or not project:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message="project must be a non-empty string",
+            details={"field": "project", "expected": "non-empty string"},
+            retryable=False, source="gitea",
+        )
     try:
         if type(include_summary) is not bool:
             raise ValueError("include_summary must be a boolean")
