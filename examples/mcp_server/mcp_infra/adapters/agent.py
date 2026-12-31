@@ -19,7 +19,19 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from agent_tasks import AGENT_ARTIFACT_MAX_BYTES as _AGENT_ARTIFACT_MAX_BYTES
+from agent_tasks import AGENT_ARTIFACT_MAX_TAIL_LINES as _AGENT_ARTIFACT_MAX_TAIL_LINES
+from agent_tasks import AGENT_LOG_MAX_TAIL_LINES as _AGENT_LOG_MAX_TAIL_LINES
+from agent_tasks import (
+    _resolve_agent_artifact as _resolve_agent_artifact,
+)
+from agent_tasks import (
+    _validate_agent_artifact_limits as _validate_agent_artifact_limits,
+)
 from agent_tasks import _validate_allowed_backends as _validate_allowed_backends
+from agent_tasks import (
+    _validate_continuation_prompt as _validate_continuation_prompt,
+)
 from agent_tasks import (
     agent_task_status as _agent_task_status,
 )
@@ -107,6 +119,32 @@ from examples.mcp_server.task_candidate import (
     record_task_delivery_contract,
     resolve_task_attempt_identity,
 )
+
+
+def _agent_invalid(tool: str, field: str, message: str) -> dict[str, Any]:
+    """Typed INVALID_INPUT for pure pre-validation, before any client work."""
+    return tool_error(
+        tool=tool, code="INVALID_INPUT", message=message,
+        retryable=False, details={"field": field}, source="gateway",
+    )
+
+
+def _validate_agent_task_id(tool: str, task_id: Any) -> dict[str, Any] | None:
+    try:
+        _validate_task_id(task_id)
+    except (TypeError, ValueError):
+        return _agent_invalid(tool, "task_id", "task_id is malformed")
+    return None
+
+
+def _validate_agent_int_range(
+    tool: str, field: str, value: Any, *, minimum: int, maximum: int
+) -> dict[str, Any] | None:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        return _agent_invalid(
+            tool, field, f"{field} must be an integer from {minimum} to {maximum}"
+        )
+    return None
 
 
 def _server_client():
@@ -610,6 +648,8 @@ def gateway_write_agent_task(
 
 def gateway_read_agent_status(project: str, task_id: str) -> dict[str, Any]:
     """Read .ai-bridge/tasks/<task_id>/agent-status.md."""
+    if invalid := _validate_agent_task_id("read_agent_status", task_id):
+        return invalid
     return run_tool(
         tool="read_agent_status",
         title="Read agent status",
@@ -625,6 +665,8 @@ def gateway_read_agent_status(project: str, task_id: str) -> dict[str, Any]:
 
 def gateway_read_agent_report(project: str, task_id: str) -> dict[str, Any]:
     """Read .ai-bridge/tasks/<task_id>/agent-report.md."""
+    if invalid := _validate_agent_task_id("read_agent_report", task_id):
+        return invalid
     return run_tool(
         tool="read_agent_report",
         title="Read agent report",
@@ -640,6 +682,8 @@ def gateway_read_agent_report(project: str, task_id: str) -> dict[str, Any]:
 
 def gateway_read_agent_diff(project: str, task_id: str) -> dict[str, Any]:
     """Read the review diff and return the SHA-256 of those exact returned bytes."""
+    if invalid := _validate_agent_task_id("read_agent_diff", task_id):
+        return invalid
 
     def _fn() -> dict[str, Any]:
         result = _read_agent_task_file(
@@ -667,6 +711,12 @@ def gateway_read_agent_log(
     tail_lines: int = 200,
 ) -> dict[str, Any]:
     """Read a bounded tail of a running OpenCode agent's stdout/stderr log."""
+    if invalid := _validate_agent_task_id("read_agent_log", task_id):
+        return invalid
+    if invalid := _validate_agent_int_range(
+        "read_agent_log", "tail_lines", tail_lines, minimum=1, maximum=_AGENT_LOG_MAX_TAIL_LINES
+    ):
+        return invalid
 
     def _fn() -> dict[str, Any]:
         result = _read_agent_log_tail(
@@ -700,6 +750,22 @@ def gateway_read_agent_artifact(
     max_bytes: int = 65536,
 ) -> dict[str, Any]:
     """Read a bounded, redacted tail of one fixed agent task artifact."""
+    if invalid := _validate_agent_task_id("read_agent_artifact", task_id):
+        return invalid
+    try:
+        _resolve_agent_artifact(artifact)
+    except (TypeError, ValueError):
+        return _agent_invalid(
+            "read_agent_artifact", "artifact", "artifact must be one fixed agent task artifact"
+        )
+    try:
+        _validate_agent_artifact_limits(tail_lines=tail_lines, max_bytes=max_bytes)
+    except (TypeError, ValueError):
+        return _agent_invalid(
+            "read_agent_artifact", "tail_lines",
+            f"tail_lines must be an integer from 1 to {_AGENT_ARTIFACT_MAX_TAIL_LINES} "
+            f"and max_bytes from 1 to {_AGENT_ARTIFACT_MAX_BYTES}",
+        )
 
     def _fn() -> dict[str, Any]:
         result = _read_agent_artifact_tail(
@@ -734,6 +800,12 @@ def gateway_agent_status(
     stale_after_seconds: int = 600,
 ) -> dict[str, Any]:
     """Lightweight agent task status: no log tail, cheap polling first."""
+    if invalid := _validate_agent_task_id("agent_status", task_id):
+        return invalid
+    if invalid := _validate_agent_int_range(
+        "agent_status", "stale_after_seconds", stale_after_seconds, minimum=60, maximum=86_400
+    ):
+        return invalid
 
     return run_tool(
         tool="agent_status",
@@ -758,6 +830,21 @@ def gateway_inspect_agent_task(
     reasoning_loop_after_seconds: int = 120,
 ) -> dict[str, Any]:
     """Inspect one agent task: status, job, artifact mtimes, stale verdict, and log tail."""
+    if invalid := _validate_agent_task_id("inspect_agent_task", task_id):
+        return invalid
+    if invalid := _validate_agent_int_range(
+        "inspect_agent_task", "tail_lines", tail_lines, minimum=1, maximum=_AGENT_LOG_MAX_TAIL_LINES
+    ):
+        return invalid
+    if invalid := _validate_agent_int_range(
+        "inspect_agent_task", "stale_after_seconds", stale_after_seconds, minimum=60, maximum=86_400
+    ):
+        return invalid
+    if invalid := _validate_agent_int_range(
+        "inspect_agent_task", "reasoning_loop_after_seconds", reasoning_loop_after_seconds,
+        minimum=30, maximum=86_400,
+    ):
+        return invalid
 
     def _fn() -> dict[str, Any]:
         result = _inspect_agent_task(
@@ -809,6 +896,8 @@ def gateway_list_agent_tasks(project: str) -> dict[str, Any]:
 
 def gateway_cancel_agent_task(project: str, task_id: str) -> dict[str, Any]:
     """Cancel the gateway job bound to an agent task's durable attempt record."""
+    if invalid := _validate_agent_task_id("cancel_agent_task", task_id):
+        return invalid
 
     def _request_and_check_ack() -> dict[str, Any]:
         result = _cancel_agent_task(
@@ -852,6 +941,21 @@ def gateway_retry_agent_task(
     continuation_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Refuse retry cloning until trusted never-submitted proof is available."""
+    if invalid := _validate_agent_task_id("retry_agent_task", source_task_id):
+        return invalid
+    if invalid := _validate_agent_task_id("retry_agent_task", retry_task_id):
+        return invalid
+    if source_task_id == retry_task_id:
+        return _agent_invalid(
+            "retry_agent_task", "retry_task_id", "retry_task_id must be different from source_task_id"
+        )
+    try:
+        _validate_continuation_prompt(continuation_prompt)
+    except (TypeError, ValueError):
+        return _agent_invalid(
+            "retry_agent_task", "continuation_prompt",
+            "continuation_prompt must be a string of at most 400 characters",
+        )
 
     return run_tool(
         tool="retry_agent_task",
@@ -873,6 +977,8 @@ def gateway_retry_agent_task(
 
 def gateway_archive_agent_task(project: str, task_id: str) -> dict[str, Any]:
     """Archive managed task state only after recording exact remote-exit evidence."""
+    if invalid := _validate_agent_task_id("archive_agent_task", task_id):
+        return invalid
 
     def _fn() -> dict[str, Any]:
         # Legacy unconfigured local development retains its existing archive
@@ -1179,6 +1285,12 @@ async def gateway_run_opencode(
     the fleet layer. Durable attempt identity and isolated workspace handling
     remain inside project_run_opencode regardless of this setting.
     """
+    if invalid := _validate_agent_task_id("run_opencode", task_id):
+        return invalid
+    if type(async_submit) is not bool:
+        return _agent_invalid("run_opencode", "async_submit", "async_submit must be a boolean")
+    if model is not None and not isinstance(model, str):
+        return _agent_invalid("run_opencode", "model", "model must be a string or null")
     from write_modes import assert_handoff_write_allowed
 
     assert_handoff_write_allowed()
@@ -1325,6 +1437,12 @@ async def gateway_run_agent(
     async_submit: bool = False,
 ) -> dict[str, Any]:
     """Execute a handoff task via the backend router with optional fleet admission."""
+    if invalid := _validate_agent_task_id("run_agent", task_id):
+        return invalid
+    if type(async_submit) is not bool:
+        return _agent_invalid("run_agent", "async_submit", "async_submit must be a boolean")
+    if model is not None and not isinstance(model, str):
+        return _agent_invalid("run_agent", "model", "model must be a string or null")
     from write_modes import assert_handoff_write_allowed
 
     assert_handoff_write_allowed()
@@ -1359,19 +1477,25 @@ _MAX_AGENT_BATCH = 64
 
 async def gateway_run_agents(project: str, task_ids: str) -> dict[str, Any]:
     """Submit multiple prepared agent tasks in one MCP call."""
+    if not isinstance(task_ids, str):
+        return _agent_invalid("run_agents", "task_ids", "task_ids must be a string")
+    ids = _split_csv_or_lines(task_ids) or []
+    if not ids:
+        return _agent_invalid("run_agents", "task_ids", "task_ids must contain at least one task ID")
+    if len(ids) > _MAX_AGENT_BATCH:
+        return _agent_invalid(
+            "run_agents", "task_ids", f"task_ids may contain at most {_MAX_AGENT_BATCH} items"
+        )
+    if len(ids) != len(set(ids)):
+        return _agent_invalid("run_agents", "task_ids", "task_ids must not contain duplicates")
+    for task_id in ids:
+        if invalid := _validate_agent_task_id("run_agents", task_id):
+            return invalid
     from write_modes import assert_handoff_write_allowed
 
     assert_handoff_write_allowed()
 
     async def _fn() -> dict[str, Any]:
-        ids = _split_csv_or_lines(task_ids) or []
-        if not ids:
-            raise ValueError("task_ids must contain at least one task ID")
-        if len(ids) > _MAX_AGENT_BATCH:
-            raise ValueError(f"task_ids may contain at most {_MAX_AGENT_BATCH} items")
-        if len(ids) != len(set(ids)):
-            raise ValueError("task_ids must not contain duplicates")
-
         fleet = await get_fleet_runtime()
         terminal_observer = _agent_router_terminal_observer()
         trusted_job_resolver = _trusted_fleet_job_resolver() if fleet is not None else None

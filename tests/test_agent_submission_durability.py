@@ -788,7 +788,7 @@ class TestOuterSubmissionEnvelopeBinding:
         self, monkeypatch
     ):
         raw = {
-            "task_id": "single",
+            "task_id": "single-task-001",
             "status": "blocked",
             "error": "unbound lease is in-flight or indeterminate; refusing to re-dispatch",
             "fleet": {"submit_state": "attempted"},
@@ -802,7 +802,7 @@ class TestOuterSubmissionEnvelopeBinding:
             agent_adapter, "_agent_router_terminal_observer", lambda: None
         )
 
-        result = await agent_adapter.gateway_run_agent("test", "single")
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001")
 
         assert result["ok"] is False
         assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"
@@ -813,7 +813,7 @@ class TestOuterSubmissionEnvelopeBinding:
         self, monkeypatch
     ):
         raw = {
-            "task_id": "single",
+            "task_id": "single-task-001",
             "status": "not-accepted",
             "retryable": True,
             "error": "submit transport timed out",
@@ -829,7 +829,7 @@ class TestOuterSubmissionEnvelopeBinding:
             agent_adapter, "_agent_router_terminal_observer", lambda: None
         )
 
-        result = await agent_adapter.gateway_run_agent("test", "single")
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001")
 
         assert result["ok"] is False
         assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"
@@ -839,7 +839,7 @@ class TestOuterSubmissionEnvelopeBinding:
     async def test_gateway_run_agent_running_receipt_with_job_stays_success(
         self, monkeypatch
     ):
-        raw = {"task_id": "single", "status": "running", "job_id": "job-single"}
+        raw = {"task_id": "single-task-001", "status": "running", "job_id": "job-single"}
 
         async def fake_submit(**_kwargs):
             return dict(raw)
@@ -849,7 +849,7 @@ class TestOuterSubmissionEnvelopeBinding:
             agent_adapter, "_agent_router_terminal_observer", lambda: None
         )
 
-        result = await agent_adapter.gateway_run_agent("test", "single")
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001")
 
         assert result["ok"] is True
         assert result["result"]["job_id"] == "job-single"
@@ -858,7 +858,7 @@ class TestOuterSubmissionEnvelopeBinding:
         self, monkeypatch
     ):
         raw = {
-            "task_id": "single",
+            "task_id": "single-task-001",
             "status": "unknown",
             "job_id": None,
             "error": "job state unresolved after transport loss",
@@ -872,7 +872,7 @@ class TestOuterSubmissionEnvelopeBinding:
             agent_adapter, "_agent_router_terminal_observer", lambda: None
         )
 
-        result = await agent_adapter.gateway_run_agent("test", "single")
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001")
 
         assert result["ok"] is False
         assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"

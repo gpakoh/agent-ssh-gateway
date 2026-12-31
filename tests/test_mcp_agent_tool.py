@@ -1498,12 +1498,12 @@ class TestGatewayRunAgents:
         )
         monkeypatch.setattr(server_mod, "client", MagicMock())
 
-        result = await gateway_run_agents("test", "task-a\ntask-b")
+        result = await gateway_run_agents("test", "task-alpha-001\ntask-beta-001")
 
         assert result["ok"] is True
         assert [item["task_id"] for item in result["result"]["items"]] == [
-            "task-a",
-            "task-b",
+            "task-alpha-001",
+            "task-beta-001",
         ]
         fleet.reconcile.assert_awaited_once()
         assert fleet.reconcile.await_args.kwargs["recovery_boundary"] is None
@@ -1547,10 +1547,10 @@ class TestGatewayRunAgents:
         )
         monkeypatch.setattr(server_mod, "client", MagicMock())
 
-        result = await gateway_run_agents("test", "task-a\ntask-b")
+        result = await gateway_run_agents("test", "task-alpha-001\ntask-beta-001")
 
         assert result["ok"] is True
-        assert started == {"task-a", "task-b"}
+        assert started == {"task-alpha-001", "task-beta-001"}
 
     @pytest.mark.asyncio
     async def test_batch_isolates_one_submission_error(self, monkeypatch):
@@ -1561,7 +1561,7 @@ class TestGatewayRunAgents:
         fleet.reconcile = AsyncMock(return_value=0)
 
         async def submit(**kwargs):
-            if kwargs["task_id"] == "bad":
+            if kwargs["task_id"] == "bad-task-001":
                 raise RuntimeError("simulated admission failure")
             return {"task_id": kwargs["task_id"], "status": "running", "job_id": "job-ok"}
 
@@ -1576,11 +1576,11 @@ class TestGatewayRunAgents:
         )
         monkeypatch.setattr(server_mod, "client", MagicMock())
 
-        result = await gateway_run_agents("test", "good\nbad")
+        result = await gateway_run_agents("test", "good-task-001\nbad-task-001")
         items = result["result"]["items"]
 
         assert items[0]["status"] == "running"
-        assert items[1]["task_id"] == "bad"
+        assert items[1]["task_id"] == "bad-task-001"
         assert items[1]["status"] == "error"
 
     @pytest.mark.asyncio
@@ -1593,7 +1593,7 @@ class TestGatewayRunAgents:
             get_fleet,
         )
 
-        result = await gateway_run_agents("test", "same\nsame")
+        result = await gateway_run_agents("test", "same-task-001\nsame-task-001")
 
         assert result["ok"] is False
         assert result["error"]["code"] == "INVALID_INPUT"
@@ -1606,7 +1606,7 @@ class TestGatewayRunAgents:
 
         fleet = MagicMock()
         fleet.submit = AsyncMock(
-            return_value={"task_id": "single", "status": "running", "job_id": "job-single"}
+            return_value={"task_id": "single-task-001", "status": "running", "job_id": "job-single"}
         )
         observer = MagicMock()
 
@@ -1617,7 +1617,7 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_agent_router_terminal_observer", lambda: observer)
         monkeypatch.setattr(server_mod, "client", MagicMock())
 
-        result = await agent_adapter.gateway_run_agent("test", "single", async_submit=True)
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=True)
 
         assert result["ok"] is True
         kwargs = fleet.submit.await_args.kwargs
@@ -1637,7 +1637,7 @@ class TestGatewayRunAgents:
 
         fleet = MagicMock()
         fleet.submit = AsyncMock(
-            return_value={"task_id": "single", "status": "running", "job_id": "job-sync-single"}
+            return_value={"task_id": "single-task-001", "status": "running", "job_id": "job-sync-single"}
         )
         observer = MagicMock()
 
@@ -1648,13 +1648,13 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_agent_router_terminal_observer", lambda: observer)
         monkeypatch.setattr(server_mod, "client", MagicMock())
 
-        result = await agent_adapter.gateway_run_agent("test", "single", async_submit=False)
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=False)
 
         assert result["ok"] is True
         assert fleet.submit.await_count == 1
         kwargs = fleet.submit.await_args.kwargs
         assert kwargs["project"] == "test"
-        assert kwargs["task_id"] == "single"
+        assert kwargs["task_id"] == "single-task-001"
         assert kwargs["sweep_before_submit"] is True
         assert kwargs["terminal_observer"] is observer
         assert kwargs["observe_submitted_job"] is False
@@ -1669,7 +1669,7 @@ class TestGatewayRunAgents:
 
         monkeypatch.delenv("MCP_OPENCODE_FLEET_ADMISSION_ENABLED", raising=False)
         project_run = MagicMock(
-            return_value={"task_id": "single", "status": "running", "job_id": "job-direct-open"}
+            return_value={"task_id": "single-task-001", "status": "running", "job_id": "job-direct-open"}
         )
 
         async def unexpected_fleet():
@@ -1683,7 +1683,7 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_server_agent_router", unexpected_router)
 
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=False
+            "test", "single-task-001", async_submit=False
         )
 
         assert result["ok"] is True
@@ -1703,7 +1703,7 @@ class TestGatewayRunAgents:
         monkeypatch.setenv("MCP_OPENCODE_FLEET_ADMISSION_ENABLED", "true")
         fleet = MagicMock()
         fleet.submit = AsyncMock(
-            return_value={"task_id": "single", "status": "running", "job_id": "job-sync-open"}
+            return_value={"task_id": "single-task-001", "status": "running", "job_id": "job-sync-open"}
         )
 
         async def get_fleet():
@@ -1712,13 +1712,13 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "get_fleet_runtime", get_fleet)
 
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=False
+            "test", "single-task-001", async_submit=False
         )
 
         assert result["ok"] is True
         assert fleet.submit.await_count == 1
         assert fleet.submit.await_args.kwargs["project"] == "test"
-        assert fleet.submit.await_args.kwargs["task_id"] == "single"
+        assert fleet.submit.await_args.kwargs["task_id"] == "single-task-001"
         assert callable(fleet.submit.await_args.kwargs["submit_sync"])
 
     @pytest.mark.asyncio
@@ -1733,7 +1733,7 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", fail_submission)
 
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=False
+            "test", "single-task-001", async_submit=False
         )
 
         assert result["ok"] is False
@@ -1747,7 +1747,7 @@ class TestGatewayRunAgents:
         import examples.mcp_server.mcp_infra.adapters.agent as agent_adapter
 
         raw = {
-            "task_id": "single",
+            "task_id": "single-task-001",
             "status": "error",
             "error": "managed execution rejected the task before submission",
             "job_id": None,
@@ -1760,7 +1760,7 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", fail_submission)
 
         result = await agent_adapter.gateway_run_agent(
-            "test", "single", async_submit=True
+            "test", "single-task-001", async_submit=True
         )
 
         assert result["ok"] is False
@@ -1777,7 +1777,7 @@ class TestGatewayRunAgents:
         import examples.mcp_server.mcp_infra.adapters.agent as agent_adapter
 
         raw = {
-            "task_id": "single",
+            "task_id": "single-task-001",
             "status": "error",
             "kind": "durable-state-error",
             "error": "durable attempt state is not trustworthy",
@@ -1791,7 +1791,7 @@ class TestGatewayRunAgents:
         monkeypatch.setattr(agent_adapter, "_project_run_opencode", fail_submission)
 
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=False
+            "test", "single-task-001", async_submit=False
         )
 
         assert result["ok"] is False
@@ -1810,7 +1810,7 @@ class TestGatewayRunAgents:
     ):
         import examples.mcp_server.mcp_infra.adapters.agent as agent_adapter
 
-        raw = {"task_id": "single", "status": status, "job_id": "job-1"}
+        raw = {"task_id": "single-task-001", "status": status, "job_id": "job-1"}
         result = agent_adapter._normalize_single_agent_submission("run_agent", raw)
 
         assert result is raw
@@ -1911,31 +1911,31 @@ class TestGatewayArchiveAgentTaskScriptTransport:
     "raw",
     [
         {
-            "task_id": "single", "status": "blocked", "job_id": None,
+            "task_id": "single-task-001", "status": "blocked", "job_id": None,
             "error": "Fleet worker pool is at capacity",
             "error_code": "FLEET_CAPACITY_EXHAUSTED",
             "retryable": True, "retry_after_seconds": 12,
             "fleet": {"available": 0},
         },
         {
-            "task_id": "single", "status": "not-accepted",
+            "task_id": "single-task-001", "status": "not-accepted",
             "job_id": None, "attempt_id": "attempt-1",
             "retryable": True,
             "error": "no accepted submission was proven",
         },
         {
-            "task_id": "single", "status": "blocked",
+            "task_id": "single-task-001", "status": "blocked",
             "job_id": "old-job", "error": "task already terminal",
             "retryable": True,
             "fleet": {"terminal": True, "job_id": "old-job"},
         },
         {
-            "task_id": "single", "status": "rate-limited",
+            "task_id": "single-task-001", "status": "rate-limited",
             "job_id": None, "retry_after_seconds": 32,
             "error": "backend admission denied",
         },
         {
-            "task_id": "single", "status": "not-accepted",
+            "task_id": "single-task-001", "status": "not-accepted",
             "job_id": "previous-job", "retryable": True,
             "error": "inconsistent non-accepted receipt",
         },
@@ -1951,7 +1951,7 @@ async def test_single_agent_nonaccepted_contract_is_outer_failure(monkeypatch, r
         return dict(raw)
 
     monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
-    result = await agent_adapter.gateway_run_agent("test", "single", async_submit=True)
+    result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=True)
 
     assert result["ok"] is False, result
     assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"
@@ -1968,7 +1968,7 @@ async def test_single_agent_unknown_unbound_is_not_treated_as_submitted(monkeypa
 
     monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "handoff")
 
-    raw = {"task_id": "single", "status": status, "job_id": None,
+    raw = {"task_id": "single-task-001", "status": status, "job_id": None,
            "attempt_id": "claim-1", "retryable": True,
            "error": "admission state indeterminate"}
 
@@ -1976,7 +1976,7 @@ async def test_single_agent_unknown_unbound_is_not_treated_as_submitted(monkeypa
         return dict(raw)
 
     monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
-    result = await agent_adapter.gateway_run_agent("test", "single", async_submit=True)
+    result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=True)
     assert result["ok"] is False
     assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"
     assert result["error"]["retryable"] is False
@@ -1991,14 +1991,14 @@ async def test_known_job_uncertain_result_preserves_submission_receipt(monkeypat
 
     monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "handoff")
 
-    raw = {"task_id": "single", "status": "needs-review",
+    raw = {"task_id": "single-task-001", "status": "needs-review",
            "job_id": "accepted-job", "attempt_id": "claim-1"}
 
     async def submit(**_kwargs):
         return dict(raw)
 
     monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
-    result = await agent_adapter.gateway_run_agent("test", "single", async_submit=True)
+    result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=True)
     assert result["ok"] is True
     assert result["result"]["job_id"] == "accepted-job"
     assert result["result"]["status"] == "needs-review"
@@ -2011,12 +2011,12 @@ async def test_direct_opencode_not_accepted_result_is_outer_failure(monkeypatch)
 
     monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "handoff")
 
-    raw = {"task_id": "single", "status": "not-accepted",
+    raw = {"task_id": "single-task-001", "status": "not-accepted",
            "job_id": None, "error": "async submit did not produce job",
            "retryable": True}
     monkeypatch.delenv("MCP_OPENCODE_FLEET_ADMISSION_ENABLED", raising=False)
     monkeypatch.setattr(agent_adapter, "_project_run_opencode", lambda *_a, **_k: dict(raw))
-    result = await agent_adapter.gateway_run_opencode("test", "single", async_submit=True)
+    result = await agent_adapter.gateway_run_opencode("test", "single-task-001", async_submit=True)
     assert result["ok"] is False
     assert result["error"]["code"] == "AGENT_SUBMISSION_FAILED"
     assert result["result"] == raw
@@ -2028,23 +2028,23 @@ async def test_direct_opencode_not_accepted_result_is_outer_failure(monkeypatch)
     "tool,raw",
     [
         ("run_agent", {
-            "task_id": "single", "status": "blocked", "job_id": None,
+            "task_id": "single-task-001", "status": "blocked", "job_id": None,
             "error": "fleet pool at capacity", "retryable": True,
         }),
         ("run_agent", {
-            "task_id": "single", "status": "blocked", "job_id": "previous-job",
+            "task_id": "single-task-001", "status": "blocked", "job_id": "previous-job",
             "error": "terminal replay blocked", "retryable": True,
         }),
         ("run_agent", {
-            "task_id": "single", "status": "needs-review", "job_id": None,
+            "task_id": "single-task-001", "status": "needs-review", "job_id": None,
             "attempt_id": "attempt-42", "retryable": True,
         }),
         ("run_agent", {
-            "task_id": "single", "status": "error", "job_id": "old-job",
+            "task_id": "single-task-001", "status": "error", "job_id": "old-job",
             "error": "pre-submit validation failure",
         }),
         ("run_opencode", {
-            "task_id": "single", "status": "not-accepted", "job_id": None,
+            "task_id": "single-task-001", "status": "not-accepted", "job_id": None,
             "error": "executor admission denied", "retryable": True,
         }),
     ],
@@ -2070,7 +2070,7 @@ async def test_canonical_success_contradicting_inner_submission_is_rejected(
 
         monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
         result = await agent_adapter.gateway_run_agent(
-            "test", "single", async_submit=True
+            "test", "single-task-001", async_submit=True
         )
     else:
         monkeypatch.delenv("MCP_OPENCODE_FLEET_ADMISSION_ENABLED", raising=False)
@@ -2079,7 +2079,7 @@ async def test_canonical_success_contradicting_inner_submission_is_rejected(
             lambda *_args, **_kwargs: wrapped,
         )
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=True
+            "test", "single-task-001", async_submit=True
         )
 
     assert result["ok"] is False, result
@@ -2105,7 +2105,7 @@ async def test_canonical_success_with_evidenced_job_is_left_intact(
     import examples.mcp_server.mcp_infra.adapters.agent as agent_adapter
 
     monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "handoff")
-    raw = {"task_id": "single", "status": status, "job_id": job_id}
+    raw = {"task_id": "single-task-001", "status": status, "job_id": job_id}
     if exit_code is not None:
         raw["exit_code"] = exit_code
     wrapped = {
@@ -2121,7 +2121,7 @@ async def test_canonical_success_with_evidenced_job_is_left_intact(
 
     monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
     result = await agent_adapter.gateway_run_agent(
-        "test", "single", async_submit=True
+        "test", "single-task-001", async_submit=True
     )
     assert result is wrapped
     assert result["meta"]["idempotency"] == "original"
@@ -2137,7 +2137,7 @@ async def test_canonical_success_with_nonzero_terminal_exit_is_an_error(
 
     monkeypatch.setenv("MCP_GATEWAY_WRITE_MODE", "handoff")
     raw = {
-        "task_id": "single", "status": "blocked",
+        "task_id": "single-task-001", "status": "blocked",
         "job_id": "terminal-job", "exit_code": 1,
         "retryable": True,
     }
@@ -2150,7 +2150,7 @@ async def test_canonical_success_with_nonzero_terminal_exit_is_an_error(
             return wrapped
 
         monkeypatch.setattr(agent_adapter, "_submit_agent_with_fleet", submit)
-        result = await agent_adapter.gateway_run_agent("test", "single", async_submit=True)
+        result = await agent_adapter.gateway_run_agent("test", "single-task-001", async_submit=True)
     else:
         monkeypatch.delenv("MCP_OPENCODE_FLEET_ADMISSION_ENABLED", raising=False)
         monkeypatch.setattr(
@@ -2158,7 +2158,7 @@ async def test_canonical_success_with_nonzero_terminal_exit_is_an_error(
             lambda *_args, **_kwargs: wrapped,
         )
         result = await agent_adapter.gateway_run_opencode(
-            "test", "single", async_submit=True
+            "test", "single-task-001", async_submit=True
         )
     assert result["ok"] is False, result
     assert result["error"]["code"] == "TOOL_EXECUTION_FAILED"

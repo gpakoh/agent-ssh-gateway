@@ -16,12 +16,14 @@ from tool_results import tool_error, tool_success
 from app.coordination_close import CloseRefused, close_thread
 from examples.mcp_server.coordination import (
     CoordinationOutcomeUnknown,
+    _text,
     board_from_threads,
     create_thread,
     list_threads_preview,
     open_thread,
     preview_thread_state,
     resolve_coordination_repo,
+    validate_key,
     validate_project,
     write_event,
 )
@@ -61,6 +63,49 @@ def _fail(tool: str, exc: Exception) -> dict[str, Any]:
             retryable=False, source="gitea",
         )
     return remote._remote_api_error(tool, "gitea", exc)
+
+
+def _invalid(tool: str, field: str, message: str) -> dict[str, Any]:
+    """Typed INVALID_INPUT for pure pre-validation, before registry/token/HTTP."""
+    return tool_error(
+        tool=tool, code="INVALID_INPUT", message=message,
+        retryable=False, details={"field": field}, source="gitea",
+    )
+
+
+def _validate_coord_project(
+    tool: str, project: Any, *, field: str = "project"
+) -> dict[str, Any] | None:
+    try:
+        validate_project(project)
+    except ValueError:
+        return _invalid(tool, field, f"{field} must be a registered repository name")
+    return None
+
+
+def _validate_coord_positive_int(tool: str, field: str, value: Any) -> dict[str, Any] | None:
+    if type(value) is not int or value < 1:
+        return _invalid(tool, field, f"{field} must be a positive integer")
+    return None
+
+
+def _validate_coord_text(tool: str, field: str, value: Any, *, limit: int) -> dict[str, Any] | None:
+    try:
+        _text(value, name=field, limit=limit)
+    except ValueError:
+        return _invalid(tool, field, f"{field} must contain 1..{limit} characters without NUL")
+    return None
+
+
+def _validate_coord_request_key(tool: str, request_key: Any) -> dict[str, Any] | None:
+    try:
+        validate_key(request_key)
+    except ValueError:
+        return _invalid(
+            tool, "request_key",
+            "request_key must be 8..100 lowercase alphanumeric/._- characters",
+        )
+    return None
 
 
 async def _connection(tool: str, project: str, *, write: bool) -> tuple[str, str]:
@@ -474,6 +519,14 @@ async def coord_open(
 ) -> dict[str, Any]:
     """Read recent evidence, older pages, or start a sequential review with history_cursor='review'."""
     tool = "coord_open"
+    # Pure schema checks before registry/token/client work; the cursor
+    # shape itself is re-checked by open_thread after the client is built.
+    if invalid := _validate_coord_project(tool, project):
+        return invalid
+    if invalid := _validate_coord_positive_int(tool, "issue_number", issue_number):
+        return invalid
+    if history_cursor is not None and not isinstance(history_cursor, str):
+        return _invalid(tool, "history_cursor", "history_cursor must be a string or null")
     try:
         owner, repo = await _connection(tool, project, write=False)
         review_key = None
@@ -499,6 +552,18 @@ async def coord_create(
 ) -> dict[str, Any]:
     """Address an issue to a registered project's inbox; request_key is reusable."""
     tool = "coord_create"
+    # Pure schema checks before registry/token/client work; create_thread
+    # re-validates the same bounds after the client is built.
+    if invalid := _validate_coord_project(tool, source_project, field="source_project"):
+        return invalid
+    if invalid := _validate_coord_project(tool, target_project, field="target_project"):
+        return invalid
+    if invalid := _validate_coord_text(tool, "title", title, limit=160):
+        return invalid
+    if invalid := _validate_coord_text(tool, "body", message, limit=6000):
+        return invalid
+    if invalid := _validate_coord_request_key(tool, request_key):
+        return invalid
     try:
         source = validate_project(source_project)
         _registered(source)  # Registration check; issue marker keeps project_id, not repo slug.
@@ -527,6 +592,16 @@ async def _mutate(
     tool: str, project: str, issue_number: int, message: str,
     request_key: str, state: str
 ) -> dict[str, Any]:
+    # Pure schema checks before registry/token/client work; write_event
+    # re-validates the same bounds after the client is built.
+    if invalid := _validate_coord_project(tool, project):
+        return invalid
+    if invalid := _validate_coord_positive_int(tool, "issue_number", issue_number):
+        return invalid
+    if invalid := _validate_coord_text(tool, "message", message, limit=6000):
+        return invalid
+    if invalid := _validate_coord_request_key(tool, request_key):
+        return invalid
     try:
         owner, repo = await _connection(tool, project, write=True)
         async with server_attr("GiteaClient")(os.environ["GITEA_TOKEN"]) as client:
@@ -587,6 +662,27 @@ async def coord_close(
     in the HTTP window. Unknown outcomes require read-only reconciliation.
     """
     tool = "coord_close"
+    # Pure schema checks before registry/token/client work; close_thread
+    # re-validates the same bounds after the client is built.
+    if invalid := _validate_coord_project(tool, project):
+        return invalid
+    if invalid := _validate_coord_positive_int(tool, "issue_number", issue_number):
+        return invalid
+    if invalid := _validate_coord_positive_int(tool, "resolution_event_id", resolution_event_id):
+        return invalid
+    if (
+        not isinstance(expected_state_sha256, str)
+        or len(expected_state_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in expected_state_sha256)
+    ):
+        return _invalid(
+            tool, "expected_state_sha256",
+            "expected_state_sha256 must be a 64-character lowercase SHA-256",
+        )
+    if invalid := _validate_coord_request_key(tool, request_key):
+        return invalid
+    if invalid := _validate_coord_text(tool, "reason", reason, limit=500):
+        return invalid
 
     def audit(phase: str, why: str, metadata: dict[str, Any]) -> None:
         from examples.mcp_server.mcp_audit import McpAuditEvent

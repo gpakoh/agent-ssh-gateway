@@ -629,6 +629,10 @@ async def docker_network_ls(name: str | None = None, limit: int = 50) -> dict[st
 
 async def docker_network_inspect(name: str) -> dict[str, Any]:
     """Inspect exact network ID and attachment IDs without IPs/host paths."""
+    # Pure type/emptiness pre-validation before client construction; the
+    # regex/ID shape check still lives in the client (as before).
+    if invalid := _validate_non_empty_str("docker_network_inspect", name, "name"):
+        return invalid
     try:
         client = _docker_client()
         data = await client.network_inspect(name)
@@ -649,6 +653,10 @@ async def docker_inspect(name: str) -> dict[str, Any]:
     """Inspect a container by name or ID. Returns structured metadata
     reduced to a strict allowlist (host paths, PID, IPs, network/endpoint
     IDs and compose working dirs are dropped)."""
+    # Pure type/emptiness pre-validation before client construction; the
+    # regex shape check still lives in the client (as before).
+    if invalid := _validate_non_empty_str("docker_inspect", name, "name"):
+        return invalid
     client = _docker_client()
     try:
         data = await client.inspect(name, max_lines=500)
@@ -688,8 +696,15 @@ async def docker_site_audit_crm_ingress_readiness() -> dict[str, Any]:
 
 async def docker_logs(container: str, tail: int = 200) -> dict[str, Any]:
     """Fetch logs from a running container. tail: number of recent lines (1-1000, default 200)."""
+    # Validate container/tail before client construction; the client used
+    # to silently clamp tail and only then regex-check the container.
+    if invalid := _validate_non_empty_str("docker_logs", container, "container"):
+        return invalid
+    if type(tail) is not int or not 1 <= tail <= 1000:
+        return _docker_invalid_input(
+            "docker_logs", "tail", "integer from 1 to 1000", min_value=1, max_value=1000
+        )
     try:
-        validate_pagination(tail, "tail", max_value=1000)
         result = await _docker_client().logs(container, tail=tail)
     except ValueError as exc:
         return tool_error(tool="docker_logs", code="INVALID_INPUT", message=str(exc), source="docker")
@@ -7563,6 +7578,15 @@ async def docker_run(
 
 async def docker_rmi(images: list[str]) -> dict[str, Any]:
     """Remove one or more Docker images (1-5). ADMIN: requires mcp:docker:admin scope + confirmation."""
+    # Pure shape pre-validation before client construction: a non-list
+    # argument previously reached len()/iteration on the client path.
+    if not isinstance(images, list):
+        return tool_error(
+            tool="docker_rmi",
+            code="DOCKER_RMI_INVALID_REFERENCE",
+            message="docker_rmi accepts 1-5 images.",
+            source="docker",
+        )
     dc = _docker_client()
     if not images or len(images) > 5:
         return tool_error(
@@ -7606,6 +7630,15 @@ async def docker_rmi(images: list[str]) -> dict[str, Any]:
 
 async def docker_volume_rm(volumes: list[str]) -> dict[str, Any]:
     """Remove one or more Docker volumes (1-5). ADMIN: requires mcp:docker:admin scope + confirmation."""
+    # Pure shape pre-validation before client construction: a non-list
+    # argument previously reached len()/iteration on the client path.
+    if not isinstance(volumes, list):
+        return tool_error(
+            tool="docker_volume_rm",
+            code="DOCKER_VOLUME_RM_INVALID_NAME",
+            message="docker_volume_rm accepts 1-5 volumes.",
+            source="docker",
+        )
     dc = _docker_client()
     if not volumes or len(volumes) > 5:
         return tool_error(

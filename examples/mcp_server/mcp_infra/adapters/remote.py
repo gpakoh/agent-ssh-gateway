@@ -9880,8 +9880,89 @@ async def _gitea_push_verified_commit_impl(
     )
 
 
+def _github_read_repo_identity_error(
+    tool: str, owner: Any, repo: Any
+) -> dict[str, Any] | None:
+    """Fail closed at the GitHub read boundary before token/client/HTTP work."""
+    for field, value in (("owner", owner), ("repo", repo)):
+        valid = (
+            isinstance(value, str)
+            and value == value.strip()
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        )
+        if valid:
+            try:
+                validate_repo_owner_or_name(value, label=field)
+            except ValueError:
+                valid = False
+        if not valid:
+            return tool_error(
+                tool=tool,
+                code="INVALID_INPUT",
+                message=f"{field} must be a safe GitHub repository identifier",
+                retryable=False,
+                details={"field": field},
+                source="github",
+            )
+    return None
+
+
+def _github_read_pagination_error(
+    tool: str, value: Any, *, max_value: int = 50
+) -> dict[str, Any] | None:
+    """Reject malformed GitHub pagination before token/client/HTTP work.
+
+    GitHubClient clamps per_page to MAX_PER_PAGE (50); reject above it here
+    instead of silently misreporting a clipped page as complete.
+    """
+    try:
+        gitea_client._validate_positive_int(value, "per_page")
+        validate_pagination(value, "per_page", max_value=max_value)
+    except ValueError as exc:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message=str(exc),
+            retryable=False,
+            details={"field": "per_page", "min_value": 1, "max_value": max_value},
+            source="github",
+        )
+    return None
+
+
+def _github_read_positive_int_error(
+    tool: str, field: str, value: Any
+) -> dict[str, Any] | None:
+    try:
+        gitea_client._validate_positive_int(value, field)
+    except ValueError as exc:
+        return tool_error(
+            tool=tool, code="INVALID_INPUT", message=str(exc),
+            retryable=False, details={"field": field, "min_value": 1}, source="github",
+        )
+    return None
+
+
+def _github_read_state_error(
+    tool: str, state: Any
+) -> dict[str, Any] | None:
+    if not isinstance(state, str) or state not in _GITEA_ISSUE_STATE_FILTERS:
+        return tool_error(
+            tool=tool,
+            code="INVALID_INPUT",
+            message=f"state must be one of: {', '.join(sorted(_GITEA_ISSUE_STATE_FILTERS))}",
+            retryable=False,
+            details={
+                "field": "state",
+                "allowed_values": sorted(_GITEA_ISSUE_STATE_FILTERS),
+            },
+            source="github",
+        )
+    return None
+
+
 async def github_get_repo(owner: str, repo: str) -> dict[str, Any]:
     """Get GitHub repository metadata (login, visibility, default branch, permissions, counters, topics)."""
+    if error := _github_read_repo_identity_error("github_get_repo", owner, repo):
+        return error
     # Token is optional: GitHubClient falls back to unauthenticated
     # public reads when it is absent or rejected with 401 (#1060).
     token = os.environ.get("GITHUB_TOKEN") or None
@@ -9895,9 +9976,12 @@ async def github_get_repo(owner: str, repo: str) -> dict[str, Any]:
 
 async def github_list_branches(owner: str, repo: str, per_page: int = 30) -> dict[str, Any]:
     """List branches in a GitHub repository."""
+    if error := _github_read_repo_identity_error("github_list_branches", owner, repo):
+        return error
+    if invalid := _github_read_pagination_error("github_list_branches", per_page):
+        return invalid
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
-        validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
             raw = await client.list_branches(owner, repo, per_page=per_page)
             data = normalize_list_response(
@@ -9913,9 +9997,26 @@ async def github_list_commits(
     owner: str, repo: str, sha: str | None = None, per_page: int = 30
 ) -> dict[str, Any]:
     """List commits in a GitHub repository."""
+    if error := _github_read_repo_identity_error("github_list_commits", owner, repo):
+        return error
+    if invalid := _github_read_pagination_error("github_list_commits", per_page):
+        return invalid
+    if sha is not None:
+        valid = isinstance(sha, str) and 0 < len(sha) <= 255 and sha == sha.strip()
+        if valid:
+            try:
+                valid = gitea_client._validate_branch_name(sha, "commit") == sha
+            except ValueError:
+                valid = False
+        if not valid:
+            return tool_error(
+                tool="github_list_commits", code="INVALID_INPUT",
+                message="sha must be a bounded Git branch, tag or commit SHA",
+                retryable=False, details={"field": "sha", "max_length": 255},
+                source="github",
+            )
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
-        validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
             raw = await client.list_commits(owner, repo, sha=sha, per_page=per_page)
             data = normalize_list_response(
@@ -9932,6 +10033,36 @@ async def github_get_file(
 ) -> dict[str, Any]:
     """Get a file or directory from a GitHub repository. Omit path (or
     pass "") to list the repository root."""
+    if error := _github_read_repo_identity_error("github_get_file", owner, repo):
+        return error
+    if not isinstance(path, str):
+        return tool_error(
+            tool="github_get_file", code="INVALID_INPUT",
+            message="path must be a string", retryable=False,
+            details={"field": "path"}, source="github",
+        )
+    if path:
+        try:
+            validate_repo_path(path)
+        except ValueError as exc:
+            return tool_error(
+                tool="github_get_file", code="INVALID_INPUT", message=str(exc),
+                retryable=False, details={"field": "path"}, source="github",
+            )
+    if branch is not None:
+        valid = isinstance(branch, str) and 0 < len(branch) <= 255 and branch == branch.strip()
+        if valid:
+            try:
+                valid = gitea_client._validate_branch_name(branch, "branch") == branch
+            except ValueError:
+                valid = False
+        if not valid:
+            return tool_error(
+                tool="github_get_file", code="INVALID_INPUT",
+                message="branch must be a bounded Git branch name",
+                retryable=False, details={"field": "branch", "max_length": 255},
+                source="github",
+            )
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
@@ -9945,9 +10076,14 @@ async def github_list_issues(
     owner: str, repo: str, state: str = "open", per_page: int = 30
 ) -> dict[str, Any]:
     """List issues in a GitHub repository. State: open, closed, all."""
+    if error := _github_read_repo_identity_error("github_list_issues", owner, repo):
+        return error
+    if invalid := _github_read_state_error("github_list_issues", state):
+        return invalid
+    if invalid := _github_read_pagination_error("github_list_issues", per_page):
+        return invalid
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
-        validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
             raw = await client.list_issues(owner, repo, state=state, per_page=per_page)
             data = normalize_list_response(
@@ -9961,6 +10097,10 @@ async def github_list_issues(
 
 async def github_get_issue(owner: str, repo: str, issue_number: int) -> dict[str, Any]:
     """Get details of a specific GitHub issue by number."""
+    if error := _github_read_repo_identity_error("github_get_issue", owner, repo):
+        return error
+    if invalid := _github_read_positive_int_error("github_get_issue", "issue_number", issue_number):
+        return invalid
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
@@ -9975,9 +10115,14 @@ async def github_list_pull_requests(
     owner: str, repo: str, state: str = "open", per_page: int = 30
 ) -> dict[str, Any]:
     """List pull requests in a GitHub repository. State: open, closed, all."""
+    if error := _github_read_repo_identity_error("github_list_pull_requests", owner, repo):
+        return error
+    if invalid := _github_read_state_error("github_list_pull_requests", state):
+        return invalid
+    if invalid := _github_read_pagination_error("github_list_pull_requests", per_page):
+        return invalid
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
-        validate_pagination(per_page, "per_page")
         async with _server_github_client()(token) as client:
             raw = await client.list_pull_requests(owner, repo, state=state, per_page=per_page)
             data = normalize_list_response(
@@ -9991,6 +10136,10 @@ async def github_list_pull_requests(
 
 async def github_get_pull_request(owner: str, repo: str, pull_number: int) -> dict[str, Any]:
     """Get details of a specific GitHub pull request by number."""
+    if error := _github_read_repo_identity_error("github_get_pull_request", owner, repo):
+        return error
+    if invalid := _github_read_positive_int_error("github_get_pull_request", "pull_number", pull_number):
+        return invalid
     token = os.environ.get("GITHUB_TOKEN") or None
     try:
         async with _server_github_client()(token) as client:
