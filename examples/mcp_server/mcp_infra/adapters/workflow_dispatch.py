@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +14,106 @@ import httpx
 from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 from tool_results import tool_error, tool_success
 
-from app.gitea_workflow_dispatch import DispatchRefused, dispatch_status, dispatch_workflow
+from app.gitea_workflow_dispatch import (
+    KEY,
+    NAME,
+    SHA,
+    DispatchRefused,
+    dispatch_status,
+    dispatch_workflow,
+)
 from examples.mcp_server.mcp_infra.tool_registry import register_tool
+
+_WORKFLOW = re.compile(
+    r"(?:\.gitea|\.github)/workflows/[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml\Z"
+)
+
+
+def _invalid(tool: str, field: str, expected: str) -> dict[str, Any]:
+    """Typed INVALID_INPUT for pure pre-validation, before registry/token I/O."""
+    return tool_error(
+        tool=tool,
+        code="INVALID_INPUT",
+        message="Invalid workflow dispatch argument",
+        details={"field": field, "expected": expected},
+        retryable=False,
+        source="gitea",
+    )
+
+
+def _validate_target(tool: str, owner: Any, repo: Any, workflow: Any, ref: Any) -> dict[str, Any] | None:
+    if not all(isinstance(x, str) and NAME.fullmatch(x) for x in (owner, repo)):
+        return _invalid(tool, "owner", "repository owner name") if not (
+            isinstance(owner, str) and NAME.fullmatch(owner)
+        ) else _invalid(tool, "repo", "repository name")
+    if not isinstance(workflow, str) or not _WORKFLOW.fullmatch(workflow) or ".." in workflow:
+        return _invalid(tool, "workflow_path", "one repository workflow YAML path")
+    if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+        return _invalid(tool, "ref", "explicit refs/heads/<branch>")
+    branch = ref.removeprefix("refs/heads/")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
+        or any(x in branch for x in ("..", "//"))
+        or branch.endswith(("/", ".", ".lock"))
+    ):
+        return _invalid(tool, "ref", "explicit refs/heads/<branch>")
+    return None
+
+
+def _validate_inputs(tool: str, inputs: Any) -> dict[str, Any] | None:
+    if not isinstance(inputs, dict) or len(inputs) > 25:
+        return _invalid(tool, "inputs", "up to 25 scalar entries")
+    for name, value in inputs.items():
+        if not isinstance(name, str) or not name:
+            return _invalid(tool, "inputs", "non-empty string input names")
+        if isinstance(value, bool) or type(value) in (str, int):
+            continue
+        if type(value) is float and math.isfinite(value):
+            continue
+        return _invalid(tool, "inputs", "finite JSON scalar input values")
+    try:
+        json.dumps(inputs, allow_nan=False)
+    except (TypeError, ValueError):
+        return _invalid(tool, "inputs", "finite JSON scalar input values")
+    return None
+
+
+def _validate_dispatch(
+    tool: str, *, owner: Any, repo: Any, workflow_path: Any, ref: Any,
+    expected_ref_sha: Any, inputs: Any, operation_key: Any, reason: Any,
+    dry_run: Any,
+) -> dict[str, Any] | None:
+    if invalid := _validate_target(tool, owner, repo, workflow_path, ref):
+        return invalid
+    if not isinstance(expected_ref_sha, str) or not SHA.fullmatch(expected_ref_sha):
+        return _invalid(tool, "expected_ref_sha", "40-character lowercase hex SHA")
+    if not isinstance(operation_key, str) or not KEY.fullmatch(operation_key):
+        return _invalid(
+            tool, "operation_key",
+            "8..128 characters: letter or digit, then letters, digits, _ . : -",
+        )
+    if invalid := _validate_inputs(tool, inputs):
+        return invalid
+    if not isinstance(reason, str) or not 20 <= len(reason) <= 500:
+        return _invalid(tool, "reason", "string of 20..500 characters")
+    if type(dry_run) is not bool:
+        return _invalid(tool, "dry_run", "boolean")
+    return None
+
+
+def _validate_status(
+    tool: str, *, owner: Any, repo: Any, operation_key: Any
+) -> dict[str, Any] | None:
+    if not all(isinstance(x, str) and NAME.fullmatch(x) for x in (owner, repo)):
+        return _invalid(tool, "owner", "repository owner name") if not (
+            isinstance(owner, str) and NAME.fullmatch(owner)
+        ) else _invalid(tool, "repo", "repository name")
+    if not isinstance(operation_key, str) or not KEY.fullmatch(operation_key):
+        return _invalid(
+            tool, "operation_key",
+            "8..128 characters: letter or digit, then letters, digits, _ . : -",
+        )
+    return None
 
 
 def _context(owner: str, repo: str) -> tuple[Any, str, Path]:
@@ -109,6 +210,19 @@ async def gitea_dispatch_workflow(
     detect drift, but Gitea has no atomic expected-SHA dispatch primitive.
     """
     tool = "gitea_dispatch_workflow"
+    if invalid := _validate_dispatch(
+        tool,
+        owner=owner,
+        repo=repo,
+        workflow_path=workflow_path,
+        ref=ref,
+        expected_ref_sha=expected_ref_sha,
+        inputs=inputs,
+        operation_key=operation_key,
+        reason=reason,
+        dry_run=dry_run,
+    ):
+        return invalid
     try:
         client, actor, journal = _context(owner, repo)
         async with client:
@@ -141,6 +255,8 @@ async def gitea_workflow_dispatch_status(
     response. not_found applies to this configured persistent journal only.
     """
     tool = "gitea_workflow_dispatch_status"
+    if invalid := _validate_status(tool, owner=owner, repo=repo, operation_key=operation_key):
+        return invalid
     try:
         client, actor, journal = _context(owner, repo)
         async with client:

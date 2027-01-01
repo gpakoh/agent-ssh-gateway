@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any
@@ -16,18 +17,84 @@ from tool_results import tool_error, tool_success
 from app.coordination_close import CloseRefused, close_thread
 from examples.mcp_server.coordination import (
     CoordinationOutcomeUnknown,
+    _text,
     board_from_threads,
     create_thread,
     list_threads_preview,
     open_thread,
     preview_thread_state,
     resolve_coordination_repo,
+    validate_key,
     validate_project,
     write_event,
 )
 from examples.mcp_server.mcp_infra._server_ref import server_attr
 from examples.mcp_server.mcp_infra.adapters import remote
 from examples.mcp_server.mcp_infra.tool_registry import register_tool
+
+
+def _invalid(
+    tool: str, field: str, expected: str, **extra_details: Any
+) -> dict[str, Any]:
+    """Typed INVALID_INPUT for pure pre-validation, before registry/token I/O."""
+    return tool_error(
+        tool=tool,
+        code="INVALID_INPUT",
+        message="Invalid coordination argument",
+        details={"field": field, "expected": expected, **extra_details},
+        retryable=False,
+        source="gitea",
+    )
+
+
+def _validate_project_arg(tool: str, value: Any, field: str = "project") -> dict[str, Any] | None:
+    try:
+        validate_project(value)
+    except ValueError:
+        return _invalid(tool, field, "registered repository name")
+    return None
+
+
+def _validate_issue_number(tool: str, value: Any) -> dict[str, Any] | None:
+    if type(value) is not int or value < 1:
+        return _invalid(tool, "issue_number", "positive integer", min_value=1)
+    return None
+
+
+def _validate_text_arg(tool: str, value: Any, field: str, limit: int) -> dict[str, Any] | None:
+    try:
+        _text(value, name=field, limit=limit)
+    except ValueError:
+        return _invalid(
+            tool, field, f"non-empty string up to {limit} characters without NUL"
+        )
+    return None
+
+
+def _validate_key_arg(tool: str, value: Any) -> dict[str, Any] | None:
+    try:
+        validate_key(value)
+    except ValueError:
+        return _invalid(
+            tool, "request_key",
+            "8..100 lowercase alphanumeric/._- characters starting with a letter or digit",
+        )
+    return None
+
+
+def _validate_history_cursor(tool: str, value: Any) -> dict[str, Any] | None:
+    # Shape only; review-cursor signatures are still verified in open_thread.
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return _invalid(tool, "history_cursor", "history cursor string or null")
+    if value == "review":
+        return None
+    if re.fullmatch(r"review:[0-9a-f]{64}:[0-9]{1,3}:[0-9]{1,10}:[0-9a-f]{64}", value):
+        return None
+    if re.fullmatch(r"[0-9a-f]{64}:[0-9]{1,3}:[0-9]{1,10}", value):
+        return None
+    return _invalid(tool, "history_cursor", "history cursor string or null")
 
 
 def _owner() -> str:
@@ -356,19 +423,15 @@ async def coord_inbox(
 ) -> dict[str, Any]:
     """Show open/closed project threads and the latest verified coordination state."""
     tool = "coord_inbox"
-    if type(project) is not str or not project:
-        return tool_error(
-            tool=tool, code="INVALID_INPUT", message="project must be a non-empty string",
-            details={"field": "project", "expected": "non-empty string"},
-            retryable=False, source="gitea",
-        )
+    if invalid := _validate_project_arg(tool, project):
+        return invalid
+    if type(include_summary) is not bool:
+        return _invalid(tool, "include_summary", "boolean")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
+        return _invalid(tool, "limit", "integer from 1 to 30", min_value=1, max_value=30)
+    if type(offset) is not int or not 0 <= offset < 500:
+        return _invalid(tool, "offset", "integer from 0 to 499", min_value=0, max_value=499)
     try:
-        if type(include_summary) is not bool:
-            raise ValueError("include_summary must be a boolean")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
-            raise ValueError("limit must be an integer from 1 to 30")
-        if type(offset) is not int or not 0 <= offset < 500:
-            raise ValueError("offset must be an integer from 0 to 499")
         owner, repo = await _connection(tool, project, write=False)
         async with server_attr("GiteaClient")(os.environ["GITEA_TOKEN"]) as client:
             all_threads, scan_truncated = await list_threads_preview(client, owner, repo)
@@ -409,19 +472,15 @@ async def coord_board(
 ) -> dict[str, Any]:
     """Read the project's Gitea-backed Kanban columns without changing issues."""
     tool = "coord_board"
-    if type(project) is not str or not project:
-        return tool_error(
-            tool=tool, code="INVALID_INPUT", message="project must be a non-empty string",
-            details={"field": "project", "expected": "non-empty string"},
-            retryable=False, source="gitea",
-        )
+    if invalid := _validate_project_arg(tool, project):
+        return invalid
+    if type(include_summary) is not bool:
+        return _invalid(tool, "include_summary", "boolean")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
+        return _invalid(tool, "limit", "integer from 1 to 30", min_value=1, max_value=30)
+    if type(offset) is not int or not 0 <= offset < 500:
+        return _invalid(tool, "offset", "integer from 0 to 499", min_value=0, max_value=499)
     try:
-        if type(include_summary) is not bool:
-            raise ValueError("include_summary must be a boolean")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
-            raise ValueError("limit must be an integer from 1 to 30")
-        if type(offset) is not int or not 0 <= offset < 500:
-            raise ValueError("offset must be an integer from 0 to 499")
         owner, repo = await _connection(tool, project, write=False)
         async with server_attr("GiteaClient")(os.environ["GITEA_TOKEN"]) as client:
             all_threads, scan_truncated = await list_threads_preview(client, owner, repo)
@@ -474,6 +533,12 @@ async def coord_open(
 ) -> dict[str, Any]:
     """Read recent evidence, older pages, or start a sequential review with history_cursor='review'."""
     tool = "coord_open"
+    if invalid := _validate_project_arg(tool, project):
+        return invalid
+    if invalid := _validate_issue_number(tool, issue_number):
+        return invalid
+    if invalid := _validate_history_cursor(tool, history_cursor):
+        return invalid
     try:
         owner, repo = await _connection(tool, project, write=False)
         review_key = None
@@ -499,6 +564,16 @@ async def coord_create(
 ) -> dict[str, Any]:
     """Address an issue to a registered project's inbox; request_key is reusable."""
     tool = "coord_create"
+    if invalid := _validate_project_arg(tool, source_project, "source_project"):
+        return invalid
+    if invalid := _validate_project_arg(tool, target_project, "target_project"):
+        return invalid
+    if invalid := _validate_text_arg(tool, title, "title", 160):
+        return invalid
+    if invalid := _validate_text_arg(tool, message, "message", 6000):
+        return invalid
+    if invalid := _validate_key_arg(tool, request_key):
+        return invalid
     try:
         source = validate_project(source_project)
         _registered(source)  # Registration check; issue marker keeps project_id, not repo slug.
@@ -527,6 +602,14 @@ async def _mutate(
     tool: str, project: str, issue_number: int, message: str,
     request_key: str, state: str
 ) -> dict[str, Any]:
+    if invalid := _validate_project_arg(tool, project):
+        return invalid
+    if invalid := _validate_issue_number(tool, issue_number):
+        return invalid
+    if invalid := _validate_text_arg(tool, message, "message", 6000):
+        return invalid
+    if invalid := _validate_key_arg(tool, request_key):
+        return invalid
     try:
         owner, repo = await _connection(tool, project, write=True)
         async with server_attr("GiteaClient")(os.environ["GITEA_TOKEN"]) as client:
@@ -564,7 +647,10 @@ async def coord_update(
 ) -> dict[str, Any]:
     """Record accepted/waiting_review/resolved with verification evidence."""
     if state not in {"accepted", "waiting_review", "resolved"}:
-        return tool_error(tool="coord_update", code="INVALID_INPUT", message="invalid coordination transition", source="gitea")
+        return _invalid(
+            "coord_update", "state", "one of accepted, waiting_review, resolved",
+            allowed_values=["accepted", "waiting_review", "resolved"],
+        )
     return await _mutate("coord_update", project, issue_number, message, request_key, state)
 
 
@@ -587,6 +673,23 @@ async def coord_close(
     in the HTTP window. Unknown outcomes require read-only reconciliation.
     """
     tool = "coord_close"
+    if invalid := _validate_project_arg(tool, project):
+        return invalid
+    if invalid := _validate_issue_number(tool, issue_number):
+        return invalid
+    if type(resolution_event_id) is not int or resolution_event_id < 1:
+        return _invalid(tool, "resolution_event_id", "positive integer", min_value=1)
+    if (
+        not isinstance(expected_state_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_state_sha256) is None
+    ):
+        return _invalid(
+            tool, "expected_state_sha256", "64-character lowercase SHA-256"
+        )
+    if invalid := _validate_key_arg(tool, request_key):
+        return invalid
+    if invalid := _validate_text_arg(tool, reason, "reason", 500):
+        return invalid
 
     def audit(phase: str, why: str, metadata: dict[str, Any]) -> None:
         from examples.mcp_server.mcp_audit import McpAuditEvent
