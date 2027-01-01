@@ -29,6 +29,9 @@ from examples.mcp_server.mcp_infra.adapters import (  # noqa: E402
 )
 from examples.mcp_server.mcp_infra.adapters import docker as docker_adapter  # noqa: E402
 from examples.mcp_server.mcp_infra.adapters import postgres as postgres_adapter  # noqa: E402
+from examples.mcp_server.mcp_infra.adapters import (  # noqa: E402
+    workflow_dispatch as workflow_dispatch_adapter,
+)
 
 
 def _real_validators_client() -> MagicMock:
@@ -532,3 +535,577 @@ async def test_coord_readers_valid_project_reaches_connection(
     result = await getattr(coordination_adapter, tool_name)("agent-ssh-gateway")
     assert result["ok"] is False
     assert result["error"]["code"] == "DEPENDENCY_MISSING"
+
+
+# ── coordination pre-validation (#1312): coord_inbox / coord_board ─
+#
+# The two tests above already cover a non-string project. The block below
+# covers the remaining pre-validation added in c3e7a3a9: registered-name
+# shape, include_summary/limit/offset ranges, and the same checks on the
+# other coordination surfaces and on workflow dispatch. Every invalid case
+# patches _registered/_connection/server_attr (coordination) or _context
+# (workflow dispatch) with AssertionError sentinels, so a regression that
+# validates after registry/token/client access fails loudly instead of
+# silently returning INVALID_INPUT from the next layer.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_inbox", "coord_board"])
+@pytest.mark.parametrize(
+    "bad_project", ["", "   ", "bad project", "bad/project", "-leading", "x" * 101, 123, None]
+)
+async def test_coord_readers_bad_project_shape_before_registry(
+    tool_name: str, bad_project: object
+) -> None:
+    with (
+        patch.object(
+            coordination_adapter, "_registered", side_effect=AssertionError("registry lookup")
+        ),
+        patch.object(
+            coordination_adapter,
+            "_connection",
+            side_effect=AssertionError("connection built"),
+        ),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(bad_project)  # type: ignore[arg-type]
+    _assert_invalid(result, "project")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_inbox", "coord_board"])
+@pytest.mark.parametrize("bad_summary", [1, 0, "yes", None, 1.0])
+async def test_coord_readers_include_summary_must_be_bool_before_connection(
+    tool_name: str, bad_summary: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", include_summary=bad_summary  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "include_summary")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_inbox", "coord_board"])
+@pytest.mark.parametrize("bad_limit", [True, False, "10", 2.5, None, 0, -1, 31, 501])
+async def test_coord_readers_limit_range_before_connection(
+    tool_name: str, bad_limit: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", limit=bad_limit  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "limit")
+    assert result["error"]["details"]["min_value"] == 1
+    assert result["error"]["details"]["max_value"] == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_inbox", "coord_board"])
+@pytest.mark.parametrize("bad_offset", [True, "0", 1.5, None, -1, 500, 1000])
+async def test_coord_readers_offset_range_before_connection(
+    tool_name: str, bad_offset: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", offset=bad_offset  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "offset")
+    assert result["error"]["details"]["min_value"] == 0
+    assert result["error"]["details"]["max_value"] == 499
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_inbox", "coord_board"])
+async def test_coord_readers_boundary_limit_offset_reach_connection(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str
+) -> None:
+    connection = AsyncMock(side_effect=RuntimeError("GITEA_TOKEN is not configured"))
+    monkeypatch.setattr(coordination_adapter, "_connection", connection)
+    for kwargs in ({"limit": 1}, {"limit": 30}, {"offset": 0}, {"offset": 499}):
+        result = await getattr(coordination_adapter, tool_name)("agent-ssh-gateway", **kwargs)
+        assert result["ok"] is False, result
+        assert result["error"]["code"] == "DEPENDENCY_MISSING", result
+    assert connection.await_count == 4
+
+
+# ── coordination pre-validation: coord_open ────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_issue", [None, True, "1", 1.5, 0, -3, -1]
+)
+async def test_coord_open_issue_number_before_connection(bad_issue: object) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await coordination_adapter.coord_open(
+            "agent-ssh-gateway", bad_issue  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "issue_number")
+    assert result["error"]["details"]["min_value"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_cursor",
+    [
+        123,
+        True,
+        "",
+        "review:bad",
+        "review:" + "z" * 64 + ":1:1:" + "a" * 64,
+        "a" * 63 + ":1:1",
+        "a" * 64 + ":1",
+        "A" * 64 + ":1:1",
+    ],
+)
+async def test_coord_open_bad_history_cursor_before_connection(bad_cursor: object) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await coordination_adapter.coord_open(
+            "agent-ssh-gateway", 1, history_cursor=bad_cursor  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "history_cursor")
+
+
+@pytest.mark.asyncio
+async def test_coord_open_valid_history_cursors_reach_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        coordination_adapter,
+        "_connection",
+        AsyncMock(side_effect=RuntimeError("GITEA_TOKEN is not configured")),
+    )
+    for cursor in (
+        None,
+        "review",
+        "a" * 64 + ":1:1",
+        "review:" + "a" * 64 + ":12:1234567890:" + "b" * 64,
+    ):
+        result = await coordination_adapter.coord_open(
+            "agent-ssh-gateway", 1, history_cursor=cursor
+        )
+        assert result["ok"] is False, result
+        assert result["error"]["code"] == "DEPENDENCY_MISSING", result
+
+
+# ── coordination pre-validation: coord_create ──────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("source_project", "bad project"),
+        ("source_project", ""),
+        ("target_project", "bad/project"),
+        ("target_project", None),
+        ("title", ""),
+        ("title", "   "),
+        ("title", "x" * 161),
+        ("title", 123),
+        ("title", "a" + chr(0) + "b"),
+        ("message", ""),
+        ("message", "x" * 6001),
+        ("message", None),
+        ("request_key", "short"),
+        ("request_key", "UPPERCASE-KEY"),
+        ("request_key", "-leading-key"),
+        ("request_key", 123),
+    ],
+)
+async def test_coord_create_invalid_before_registry(
+    field: str, bad_value: object
+) -> None:
+    kwargs: dict[str, object] = {
+        "source_project": "agent-ssh-gateway",
+        "target_project": "agent-ssh-gateway",
+        "title": "Valid title",
+        "message": "Valid message",
+        "request_key": "valid-key-1",
+    }
+    kwargs[field] = bad_value
+    with (
+        patch.object(
+            coordination_adapter, "_registered", side_effect=AssertionError("registry lookup")
+        ),
+        patch.object(
+            coordination_adapter,
+            "_connection",
+            side_effect=AssertionError("connection built"),
+        ),
+    ):
+        result = await coordination_adapter.coord_create(**kwargs)  # type: ignore[arg-type]
+    _assert_invalid(result, field)
+
+
+@pytest.mark.asyncio
+async def test_coord_create_valid_inputs_reach_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        coordination_adapter,
+        "_registered",
+        lambda project: (_ for _ in ()).throw(RuntimeError("registry reached")),
+    )
+    result = await coordination_adapter.coord_create(
+        "agent-ssh-gateway", "agent-ssh-gateway", "t" * 160, "m" * 6000, "valid-key-1"
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] != "INVALID_INPUT", result
+
+
+# ── coordination pre-validation: _mutate via reply/accept/update ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_reply", "coord_accept"])
+@pytest.mark.parametrize(
+    "bad_issue", [None, True, "1", 0, -2]
+)
+async def test_coord_mutate_issue_number_before_connection(
+    tool_name: str, bad_issue: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", bad_issue, "Valid message", "valid-key-1"  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "issue_number")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_reply", "coord_accept"])
+@pytest.mark.parametrize("bad_message", ["", "   ", "x" * 6001, None, 123])
+async def test_coord_mutate_message_before_connection(
+    tool_name: str, bad_message: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", 1, bad_message, "valid-key-1"  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "message")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["coord_reply", "coord_accept"])
+@pytest.mark.parametrize("bad_key", ["short", "UPPERCASE-KEY", "-leading-key", None, 123])
+async def test_coord_mutate_request_key_before_connection(
+    tool_name: str, bad_key: object
+) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await getattr(coordination_adapter, tool_name)(
+            "agent-ssh-gateway", 1, "Valid message", bad_key  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "request_key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_state", ["message", "closed", "", None, 123])
+async def test_coord_update_bad_state_before_connection(bad_state: object) -> None:
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await coordination_adapter.coord_update(
+            "agent-ssh-gateway", 1, bad_state, "Valid message", "valid-key-1"  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, "state")
+    assert result["error"]["details"]["allowed_values"] == [
+        "accepted",
+        "waiting_review",
+        "resolved",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["accepted", "waiting_review", "resolved"])
+async def test_coord_update_valid_state_reaches_connection(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    monkeypatch.setattr(
+        coordination_adapter,
+        "_connection",
+        AsyncMock(side_effect=RuntimeError("GITEA_TOKEN is not configured")),
+    )
+    result = await coordination_adapter.coord_update(
+        "agent-ssh-gateway", 1, state, "Valid message", "valid-key-1"
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] == "DEPENDENCY_MISSING", result
+
+
+@pytest.mark.asyncio
+async def test_coord_reply_valid_inputs_reach_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        coordination_adapter,
+        "_connection",
+        AsyncMock(side_effect=RuntimeError("GITEA_TOKEN is not configured")),
+    )
+    result = await coordination_adapter.coord_reply(
+        "agent-ssh-gateway", 1, "m" * 6000, "valid-key-1"
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] == "DEPENDENCY_MISSING", result
+
+
+# ── coordination pre-validation: coord_close ───────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("project", "bad project"),
+        ("project", ""),
+        ("issue_number", 0),
+        ("issue_number", True),
+        ("issue_number", "1"),
+        ("resolution_event_id", 0),
+        ("resolution_event_id", -1),
+        ("resolution_event_id", True),
+        ("resolution_event_id", "1"),
+        ("expected_state_sha256", "a" * 63),
+        ("expected_state_sha256", "A" * 64),
+        ("expected_state_sha256", "z" * 64),
+        ("expected_state_sha256", None),
+        ("request_key", "short"),
+        ("request_key", "UPPERCASE-KEY"),
+        ("reason", ""),
+        ("reason", "x" * 501),
+        ("reason", None),
+    ],
+)
+async def test_coord_close_invalid_before_connection(field: str, bad_value: object) -> None:
+    kwargs: dict[str, object] = {
+        "project": "agent-ssh-gateway",
+        "issue_number": 1,
+        "resolution_event_id": 1,
+        "expected_state_sha256": "a" * 64,
+        "request_key": "valid-key-1",
+        "reason": "Verified resolution",
+    }
+    kwargs[field] = bad_value
+    with patch.object(
+        coordination_adapter,
+        "_connection",
+        side_effect=AssertionError("connection built"),
+    ):
+        result = await coordination_adapter.coord_close(**kwargs)  # type: ignore[arg-type]
+    _assert_invalid(result, field)
+
+
+@pytest.mark.asyncio
+async def test_coord_close_valid_inputs_reach_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        coordination_adapter,
+        "_connection",
+        AsyncMock(side_effect=RuntimeError("GITEA_TOKEN is not configured")),
+    )
+    result = await coordination_adapter.coord_close(
+        "agent-ssh-gateway",
+        1,
+        1,
+        "a" * 64,
+        "valid-key-1",
+        "x" * 500,
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] != "INVALID_INPUT", result
+
+
+# ── workflow dispatch pre-validation: gitea_dispatch_workflow ─────
+
+
+def _dispatch_arguments(**changes: object) -> dict[str, object]:
+    args: dict[str, object] = {
+        "owner": "gpakoh",
+        "repo": "project",
+        "workflow_path": ".github/workflows/probe.yml",
+        "ref": "refs/heads/master",
+        "expected_ref_sha": "a" * 40,
+        "inputs": {"approved": True},
+        "operation_key": "qualified-mcp-probe-v1",
+        "reason": "Operator explicitly requests this harmless probe",
+    }
+    args.update(changes)
+    return args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("owner", ""),
+        ("owner", "bad owner"),
+        ("owner", "-leading"),
+        ("owner", 123),
+        ("repo", ""),
+        ("repo", "bad/repo"),
+        ("repo", None),
+        ("workflow_path", "workflows/probe.yml"),
+        ("workflow_path", ".github/workflows/probe.txt"),
+        ("workflow_path", ".github/workflows/../probe.yml"),
+        ("workflow_path", ".github/workflows/.yml"),
+        ("workflow_path", ".github/workflows/sub/probe.yml"),
+        ("workflow_path", None),
+        ("ref", "master"),
+        ("ref", "refs/tags/v1"),
+        ("ref", "refs/heads/"),
+        ("ref", "refs/heads/-bad"),
+        ("ref", "refs/heads/bad..branch"),
+        ("ref", "refs/heads/bad//branch"),
+        ("ref", "refs/heads/bad."),
+        ("ref", "refs/heads/bad.lock"),
+        ("ref", None),
+        ("expected_ref_sha", "a" * 39),
+        ("expected_ref_sha", "A" * 40),
+        ("expected_ref_sha", "z" * 40),
+        ("expected_ref_sha", None),
+        ("operation_key", "short"),
+        ("operation_key", "-leading-key"),
+        ("operation_key", "k" * 129),
+        ("operation_key", None),
+        ("inputs", None),
+        ("inputs", []),
+        ("inputs", {"nested": {"x": 1}}),
+        ("inputs", {"list": ["x"]}),
+        ("inputs", {"none": None}),
+        ("inputs", {"nan": float("nan")}),
+        ("inputs", {"inf": float("inf")}),
+        ("inputs", {"": "empty-name"}),
+        ("inputs", {f"k{i}": 1 for i in range(26)}),
+        ("reason", "too short"),
+        ("reason", "x" * 501),
+        ("reason", None),
+        ("dry_run", 1),
+        ("dry_run", "yes"),
+        ("dry_run", None),
+    ],
+)
+async def test_gitea_dispatch_workflow_invalid_before_context(
+    field: str, bad_value: object
+) -> None:
+    with patch.object(
+        workflow_dispatch_adapter,
+        "_context",
+        side_effect=AssertionError("context built"),
+    ):
+        result = await workflow_dispatch_adapter.gitea_dispatch_workflow(
+            **_dispatch_arguments(**{field: bad_value})  # type: ignore[arg-type]
+        )
+    _assert_invalid(result, field)
+
+
+@pytest.mark.asyncio
+async def test_gitea_dispatch_workflow_valid_inputs_reach_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        workflow_dispatch_adapter,
+        "_context",
+        lambda owner, repo: (_ for _ in ()).throw(RuntimeError("context reached")),
+    )
+    result = await workflow_dispatch_adapter.gitea_dispatch_workflow(
+        **_dispatch_arguments(inputs={"s": "x", "i": 1, "f": 1.5, "b": False}, dry_run=True)
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] != "INVALID_INPUT", result
+
+
+@pytest.mark.asyncio
+async def test_gitea_dispatch_workflow_reason_boundary_reaches_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        workflow_dispatch_adapter,
+        "_context",
+        lambda owner, repo: (_ for _ in ()).throw(RuntimeError("context reached")),
+    )
+    result = await workflow_dispatch_adapter.gitea_dispatch_workflow(
+        **_dispatch_arguments(reason="x" * 20)
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] != "INVALID_INPUT", result
+
+
+# ── workflow dispatch pre-validation: gitea_workflow_dispatch_status ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("owner", ""),
+        ("owner", "bad owner"),
+        ("owner", 123),
+        ("repo", ""),
+        ("repo", "bad/repo"),
+        ("repo", None),
+        ("operation_key", "short"),
+        ("operation_key", "-leading-key"),
+        ("operation_key", "k" * 129),
+        ("operation_key", None),
+    ],
+)
+async def test_gitea_workflow_dispatch_status_invalid_before_context(
+    field: str, bad_value: object
+) -> None:
+    args = {"owner": "gpakoh", "repo": "project", "operation_key": "qualified-mcp-probe-v1"}
+    args[field] = bad_value
+    with patch.object(
+        workflow_dispatch_adapter,
+        "_context",
+        side_effect=AssertionError("context built"),
+    ):
+        result = await workflow_dispatch_adapter.gitea_workflow_dispatch_status(**args)  # type: ignore[arg-type]
+    _assert_invalid(result, field)
+
+
+@pytest.mark.asyncio
+async def test_gitea_workflow_dispatch_status_valid_reaches_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        workflow_dispatch_adapter,
+        "_context",
+        lambda owner, repo: (_ for _ in ()).throw(RuntimeError("context reached")),
+    )
+    result = await workflow_dispatch_adapter.gitea_workflow_dispatch_status(
+        "gpakoh", "project", "qualified-mcp-probe-v1"
+    )
+    assert result["ok"] is False, result
+    assert result["error"]["code"] != "INVALID_INPUT", result
